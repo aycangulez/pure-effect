@@ -2,6 +2,13 @@
 
 All notable changes to Pure Effect are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and from 1.0.0 the project follows [Semantic Versioning](https://semver.org/). Before 1.0.0 a minor version could change behaviour; each such change is marked below.
 
+## [Unreleased]
+
+### Changed
+
+- Breaking: a `Retry` wait of 0 ms, as `delay: 0` gives, no longer runs in turn with your own `setTimeout` calls of 0 ms in Node, where it now takes `setImmediate`. A test that counted on that order should wait for the run's result instead.
+- A replay no longer waits a millisecond between the attempts of a `Retry` in Node, so a test that replays one finishes in a fraction of the time.
+
 ## [0.24.0] - 2026-11-12
 
 ### Added

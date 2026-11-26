@@ -1500,7 +1500,7 @@ const delayFor = (requested, signal) =>
     new Promise((resolve) => {
         const ms = Math.min(requested, longestWait);
         if (!signal) {
-            setTimeout(resolve, ms);
+            callAfter(resolve, ms);
             return;
         }
         // A listener added to an aborted signal never runs, and a Retry often backs off on a signal that has already
@@ -1510,15 +1510,33 @@ const delayFor = (requested, signal) =>
             return;
         }
         const onAbort = () => {
-            clearTimeout(timer);
+            cancel();
             resolve();
         };
-        const timer = setTimeout(() => {
+        const cancel = callAfter(() => {
             signal.removeEventListener('abort', onAbort);
             resolve();
         }, ms);
         signal.addEventListener('abort', onAbort, { once: true });
     });
+
+/**
+ * Calls `fn` after `ms`, and returns a function that cancels the call. A wait of 0 ms takes `setImmediate` where the
+ * runtime has one, since Node holds a timer of 0 ms for a millisecond, which every retry of a replay would wait. Both
+ * let everything already under way run first, so the other branches of a Parallel run on during the wait.
+ *
+ * @param {() => void} fn
+ * @param {number} ms
+ * @returns {() => void}
+ */
+const callAfter = (fn, ms) => {
+    if (ms === 0 && typeof setImmediate === 'function') {
+        const immediate = setImmediate(fn);
+        return () => clearImmediate(immediate);
+    }
+    const timer = setTimeout(fn, ms);
+    return () => clearTimeout(timer);
+};
 
 /**
  * What every part of the interpreter needs from one run: the context `Ask` reads, whether retries wait, and the two

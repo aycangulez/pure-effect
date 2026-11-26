@@ -2,8 +2,10 @@
 
 // Random flows, each built twice from one seeded spec: once as pipelines only, and once with generator flows mixed in.
 // The two must do the same thing, and every generator body must close as the README says. Timing comes from chains of
-// zero-delay timers, so a run is the same every time and a failure reproduces from its seed:
+// setImmediate calls, so a run is the same every time and a failure reproduces from its seed:
 // FUZZ_SEED=<seed> FUZZ_N=1 npx mocha test/fuzz.js. FUZZ_SCALE multiplies the number of flows; CI's fuzz job sets it.
+// A Retry's wait of 0 ms takes setImmediate too (`callAfter` in index.js), and the two must stay in one queue: with
+// the hops on timers, the pipeline run and the generator run of one flow order their Commands differently.
 
 import { strict as assert } from 'assert';
 import { isDeepStrictEqual, inspect } from 'node:util';
@@ -166,17 +168,17 @@ const randomSpec = (rand, mode) => {
 const newLog = () => ({ counts: new Map(), calls: [], events: [], anomalies: [], bodyRun: 0, inflight: new Map() });
 
 /**
- * Waits `hops` zero-delay timers, ending early when a Command that honours its signal is cancelled.
+ * Waits `hops` setImmediate calls, ending early when a Command that honours its signal is cancelled.
  * @param {number} hops
  * @param {AbortSignal | undefined} signal
  * @returns {Promise<void>}
  */
 const wait = (hops, signal) =>
     new Promise((resolve, reject) => {
-        /** @type {ReturnType<typeof setTimeout> | undefined} */
-        let timer;
+        /** @type {ReturnType<typeof setImmediate> | undefined} */
+        let pending;
         const onAbort = () => {
-            clearTimeout(timer);
+            clearImmediate(pending);
             reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
         };
         if (signal?.aborted) return onAbort();
@@ -186,7 +188,7 @@ const wait = (hops, signal) =>
                 signal?.removeEventListener('abort', onAbort);
                 return resolve();
             }
-            timer = setTimeout(hop, 0);
+            pending = setImmediate(hop);
         };
         hop();
     });
@@ -503,7 +505,7 @@ const fuzz = async ({ name, firstSeed, count, harness = false, veto = false, rep
     const callConfig = veto
         ? {
               onBeforeCommand: async (command) => {
-                  await new Promise((resolve) => setTimeout(resolve, 0));
+                  await new Promise((resolve) => setImmediate(resolve));
                   if (command.meta?.veto) throw new Error(`veto ${command.meta.name}`);
               }
           }

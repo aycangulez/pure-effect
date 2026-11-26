@@ -803,3 +803,101 @@ describe('Retry options and the removed global retry', function () {
         });
     });
 });
+
+describe('Retry waits of no time', function () {
+    beforeEach(() => configureEffect());
+
+    /**
+     * Runs `run` and returns how many timers of 0 ms it set. Node holds such a timer for a millisecond.
+     * @param {() => Promise<unknown>} run
+     * @returns {Promise<number>}
+     */
+    const zeroTimersDuring = async (run) => {
+        const real = globalThis.setTimeout;
+        let count = 0;
+        const counting = (/** @type {any[]} */ ...args) => {
+            if (args[1] === 0) count++;
+            return Reflect.apply(real, globalThis, args);
+        };
+        globalThis.setTimeout = /** @type {typeof setTimeout} */ (/** @type {unknown} */ (counting));
+        try {
+            await run();
+        } finally {
+            globalThis.setTimeout = real;
+        }
+        return count;
+    };
+
+    /** A Command that throws twice and then answers, under a Retry with the given options. */
+    const flaky = (/** @type {object} */ options) => {
+        let calls = 0;
+        const cmdFetch = () => {
+            if (++calls < 3) throw new Error('503');
+            return 'up';
+        };
+        return Retry(Command(cmdFetch), { retries: 2, ...options });
+    };
+
+    it('should set no timer for a wait of 0 ms in a live run', async function () {
+        /** @type {unknown} */
+        let result;
+        const timers = await zeroTimersDuring(async () => {
+            result = await runEffect(flaky({ delay: 0 }));
+        });
+        assert.deepEqual(result, Success('up'));
+        assert.equal(timers, 0);
+    });
+
+    it('should set no timer between the attempts of a replay', async function () {
+        const { trace } = await recordEffect(flaky({ delay: 1 }));
+        /** @type {unknown} */
+        let replayed;
+        const timers = await zeroTimersDuring(async () => {
+            replayed = (await replayEffect(flaky({ delay: 1 }), trace)).result;
+        });
+        assert.deepEqual(replayed, Success('up'));
+        assert.equal(timers, 0);
+    });
+
+    it('should wait on a timer of 0 ms where the runtime has no setImmediate, as a browser has none', async function () {
+        const real = globalThis.setImmediate;
+        /** @type {unknown} */
+        let result;
+        let timers = 0;
+        // @ts-expect-error Node declares setImmediate as always there, and a browser has none.
+        delete globalThis.setImmediate;
+        try {
+            timers = await zeroTimersDuring(async () => {
+                result = await runEffect(flaky({ delay: 0 }));
+            });
+        } finally {
+            globalThis.setImmediate = real;
+        }
+        assert.deepEqual(result, Success('up'));
+        assert.equal(timers, 2);
+    });
+
+    it('should let the other branches of a Parallel run on while a replayed Retry waits', async function () {
+        // A replay with no recorded decision runs its branches at its own pace. The wait between two attempts is
+        // what lets the other branch reach the step it fails at before the Retry gives up, so its failure, and not
+        // the exhaustion, is the result.
+        const named = (/** @type {string} */ name) => Command(() => name, { name });
+        const others = effectPipe(
+            () => named('cmdB1'),
+            () => named('cmdB2'),
+            () => named('cmdB3'),
+            () => named('cmdB4')
+        )(undefined);
+        /** @type {string[]} */
+        const asked = [];
+        const answer = (/** @type {{ type: string, name: string }} */ step) => {
+            if (step.type === 'Parallel') return undefined;
+            asked.push(step.name);
+            return step.name === 'cmdA' || step.name === 'cmdB3' ? { error: new Error(step.name) } : { result: 1 };
+        };
+        const { result } = await replayEffect(Parallel([Retry(named('cmdA'), { retries: 1 }), others]), answer);
+        assert.deepEqual(asked, ['cmdA', 'cmdB1', 'cmdB2', 'cmdB3']);
+        assert.equal(result.type, 'Failure');
+        assert.equal(/** @type {any} */ (result).error.message, 'cmdB3');
+    });
+});
