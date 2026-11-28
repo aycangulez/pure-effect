@@ -625,3 +625,261 @@ describe('Undo: Retry', function () {
         assert.deepEqual(t.log, ['a', 'b', 'ua', 'a', 'b', 'ua']);
     });
 });
+
+describe('Undo: Parallel', function () {
+    beforeEach(() => configureEffect());
+
+    /** A promise the test resolves, to fix an interleaving without timers. */
+    const gate = () => {
+        /** @type {() => void} */
+        let open = () => {};
+        /** @type {Promise<void>} */
+        const opened = new Promise((resolve) => {
+            open = () => resolve();
+        });
+        return { opened, open };
+    };
+
+    /** Resolves once `signal`, a branch's, is aborted. */
+    const cancelled = (/** @type {AbortSignal | undefined} */ signal) =>
+        new Promise((resolve) => {
+            assert.ok(signal, 'a branch Command receives its signal');
+            if (signal.aborted) resolve(undefined);
+            else signal.addEventListener('abort', () => resolve(undefined), { once: true });
+        });
+
+    /** A branch's Command that returns, or with `refuse` fails, only once its branch has been cancelled. */
+    const afterCancel = (/** @type {string[]} */ log, /** @type {string} */ name, refuse = false) =>
+        Command(
+            async (/** @type {AbortSignal | undefined} */ signal) => {
+                await cancelled(signal);
+                log.push(name);
+                return name;
+            },
+            refuse ? () => Failure(`${name} refused`) : undefined,
+            { name }
+        );
+
+    /** Call configuration that logs 'settled' once each Parallel has returned its decision. */
+    const markSettled = (/** @type {string[]} */ log) => ({
+        onStep: async (
+            /** @type {string} */ name,
+            /** @type {string} */ type,
+            /** @type {() => Promise<any>} */ op
+        ) => {
+            const result = await op();
+            if (type === 'Parallel') log.push('settled');
+            return result;
+        }
+    });
+
+    it("should hand every branch's undos on in array order", async () => {
+        const t = track();
+        const second = gate();
+        const a = Command(
+            async () => {
+                await second.opened;
+                t.log.push('a');
+                return 'a';
+            },
+            { name: 'a' }
+        );
+        const b = Command(
+            async () => {
+                t.log.push('b');
+                second.open();
+                return 'b';
+            },
+            { name: 'b' }
+        );
+        const c = Command(
+            async () => {
+                t.log.push('c');
+                return 'c';
+            },
+            () => Failure('c refused'),
+            { name: 'c' }
+        );
+        const flow = effectPipe(
+            () => Parallel([Undo(a, () => t.ok('ua')), Undo(b, () => t.ok('ub'))]),
+            () => c
+        );
+        assert.deepEqual(await runEffect(flow(null)), Failure('c refused'));
+        assert.deepEqual(t.log, ['b', 'a', 'c', 'ub', 'ua']);
+    });
+    it("should roll back a failing branch's own unit inside the branch, then cancel the others", async () => {
+        const t = track();
+        const held = gate();
+        const b = Command(
+            async () => {
+                await held.opened;
+                t.log.push('b');
+                return 'b';
+            },
+            { name: 'b' }
+        );
+        const ua = Command(
+            async () => {
+                t.log.push('ua');
+                held.open();
+                return 'ua';
+            },
+            { name: 'ua' }
+        );
+        const flow = Parallel([Undo(t.refuses('a'), () => ua), Undo(b, () => t.ok('ub'))]);
+        assert.deepEqual(await runEffect(flow, {}, markSettled(t.log)), Failure('a refused'));
+        assert.deepEqual(t.log, ['a', 'ua', 'b', 'settled', 'ub']);
+    });
+    it('should start no undo in a branch cancelled before its rollback', async () => {
+        const t = track();
+        /** @type {any[]} */ const seen = [];
+        const flow = Parallel([
+            t.refuses('a'),
+            Undo(afterCancel(t.log, 'b', true), (v, f) => (seen.push(f), t.ok('ub')))
+        ]);
+        assert.deepEqual(await runEffect(flow, {}, markSettled(t.log)), Failure('a refused'));
+        assert.deepEqual(t.log, ['a', 'b', 'settled', 'ub']);
+        assert.deepEqual(seen, [undefined]);
+    });
+    it('should start no undo inside a branch cancelled while its Undo step is running', async () => {
+        const t = track();
+        /** @type {any[]} */ const seen = [];
+        const unit = effectPipe(
+            () => afterCancel(t.log, 'b1'),
+            () => t.ok('b2')
+        );
+        const flow = Parallel([t.refuses('a'), Undo(unit(null), (v, f) => (seen.push(f), t.ok('ub')))]);
+        assert.deepEqual(await runEffect(flow, {}, markSettled(t.log)), Failure('a refused'));
+        assert.deepEqual(t.log, ['a', 'b1', 'settled', 'ub']);
+        assert.deepEqual(seen, [undefined]);
+    });
+    it('should let a rollback already running finish when its branch is cancelled', async () => {
+        const t = track();
+        const failNow = gate();
+        /** @type {AbortSignal | undefined} */
+        let scope;
+        const a = Command(
+            async (/** @type {AbortSignal | undefined} */ signal) => {
+                scope = signal;
+                await failNow.opened;
+                t.log.push('a');
+                return 'a';
+            },
+            () => Failure('a refused'),
+            { name: 'a' }
+        );
+        // The first undo lets branch 0 fail, and finishes only once that has cancelled its branch.
+        const ub1 = Command(
+            async () => {
+                t.log.push('ub1 start');
+                failNow.open();
+                await cancelled(scope);
+                t.log.push('ub1');
+                return 'ub1';
+            },
+            { name: 'ub1' }
+        );
+        const unit = effectPipe(
+            () => Undo(t.ok('b0'), () => t.ok('ub0')),
+            () => Undo(t.ok('b1'), () => ub1),
+            () => t.refuses('b2')
+        );
+        const flow = Parallel([a, Undo(unit(null), () => t.ok('ub'))]);
+        assert.deepEqual(await runEffect(flow, {}, markSettled(t.log)), Failure('a refused'));
+        // The undos not yet started run in the run's rollback, in the order they would have run in the branch.
+        assert.deepEqual(t.log, ['b0', 'b1', 'b2', 'ub1 start', 'a', 'ub1', 'settled', 'ub0', 'ub']);
+    });
+    it('should start no further undo once a throw marked the scope, and undo nothing after', async () => {
+        const t = track();
+        const throwNow = gate();
+        /** @type {AbortSignal | undefined} */
+        let scope;
+        const a = Command(
+            async (/** @type {AbortSignal | undefined} */ signal) => {
+                scope = signal;
+                await throwNow.opened;
+                t.log.push('a');
+                return 'a';
+            },
+            () => {
+                throw new Error('bug in a step');
+            },
+            { name: 'a' }
+        );
+        const ub1 = Command(
+            async () => {
+                t.log.push('ub1 start');
+                throwNow.open();
+                await cancelled(scope);
+                t.log.push('ub1');
+                return 'ub1';
+            },
+            { name: 'ub1' }
+        );
+        const unit = effectPipe(
+            () => Undo(t.ok('b1'), () => ub1),
+            () => t.refuses('b2')
+        );
+        const flow = effectPipe(
+            () => Undo(t.ok('r'), () => t.ok('ur')),
+            () => Parallel([a, Undo(unit(null), () => t.ok('ub'))])
+        );
+        await assert.rejects(runEffect(flow(null)), /bug in a step/);
+        assert.deepEqual(t.log, ['r', 'b1', 'b2', 'ub1 start', 'a', 'ub1']);
+    });
+    it('should undo a failed settled branch before next, and the rest only if the run fails (Review Focus 4)', async () => {
+        for (const later of [false, true]) {
+            const t = track();
+            const flow = Parallel(
+                [Undo(t.ok('a'), () => t.ok('ua')), Undo(t.refuses('b'), () => t.ok('ub'))],
+                () => (later ? Failure('later') : Success(null)),
+                { settled: true }
+            );
+            const result = await runEffect(flow);
+            assert.deepEqual(result, later ? Failure('later') : Success(null));
+            assert.deepEqual(t.log, later ? ['a', 'b', 'ub', 'ua'] : ['a', 'b', 'ub']);
+        }
+    });
+    it("should undo a failed settled branch's earlier units before next", async () => {
+        for (const later of [false, true]) {
+            const t = track();
+            const branch = effectPipe(
+                () => Undo(t.ok('b'), () => t.ok('ub')),
+                () => t.refuses('c')
+            );
+            const flow = Parallel(
+                [Undo(t.ok('a'), () => t.ok('ua')), branch(null)],
+                () => (t.log.push('next'), later ? Failure('later') : Success(null)),
+                { settled: true }
+            );
+            assert.equal((await runEffect(flow)).type, later ? 'Failure' : 'Success');
+            assert.deepEqual(t.log, ['a', 'b', 'c', 'ub', 'next', ...(later ? ['ua'] : [])]);
+        }
+    });
+    it("should give a cancelled branch's Command no signal inside an undo", async () => {
+        const t = track();
+        /** @type {any[]} */ const signals = [];
+        const undo = (/** @type {string} */ name) =>
+            Command(
+                async (/** @type {AbortSignal | undefined} */ signal) => {
+                    signals.push(signal);
+                    return name;
+                },
+                { name }
+            );
+        const flow = Parallel([
+            Undo(t.refuses('a'), () => undo('ua')),
+            Undo(afterCancel(t.log, 'b'), () => undo('ub'))
+        ]);
+        assert.deepEqual(await runEffect(flow), Failure('a refused'));
+        assert.deepEqual(signals, [undefined, undefined]);
+    });
+    it("should report an undo that fails in a branch's own rollback with the branch's path", async () => {
+        const t = track();
+        /** @type {any[]} */ const reports = [];
+        const flow = Parallel([Undo(t.refuses('a'), () => t.refuses('ua')), t.ok('b')]);
+        const result = await runEffect(flow, {}, { onUndoFailed: (failure) => void reports.push(failure) });
+        assert.deepEqual(result, Failure('a refused'));
+        assert.deepEqual(reports, [{ name: 'ua', path: '0p0/0u/', error: 'ua refused' }]);
+    });
+});

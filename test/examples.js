@@ -410,8 +410,6 @@ describe('examples/opentelemetry-example.js and a failed undo', function () {
     });
 
     it("should mark the run's span when the failed undo's step came before a Parallel", async function () {
-        // An undo inside a Parallel branch runs in that branch's own boundary once Task 6 builds it; add that case
-        // there, asserting the mark lands on the run's span and not the Parallel's.
         const { spans, tracer } = contextTracer();
         configureEffect(telemetryHooks({ tracer }));
         const result = await runEffect(
@@ -425,6 +423,22 @@ describe('examples/opentelemetry-example.js and a failed undo', function () {
         );
         assert.equal(result.type, 'Failure');
         assert.equal(spans[0].attributes['pure_effect.undo_failed'], true);
+        assert.ok(spans.slice(1).every((s) => !('pure_effect.undo_failed' in s.attributes)));
+    });
+
+    it("should mark the run's span, not the Parallel's, when an undo fails inside a branch", async function () {
+        const { spans, tracer } = contextTracer();
+        configureEffect(telemetryHooks({ tracer }));
+        const result = await runEffect(
+            Parallel([Undo(refusing('a'), () => failing('ua')), named('b')]),
+            {},
+            {
+                flowName: 'booking'
+            }
+        );
+        assert.deepEqual(result, Failure('a refused'));
+        assert.equal(spans[0].attributes['pure_effect.undo_failed'], true);
+        assert.equal(spans[1].name, 'Parallel');
         assert.ok(spans.slice(1).every((s) => !('pure_effect.undo_failed' in s.attributes)));
     });
 });

@@ -11,8 +11,9 @@
 //    merges them.
 // 4. Running flows: the helpers `Retry`, `Parallel`, `Undo` and Commands run on; `interpret`, which builds a run's
 //    `Runtime`, then `stopAt`, which tells a waiting generator flow its step stopped, `ownRun`, which builds a
-//    generator flow again for each execution after its first, `rollback`, which runs a boundary's undos, `execute`
-//    and a function for each kind of node, which each take it; and `runEffect`.
+//    generator flow again for each execution after its first, `mayStartUndo`, which says whether a branch may start an
+//    undo, `rollback`, which runs a boundary's undos, `execute` and a function for each kind of node, which each take
+//    it; and `runEffect`.
 // 5. Recording and replay: the trace format and replay errors, copying values, errors and outcomes into a trace,
 //    `recorder` and `recordEffect`, then `fromTrace`, `replayEffect` and `timeTravel`, each followed by the
 //    functions it hands its parts to.
@@ -1406,12 +1407,14 @@ const cancelledBranch = () =>
  */
 
 /**
- * What running a Parallel's branches produced: each branch's outcome in array order, the decision, and the first
- * error a branch threw, which the Parallel rethrows once its step has returned the decision.
+ * What running a Parallel's branches produced: each branch's outcome in array order, the decision, the first
+ * error a branch threw, which the Parallel rethrows once its step has returned the decision, and the paths of the
+ * undos its branches were not allowed to start.
  * @typedef {{
  *   results: (SuccessState | FailureState | IoFaultState)[],
  *   decision: ParallelDecision,
- *   thrown: { error: unknown } | undefined
+ *   thrown: { error: unknown } | undefined,
+ *   deferred: string[]
  * }} BranchRun
  */
 
@@ -1469,6 +1472,12 @@ const replayCutError = (path) =>
  * @type {WeakSet<AbortSignal>}
  */
 const thrownScopes = new WeakSet();
+
+/**
+ * The undos a Parallel's branches were not allowed to start, by path, since a cancelled branch starts none. `live`
+ * collects them as the run goes; `recorded` is a replay's set from its trace, which decides in its place.
+ * @typedef {{ live: Set<string>, recorded: ReadonlySet<string> | undefined }} Deferral
+ */
 
 /**
  * A cancellation scope for one Parallel, linked to the enclosing one so cancellation nests.
@@ -1611,7 +1620,7 @@ const callAfter = (fn, ms) => {
  * What every part of the interpreter needs from one run: the context `Ask` reads, whether retries wait, and the two
  * hooks a step calls, resolved from the installed wiring and the call's own configuration. `noContext` and `unnamed` are
  * set only by `replayEffect`: they build the fault an `Ask` raises in a replay with no context, and the one a Command
- * with no name raises in any replay.
+ * with no name raises in any replay. `deferrals` holds each Parallel's `Deferral`, keyed on its scope's signal.
  * @typedef {{
  *   context: any,
  *   fastRetry: boolean,
@@ -1620,7 +1629,8 @@ const callAfter = (fn, ms) => {
  *   onStep: StepRunner,
  *   onBeforeCommand: CommandInterceptor,
  *   onUndoFailed: UndoFailureListener | undefined,
- *   undoNames: Map<string, string>
+ *   undoNames: Map<string, string>,
+ *   deferrals: WeakMap<AbortSignal, Deferral>
  * }} Runtime
  */
 
@@ -1671,7 +1681,8 @@ const interpret = async (
         onStep: resolved.onStep || defaultStepRunner,
         onBeforeCommand: resolved.onBeforeCommand || defaultCommandInterceptor,
         onUndoFailed: resolved.onUndoFailed,
-        undoNames: new Map()
+        undoNames: new Map(),
+        deferrals: new WeakMap()
     };
     const onRun = resolved.onRun || defaultRunWrapper;
     const calls = trackCalls(async () => {
@@ -1754,9 +1765,30 @@ const ownRun = (eff) => {
 };
 
 /**
+ * Whether a boundary under `signal` may start the undo at `entryPath`. A cancelled branch starts none, and neither
+ * does one whose scope a throw marked, since the run is about to reject; the Parallel's `Deferral` notes each one
+ * refused. A replay's recorded set decides in place of the signal. Scopes are linked, so the innermost Parallel
+ * around the boundary holds the deferral, which `settleBranches` registers.
+ *
+ * @param {Runtime} runtime
+ * @param {AbortSignal | undefined} signal
+ * @param {string} entryPath
+ * @returns {boolean}
+ */
+const mayStartUndo = (runtime, signal, entryPath) => {
+    if (!signal) return true;
+    const deferral = runtime.deferrals.get(signal);
+    if (deferral?.recorded) return !deferral.recorded.has(entryPath);
+    if (!signal.aborted && !thrownScopes.has(signal)) return true;
+    deferral?.live.add(entryPath);
+    return false;
+};
+
+/**
  * Runs a boundary's undos, latest first, one at a time. Each undo is a boundary of its own: if it fails, the undos
  * inside it run, and the others still run. A throw from an undo's own code, or an undo that returns no Effect, is a
- * bug, so it rejects the run at once and leaves the undos not yet run.
+ * bug, so it rejects the run at once and leaves the undos not yet run. An undo `mayStartUndo` refuses goes to
+ * `handOn` unrun, placed so the boundary that runs it there keeps the order it would have run in here.
  *
  * @param {Runtime} runtime
  * @param {UndoEntry[]} list - Emptied as it runs
@@ -1765,7 +1797,13 @@ const ownRun = (eff) => {
  * @returns {Promise<void>}
  */
 const rollback = async (runtime, list, signal, handOn) => {
+    // `handOn` runs latest first, so each refused entry goes in below the ones refused before it.
+    const at = handOn?.length ?? 0;
     for (let entry = list.pop(); entry; entry = list.pop()) {
+        if (!mayStartUndo(runtime, signal, entry.path)) {
+            handOn?.splice(at, 0, entry);
+            continue;
+        }
         /** @type {UndoEntry[]} */
         const nested = [];
         const undo = asEffect(entry.undo(entry.value, entry.failure), "Undo's undo");
@@ -1778,7 +1816,10 @@ const rollback = async (runtime, list, signal, handOn) => {
             runtime.undoNames.delete(entry.path);
         });
         if (done.type !== 'Success') {
-            await rollback(runtime, nested, signal, handOn);
+            /** @type {UndoEntry[]} */
+            const refused = [];
+            await rollback(runtime, nested, signal, refused);
+            handOn?.splice(at, 0, ...refused);
             await runtime.onUndoFailed?.(
                 { name: name ?? 'undo', path: entry.path, error: /** @type {FailureState} */ (asOutcome(done)).error },
                 runtime.context
@@ -1834,6 +1875,11 @@ const execute = async (runtime, eff, signal, path = '', undos = []) => {
                 eff = eff.next(done.value);
                 continue;
             }
+            // A cancelled branch starts no undo, so the unit goes to `undos` unrun, its `failure` left unset.
+            if (!mayStartUndo(runtime, signal, entry.path)) {
+                undos.push(entry, ...own);
+                return stopAt(eff, done, signal);
+            }
             // A step that threw is undone too, since the call may have gone through.
             entry.failure = /** @type {FailureState} */ (asOutcome(done));
             await rollback(runtime, [entry, ...own], signal, undos);
@@ -1843,7 +1889,7 @@ const execute = async (runtime, eff, signal, path = '', undos = []) => {
             eff.type === 'Retry'
                 ? await runRetry(runtime, eff, signal, stepPath, undos)
                 : eff.type === 'Parallel'
-                  ? await runParallel(runtime, eff, signal, stepPath)
+                  ? await runParallel(runtime, eff, signal, stepPath, undos)
                   : await runCommand(runtime, eff, signal, stepPath);
         if (outcome.type !== 'Success') return stopAt(eff, outcome, signal);
         // Outside every catch: `next` and the pure steps it reaches are code, not I/O, so a throw there
@@ -1963,23 +2009,30 @@ const runRetry = async (runtime, retry, signal, stepPath, undos) => {
 /**
  * Runs a Parallel as one step, whose `op` runs the branches and returns the decision, so the decision is
  * recorded and a replay can hand it back.
+ * Each branch is a boundary with its own undo list. Once the branches have settled, a branch that failed under
+ * `settled` is undone, since the flow goes on, and every other branch hands its list to `undos`, in array order
+ * either way, so a live run and its replay agree.
  *
  * @param {Runtime} runtime
  * @param {ParallelState} parallel
  * @param {AbortSignal | undefined} signal
  * @param {string} stepPath
+ * @param {UndoEntry[]} undos
  * @returns {Promise<SuccessState | FailureState | IoFaultState>}
  */
-const runParallel = async (runtime, parallel, signal, stepPath) => {
+const runParallel = async (runtime, parallel, signal, stepPath, undos) => {
     // Each branch's path continues with its number, which `nodesAlong` and `branchesOf` read back.
     const branchPath = `${stepPath}p`;
     const options = parallel.options ?? {};
     const { settled } = options;
     // Cast rather than annotated, since only `op` assigns it.
     let branchRun = /** @type {BranchRun | undefined} */ (undefined);
+    /** @type {UndoEntry[][]} */
+    let branchUndos = [];
     // A replay passes the recorded decision, from `replayHook`'s onStep; a live run passes nothing.
     const op = async (/** @type {any} */ recorded) => {
-        branchRun = await runBranches(runtime, parallel.effects, options, signal, branchPath, recorded);
+        branchUndos = parallel.effects.map(() => []);
+        branchRun = await runBranches(runtime, parallel.effects, options, signal, branchPath, recorded, branchUndos);
         return branchRun.decision;
     };
     try {
@@ -2001,6 +2054,11 @@ const runParallel = async (runtime, parallel, signal, stepPath) => {
         );
     }
     const { results, decision, thrown } = branchRun;
+    // Before the rethrow, which then rejects the run, so nothing handed on runs.
+    for (const [i, own] of branchUndos.entries()) {
+        if (settled && !thrown && results[i].type !== 'Success') await rollback(runtime, own, signal, undos);
+        else undos.push(...own);
+    }
     // Rethrown only now, after the step has returned its decision, so the decision is recorded.
     if (thrown) throw thrown.error;
     if (settled) return Success(results.map(asOutcome));
@@ -2024,9 +2082,10 @@ const runParallel = async (runtime, parallel, signal, stepPath) => {
  * @param {string} branchPath
  * @param {any} recorded - The recorded decision, which `replayHook`'s onStep passes to the Parallel's
  *        `op`; undefined in a live run
+ * @param {UndoEntry[][]} branchUndos - Each branch's undo list, in array order
  * @returns {Promise<BranchRun>}
  */
-const runBranches = async (runtime, effects, options, signal, branchPath, recorded) => {
+const runBranches = async (runtime, effects, options, signal, branchPath, recorded, branchUndos) => {
     const { limit, settled } = options;
     // A recorded branch past the end means the flow changed shape. A negative one is not a decision, and
     // replays by timing.
@@ -2066,15 +2125,17 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
     const reproducing = forced !== undefined && forced.cancelled;
     // Live, a throw cancels the others, and so does a failure unless `settled`. Reproducing, nothing does,
     // since the recording already says where each branch stops.
-    const { results, thrown, trigger, cancelled } = await settleBranches(
+    const { results, thrown, trigger, cancelled, deferral } = await settleBranches(
         runtime,
         effects,
         limit,
         signal,
         branchPath,
         reproducing ? () => false : (threw, result) => threw || (!settled && result.type !== 'Success'),
-        reproducing && forced.threw === true
+        reproducing && forced.threw === true,
+        branchUndos
     );
+    const deferred = [...deferral.live];
     if (reproducing) {
         // A branch that threw has no result to check, and its throw is what is rethrown.
         const recordedTriggerSucceeded = !thrown && forced.branch !== null && results[forced.branch].type === 'Success';
@@ -2085,7 +2146,7 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
                 { path: branchPath, branch: forced.branch }
             );
         }
-        return { results, decision: forced, thrown };
+        return { results, decision: forced, thrown, deferred };
     }
     const branches = effects.length;
     const isSettled = Boolean(settled);
@@ -2098,13 +2159,13 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
               : { cancelled: false, branches, settled: isSettled };
     // A throw from any branch marked the scope, whichever branch cancelled the others first.
     if (thrown !== undefined && decision.cancelled) decision.threw = true;
-    return { results, decision, thrown };
+    return { results, decision, thrown, deferred };
 };
 
 /**
  * Runs every branch to completion, at most `limit` at once, under one cancellation scope linked to the
  * enclosing one. The first branch to settle in a way `cancelsOthers` accepts cancels the rest, and is the
- * trigger.
+ * trigger. The scope's `Deferral` is registered for `mayStartUndo`, and returned.
  *
  * @param {Runtime} runtime
  * @param {Effect[]} effects
@@ -2112,17 +2173,31 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
  * @param {AbortSignal | undefined} signal
  * @param {string} branchPath
  * @param {(threw: boolean, result: SuccessState | FailureState | IoFaultState) => boolean} cancelsOthers
- * @param {boolean} [recordedThrow] - A replay's recorded decision says a branch threw, so no generator flow stops
+ * @param {boolean} recordedThrow - A replay's recorded decision says a branch threw, so no generator flow stops
+ * @param {UndoEntry[][]} branchUndos - Each branch's undo list, in array order
  * @returns {Promise<{
  *   results: (SuccessState | FailureState | IoFaultState)[],
  *   thrown: { error: unknown } | undefined,
  *   trigger: number,
- *   cancelled: boolean
+ *   cancelled: boolean,
+ *   deferral: Deferral
  * }>}
  */
-const settleBranches = async (runtime, effects, limit, signal, branchPath, cancelsOthers, recordedThrow = false) => {
+const settleBranches = async (
+    runtime,
+    effects,
+    limit,
+    signal,
+    branchPath,
+    cancelsOthers,
+    recordedThrow,
+    branchUndos
+) => {
     const { scope, unlink } = linkedScope(signal);
     if (recordedThrow) thrownScopes.add(scope.signal);
+    /** @type {Deferral} */
+    const deferral = { live: new Set(), recorded: undefined };
+    runtime.deferrals.set(scope.signal, deferral);
     /** @type {(SuccessState | FailureState | IoFaultState)[]} */
     const results = new Array(effects.length);
     // Held rather than rethrown, so every branch still settles and no `limit` worker stops early.
@@ -2132,7 +2207,7 @@ const settleBranches = async (runtime, effects, limit, signal, branchPath, cance
     const triggered = new Array(effects.length).fill(false);
     const settle = async (/** @type {Effect} */ branch, /** @type {number} */ i) => {
         try {
-            results[i] = await execute(runtime, branch, scope.signal, `${branchPath}${i}/`);
+            results[i] = await execute(runtime, branch, scope.signal, `${branchPath}${i}/`, branchUndos[i]);
         } catch (error) {
             thrown[i] = { error };
         }
@@ -2157,7 +2232,8 @@ const settleBranches = async (runtime, effects, limit, signal, branchPath, cance
         // The first by array order, since every branch has settled by now.
         thrown: thrown.find(Boolean),
         trigger: triggered.indexOf(true),
-        cancelled: scope.signal.aborted
+        cancelled: scope.signal.aborted,
+        deferral
     };
 };
 
