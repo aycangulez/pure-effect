@@ -6,6 +6,7 @@ import {
     Failure,
     Command,
     Ask,
+    Undo,
     Retry,
     Parallel,
     effectPipe,
@@ -783,6 +784,48 @@ describe('Replay', function () {
                 actual: 'Retry'
             });
             assert.equal(calls, 0, 'a reshaped flow runs nothing live');
+        });
+
+        it('should stop at a TimeParadox when a step gained an Undo', async function () {
+            let calls = 0;
+            const counted = (/** @type {string} */ name) => Command(() => (calls++, name), undefined, { name });
+            const { trace } = await recordEffect(
+                flowOf(
+                    () => counted('cmdA'),
+                    () => counted('cmdB')
+                )('in')
+            );
+            calls = 0;
+            const wrapped = flowOf(
+                () => Undo(counted('cmdA'), () => counted('cmdUndoA')),
+                () => counted('cmdB')
+            );
+            const { result } = await replayEffect(wrapped('in'), trace);
+            assert.deepEqual(paradox(result), { name: 'TimeParadox', path: '0', expected: 'cmdA', actual: 'Undo' });
+            assert.match(
+                /** @type {any} */ (errorOf(result)).message,
+                /Time paradox at path '0': flow has an Undo there, trace recorded 'cmdA'$/
+            );
+            assert.equal(calls, 0, 'a reshaped flow runs nothing live');
+        });
+
+        it('should name the first undo step in a reshaped-flow message', async function () {
+            const { trace } = await recordEffect(
+                flowOf(
+                    () => Undo(step('cmdA'), () => step('cmdUndoA')),
+                    () => step('cmdB')
+                )('in')
+            );
+            const unwrapped = flowOf(
+                () => step('cmdA'),
+                () => step('cmdB')
+            );
+            const { result } = await replayEffect(unwrapped('in'), trace);
+            assert.deepEqual(paradox(result), { name: 'TimeParadox', path: '0', expected: 'Undo', actual: 'cmdA' });
+            assert.match(
+                /** @type {any} */ (errorOf(result)).message,
+                /flow asked for 'cmdA', trace recorded an Undo there, with 'cmdA' at path '0d\/0'$/
+            );
         });
 
         it('should raise a TimeParadox for a Parallel where the trace recorded a Command', async function () {

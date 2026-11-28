@@ -1401,20 +1401,21 @@ const cancelledBranch = () =>
  * means an enclosing Parallel did. Timing decides it, so it is recorded as the Parallel's own step for a replay to hand
  * back, and the count and `settled` let a replay see a branch added or removed and the option changed. `threw` says a
  * branch threw, which marked the scope, so a replay stops no generator flow there, as production did not once the
- * throw came.
+ * throw came. `deferred` lists the undos its branches were not allowed to start, by path, since a replay reproduces a
+ * cancellation without aborting the scope, and an undo handed on runs later at the same path, so the trace cannot show
+ * where it ran.
  * @typedef {{ cancelled: false, branches: number, settled?: boolean }
- *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true }} ParallelDecision
+ *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true, deferred?: string[] }
+ * } ParallelDecision
  */
 
 /**
- * What running a Parallel's branches produced: each branch's outcome in array order, the decision, the first
- * error a branch threw, which the Parallel rethrows once its step has returned the decision, and the paths of the
- * undos its branches were not allowed to start.
+ * What running a Parallel's branches produced: each branch's outcome in array order, the decision, and the first
+ * error a branch threw, which the Parallel rethrows once its step has returned the decision.
  * @typedef {{
  *   results: (SuccessState | FailureState | IoFaultState)[],
  *   decision: ParallelDecision,
- *   thrown: { error: unknown } | undefined,
- *   deferred: string[]
+ *   thrown: { error: unknown } | undefined
  * }} BranchRun
  */
 
@@ -1442,11 +1443,13 @@ const asDecision = (value, branches) => {
     if (!isObject(value)) return undefined;
     if (value.cancelled === false) return { cancelled: false, branches };
     if (value.cancelled !== true) return undefined;
-    const { branch } = value;
+    const { branch, deferred } = value;
     if (branch !== null && !isBranchIndex(branch, branches)) return undefined;
-    return value.threw === true
-        ? { cancelled: true, branch, branches, threw: true }
-        : { cancelled: true, branch, branches };
+    /** @type {ParallelDecision} */
+    const decision = { cancelled: true, branch, branches };
+    if (value.threw === true) decision.threw = true;
+    if (Array.isArray(deferred) && deferred.every(isString)) decision.deferred = [...deferred];
+    return decision;
 };
 
 /**
@@ -1875,8 +1878,10 @@ const execute = async (runtime, eff, signal, path = '', undos = []) => {
                 eff = eff.next(done.value);
                 continue;
             }
-            // A cancelled branch starts no undo, so the unit goes to `undos` unrun, its `failure` left unset.
-            if (!mayStartUndo(runtime, signal, entry.path)) {
+            // A cancelled branch starts no undo, so the unit goes to `undos` unrun, its `failure` left unset. It asks
+            // about the entry `rollback` would start with, which then asks again at once and gets the same answer, so
+            // no path is allowed here and refused later, which a replay's recorded list could not tell apart.
+            if (!mayStartUndo(runtime, signal, (own.at(-1) ?? entry).path)) {
                 undos.push(entry, ...own);
                 return stopAt(eff, done, signal);
             }
@@ -2132,10 +2137,9 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
         signal,
         branchPath,
         reproducing ? () => false : (threw, result) => threw || (!settled && result.type !== 'Success'),
-        reproducing && forced.threw === true,
+        reproducing ? forced : undefined,
         branchUndos
     );
-    const deferred = [...deferral.live];
     if (reproducing) {
         // A branch that threw has no result to check, and its throw is what is rethrown.
         const recordedTriggerSucceeded = !thrown && forced.branch !== null && results[forced.branch].type === 'Success';
@@ -2146,7 +2150,7 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
                 { path: branchPath, branch: forced.branch }
             );
         }
-        return { results, decision: forced, thrown, deferred };
+        return { results, decision: forced, thrown };
     }
     const branches = effects.length;
     const isSettled = Boolean(settled);
@@ -2159,7 +2163,9 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
               : { cancelled: false, branches, settled: isSettled };
     // A throw from any branch marked the scope, whichever branch cancelled the others first.
     if (thrown !== undefined && decision.cancelled) decision.threw = true;
-    return { results, decision, thrown, deferred };
+    // Only a cancelled scope refuses an undo, so only a cancelled decision has any to list.
+    if (decision.cancelled && deferral.live.size > 0) decision.deferred = [...deferral.live];
+    return { results, decision, thrown };
 };
 
 /**
@@ -2173,7 +2179,8 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
  * @param {AbortSignal | undefined} signal
  * @param {string} branchPath
  * @param {(threw: boolean, result: SuccessState | FailureState | IoFaultState) => boolean} cancelsOthers
- * @param {boolean} recordedThrow - A replay's recorded decision says a branch threw, so no generator flow stops
+ * @param {Extract<ParallelDecision, { cancelled: true }> | undefined} reproduced - The recorded cancellation a replay
+ *        reproduces: a recorded throw means no generator flow stops, and its `deferred` decides which undos start
  * @param {UndoEntry[][]} branchUndos - Each branch's undo list, in array order
  * @returns {Promise<{
  *   results: (SuccessState | FailureState | IoFaultState)[],
@@ -2183,20 +2190,13 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
  *   deferral: Deferral
  * }>}
  */
-const settleBranches = async (
-    runtime,
-    effects,
-    limit,
-    signal,
-    branchPath,
-    cancelsOthers,
-    recordedThrow,
-    branchUndos
-) => {
+const settleBranches = async (runtime, effects, limit, signal, branchPath, cancelsOthers, reproduced, branchUndos) => {
     const { scope, unlink } = linkedScope(signal);
-    if (recordedThrow) thrownScopes.add(scope.signal);
+    if (reproduced?.threw) thrownScopes.add(scope.signal);
+    // Every refusal needs this scope aborted or thrown and comes before the Parallel settles, so a run that refused
+    // any recorded a cancelled decision, and a replay that reproduces one follows its list in place of the signal.
     /** @type {Deferral} */
-    const deferral = { live: new Set(), recorded: undefined };
+    const deferral = { live: new Set(), recorded: reproduced && new Set(reproduced.deferred ?? []) };
     runtime.deferrals.set(scope.signal, deferral);
     /** @type {(SuccessState | FailureState | IoFaultState)[]} */
     const results = new Array(effects.length);
@@ -3156,11 +3156,13 @@ const throwIfReshaped = (recorded, step) => {
     const actual = kind === 'Command' ? step.name : kind;
     const expected =
         recordedKind === 'Command' ? /** @type {TraceEntry} */ (recorded.byPath.get(at)).command : recordedKind;
-    const flowHad = kind === 'Command' ? `flow asked for '${actual}'` : `flow has a ${kind} there`;
+    const article = (/** @type {NodeKind} */ node) => (node === 'Undo' ? 'an' : 'a');
+    const flowHad = kind === 'Command' ? `flow asked for '${actual}'` : `flow has ${article(kind)} ${kind} there`;
     const traceHad =
         recordedKind === 'Command'
             ? `trace recorded '${expected}'`
-            : `trace recorded a ${recordedKind} there${firstStepIn(recorded.entries, at, recordedKind)}`;
+            : `trace recorded ${article(recordedKind)} ${recordedKind} there` +
+              firstStepIn(recorded.entries, at, recordedKind);
     throw timeParadoxAt(`path '${at}'`, `${flowHad}, ${traceHad}`, {
         index: step.index,
         path: at,
@@ -3223,15 +3225,15 @@ const throwIfAttemptUnrecorded = (recorded, step) => {
 };
 
 /**
- * Names the first Command the trace recorded inside the Retry or Parallel at `at`, for a message.
+ * Names the first Command the trace recorded inside the Retry, Parallel or Undo at `at`, for a message.
  * @param {TraceEntry[]} entries
  * @param {string} at
  * @param {NodeKind} kind
  * @returns {string}
  */
 const firstStepIn = (entries, at, kind) => {
-    const opens = `${at}${kind === 'Retry' ? 'r' : 'p'}`;
-    const inside = entries.find((e) => e.path?.startsWith(opens) && !isDecisionEntry(e));
+    const opens = kind === 'Undo' ? [`${at}d/`, `${at}u/`] : [`${at}${kind === 'Retry' ? 'r' : 'p'}`];
+    const inside = entries.find((e) => opens.some((o) => e.path?.startsWith(o)) && !isDecisionEntry(e));
     return inside ? `, with '${inside.command}' at path '${inside.path}'` : '';
 };
 
@@ -3744,16 +3746,17 @@ const counted = (count, thing) => `${count} ${thing}${count === 1 ? '' : 's'}`;
  */
 
 /**
- * One position in a sequence of steps, as `timeTravel` draws it: a Command, or a `Parallel` or `Retry` holding a
- * sequence per branch or attempt, keyed by its number, with a fallback last.
+ * One position in a sequence of steps, as `timeTravel` draws it: a Command, or a `Parallel`, `Retry` or `Undo`
+ * holding a sequence per branch or attempt, keyed by its number, with a fallback last, or an Undo's step and undo.
  * @typedef {{ kind: 'step', narrated: NarratedStep }
- *   | { kind: 'Parallel' | 'Retry', decisionPath: string, groups: Map<number, StepSequence> }} StepNode
+ *   | { kind: 'Parallel' | 'Retry' | 'Undo', decisionPath: string, groups: Map<number, StepSequence> }} StepNode
  * @typedef {Map<number, StepNode>} StepSequence
  */
 
 /**
  * Draws the steps a replay answered as the flow they ran in, from their paths: `3p1/0r2/0` is the first step of
- * attempt 2 of the first step of branch 1 of the Parallel at position 3.
+ * attempt 2 of the first step of branch 1 of the Parallel at position 3, and `1u/0` the first step of the undo of the
+ * Undo at position 1.
  * @param {NarratedStep[]} narrated
  * @param {Map<string | undefined, any>} decisionAt - Each recorded Parallel decision, by its path
  * @returns {string[]}
@@ -3766,18 +3769,20 @@ const narrationTree = (narrated, decisionAt) => {
         let sequence = root;
         let prefix = '';
         for (const segment of segments.slice(0, -1)) {
-            const [, position, kind, group] = /** @type {RegExpExecArray} */ (/^(\d+)([pr])(\d+|f)$/.exec(segment));
+            const [, position, kind, group, undo] = /** @type {RegExpExecArray} */ (
+                /^(\d+)(?:([pr])(\d+|f)|([du]))$/.exec(segment)
+            );
             let node = /** @type {Exclude<StepNode, { kind: 'step' }> | undefined} */ (sequence.get(Number(position)));
             if (node === undefined) {
                 node = {
-                    kind: kind === 'p' ? 'Parallel' : 'Retry',
+                    kind: undo ? 'Undo' : kind === 'p' ? 'Parallel' : 'Retry',
                     decisionPath: `${prefix}${position}p`,
                     groups: new Map()
                 };
                 sequence.set(Number(position), node);
             }
-            // The fallback sorts after every attempt.
-            const key = group === 'f' ? Infinity : Number(group);
+            // The fallback sorts after every attempt, and an Undo's undo after its step.
+            const key = undo ? Number(undo === 'u') : group === 'f' ? Infinity : Number(group);
             let inner = node.groups.get(key);
             if (inner === undefined) {
                 inner = new Map();
@@ -3789,7 +3794,7 @@ const narrationTree = (narrated, decisionAt) => {
         sequence.set(Number(segments[segments.length - 1]), { kind: 'step', narrated: entry });
     }
     const nodeLine = (/** @type {Exclude<StepNode, { kind: 'step' }>} */ node) => {
-        if (node.kind === 'Retry') return 'Retry';
+        if (node.kind !== 'Parallel') return node.kind;
         const decision = decisionAt.get(node.decisionPath);
         const cancelled =
             decision?.cancelled !== true
@@ -3821,9 +3826,14 @@ const narrationTree = (narrated, decisionAt) => {
                 // Branches run at the same time, so array order is restored rather than taken from the order each
                 // first answered in, which a replay happens to keep.
                 const sorted = [...content.groups].sort(([a], [b]) => a - b);
-                const name = content.kind === 'Parallel' ? 'branch' : 'attempt';
+                const label = (/** @type {number} */ key) =>
+                    content.kind === 'Undo'
+                        ? ['step', 'undo'][key]
+                        : key === Infinity
+                          ? 'fallback'
+                          : `${content.kind === 'Parallel' ? 'branch' : 'attempt'} ${key}`;
                 draw(
-                    sorted.map(([key, group]) => [key === Infinity ? 'fallback' : `${name} ${key}`, group]),
+                    sorted.map(([key, group]) => [label(key), group]),
                     inner
                 );
             }
