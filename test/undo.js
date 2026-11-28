@@ -7,6 +7,7 @@ import {
     Command,
     Ask,
     Undo,
+    Retry,
     effectPipe,
     effectGen,
     step,
@@ -294,5 +295,112 @@ describe('Undo: units', function () {
             assert.deepEqual(await runEffect(flow(null)), Failure('c refused'));
             assert.deepEqual(t.log, expected);
         }
+    });
+});
+
+describe('Undo: reporting a failed undo', function () {
+    beforeEach(() => configureEffect());
+
+    /** Runs a flow with a listener that collects what it is told. */
+    const reported = async (/** @type {any} */ flow, /** @type {any} */ ctx = { id: 1 }) => {
+        /** @type {any[]} */
+        const reports = [];
+        const result = await runEffect(flow, ctx, {
+            onUndoFailed: (failure, context) => {
+                reports.push([failure, context]);
+            }
+        });
+        return { reports, result };
+    };
+
+    it('should report an undo that is a Command with its name, path and error', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.throws('ua')),
+            () => t.refuses('b')
+        );
+        const { reports, result } = await reported(flow(null));
+        assert.deepEqual(reports, [[{ name: 'ua', path: '0u/', error: new Error('ua') }, { id: 1 }]]);
+        assert.deepEqual(result, Failure('b refused'));
+    });
+    it('should name the Command a pipeline undo was running', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () =>
+                Undo(t.ok('a'), () =>
+                    effectPipe(
+                        () => t.ok('u1'),
+                        () => t.refuses('u2')
+                    )(null)
+                ),
+            () => t.refuses('b')
+        );
+        const { reports } = await reported(flow(null));
+        assert.equal(reports.length, 1);
+        assert.equal(reports[0][0].name, 'u2');
+    });
+    it("should report 'undo' for an undo that is a pure Failure", async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => Failure('nope')),
+            () => t.refuses('b')
+        );
+        const { reports } = await reported(flow(null));
+        assert.deepEqual(
+            reports.map((r) => r[0]),
+            [{ name: 'undo', path: '0u/', error: 'nope' }]
+        );
+    });
+    it('should report a Retry undo once, after its attempts', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => Retry(t.throws('ua'), { retries: 2, delay: 0 })),
+            () => t.refuses('b')
+        );
+        const { reports } = await reported(flow(null));
+        assert.equal(reports.length, 1);
+        assert.equal(reports[0][0].error.retryExhausted, true);
+        assert.deepEqual(t.log, ['a', 'b', 'ua', 'ua', 'ua']);
+    });
+    it('should tell two failures of one Command apart by path', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.throws('u')),
+            () => Undo(t.ok('b'), () => t.throws('u')),
+            () => t.refuses('c')
+        );
+        const { reports } = await reported(flow(null));
+        assert.deepEqual(
+            reports.map((r) => r[0].path),
+            ['1u/', '0u/']
+        );
+    });
+    it('should report nothing when the undo succeeds', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.refuses('b')
+        );
+        const { reports } = await reported(flow(null));
+        assert.deepEqual(reports, []);
+    });
+    it('should reject the run when onUndoFailed throws', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.throws('ua')),
+            () => t.refuses('b')
+        );
+        await assert.rejects(
+            runEffect(
+                flow(null),
+                {},
+                {
+                    onUndoFailed: () => {
+                        throw new Error('listener bug');
+                    }
+                }
+            ),
+            /listener bug/
+        );
     });
 });

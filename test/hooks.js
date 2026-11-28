@@ -7,6 +7,7 @@ import {
     Command,
     Retry,
     Parallel,
+    Undo,
     effectPipe,
     runEffect,
     configureEffect,
@@ -28,6 +29,29 @@ describe('configureEffect merging', function () {
             (/** @type {any} */ v) => Success(v)
         );
 
+    it("should call every layer's onUndoFailed, earliest first, and the per-call one last", async function () {
+        /** @type {string[]} */
+        const order = [];
+        configureEffect({ onUndoFailed: () => void order.push('outer') });
+        configureEffect({ onUndoFailed: async () => void order.push('inner') });
+        const flow = effectPipe(
+            () => Undo(work(), () => Failure('nope')),
+            () => Failure('stop')
+        );
+        await runEffect(flow(null), {}, { onUndoFailed: () => void order.push('call') });
+        assert.deepEqual(order, ['outer', 'inner', 'call']);
+    });
+    it('should leave out the global onUndoFailed under inherit: false', async function () {
+        /** @type {string[]} */
+        const order = [];
+        configureEffect({ onUndoFailed: () => void order.push('global') });
+        const flow = effectPipe(
+            () => Undo(work(), () => Failure('nope')),
+            () => Failure('stop')
+        );
+        await runEffect(flow(null), {}, { inherit: false });
+        assert.deepEqual(order, []);
+    });
     it('should nest onStep wrappers with the first config outermost', async function () {
         /** @type {string[]} */
         const order = [];

@@ -1229,8 +1229,12 @@ const defaultRunWrapper = async (op) => await op();
 /** @type CommandInterceptor */
 const defaultCommandInterceptor = async (command, context) => {};
 
+/**
+ * @typedef {(failure: { name: string, path: string, error: unknown }, context?: any) => Promise<void> | void} UndoFailureListener
+ */
+
 /** The hooks a configuration can set. */
-const hookNames = ['onStep', 'onRun', 'onBeforeCommand'];
+const hookNames = ['onStep', 'onRun', 'onBeforeCommand', 'onUndoFailed'];
 
 /**
  * Describes what was passed where a configuration belongs. A function there is usually one that builds hooks, as
@@ -1267,6 +1271,8 @@ const checkConfiguration = (config, source, prefix, known) => {
  * @property {RunWrapper} [onRun] - Wraps a whole run once, and is handed the run's context and the flow's input when
  *           `effectPipe` built it.
  * @property {CommandInterceptor} [onBeforeCommand] - Runs before each Command; a throw vetoes it.
+ * @property {UndoFailureListener} [onUndoFailed] - Called once for each undo that ends in a Failure, after the undos
+ *           inside it have run and before the next undo starts. A throw rejects the run.
  */
 
 /**
@@ -1332,7 +1338,8 @@ const configureEffect = (...configs) => {
 
 /**
  * Merges configurations into one, the first given outermost. `onStep` and `onRun` nest around `op`, and
- * `onBeforeCommand` interceptors run in order, the first to throw vetoing the Command. A hook no configuration
+ * `onBeforeCommand` interceptors run in order, the first to throw vetoing the Command, and `onUndoFailed` listeners
+ * run in order, each awaited. A hook no configuration
  * defines is left unset.
  *
  * @param {...(EffectConfiguration | undefined)} configs - Configurations to merge, outermost first
@@ -1366,6 +1373,12 @@ const chainHooks = (...configs) => {
     if (interceptors.length) {
         merged.onBeforeCommand = async (command, context) => {
             for (const intercept of interceptors) await intercept(command, context);
+        };
+    }
+    const listeners = /** @type {UndoFailureListener[]} */ (present('onUndoFailed'));
+    if (listeners.length) {
+        merged.onUndoFailed = async (failure, context) => {
+            for (const listen of listeners) await listen(failure, context);
         };
     }
     return merged;
@@ -1594,7 +1607,9 @@ const callAfter = (fn, ms) => {
  *   noContext: (() => Error) | undefined,
  *   unnamed: ((path: string) => Error) | undefined,
  *   onStep: StepRunner,
- *   onBeforeCommand: CommandInterceptor
+ *   onBeforeCommand: CommandInterceptor,
+ *   onUndoFailed: UndoFailureListener | undefined,
+ *   undoNames: Map<string, string>
  * }} Runtime
  */
 
@@ -1643,7 +1658,9 @@ const interpret = async (
         noContext,
         unnamed,
         onStep: resolved.onStep || defaultStepRunner,
-        onBeforeCommand: resolved.onBeforeCommand || defaultCommandInterceptor
+        onBeforeCommand: resolved.onBeforeCommand || defaultCommandInterceptor,
+        onUndoFailed: resolved.onUndoFailed,
+        undoNames: new Map()
     };
     const onRun = resolved.onRun || defaultRunWrapper;
     const calls = trackCalls(async () => {
@@ -1741,8 +1758,21 @@ const rollback = async (runtime, list, signal, handOn) => {
         /** @type {UndoEntry[]} */
         const nested = [];
         const undo = asEffect(entry.undo(entry.value, entry.failure), "Undo's undo");
-        const done = await execute(runtime, undo, undefined, entry.path, nested);
-        if (done.type !== 'Success') await rollback(runtime, nested, signal, handOn);
+        // `runCommand` replaces this with the name of each Command the undo runs, so it ends as the last one's.
+        runtime.undoNames.set(entry.path, 'undo');
+        /** @type {string | undefined} */
+        let name;
+        const done = await execute(runtime, undo, undefined, entry.path, nested).finally(() => {
+            name = runtime.undoNames.get(entry.path);
+            runtime.undoNames.delete(entry.path);
+        });
+        if (done.type !== 'Success') {
+            await rollback(runtime, nested, signal, handOn);
+            await runtime.onUndoFailed?.(
+                { name: name ?? 'undo', path: entry.path, error: /** @type {FailureState} */ (asOutcome(done)).error },
+                runtime.context
+            );
+        }
     }
 };
 
@@ -2170,6 +2200,7 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
     // the function treats as optional still takes the signal, a documented sharp edge.
     const takesSignal = signal !== undefined && cmd.length > 0;
     const calls = trackCalls(() => (takesSignal ? cmd(signal) : cmd()));
+    for (const key of runtime.undoNames.keys()) if (cmdPath.startsWith(key)) runtime.undoNames.set(key, cmdName);
     try {
         await runtime.onBeforeCommand(command, runtime.context);
     } catch (e) {

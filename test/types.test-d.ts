@@ -1189,7 +1189,7 @@ expectType<ParallelState<[number], number, never>>(
 );
 // @ts-expect-error a settled flag that may be true still matches no overload
 Parallel([Success(42)], { settled: fromConfig.flag });
-configureEffect({ onStep: fromConfig.hook, onRun: undefined, onBeforeCommand: undefined });
+configureEffect({ onStep: fromConfig.hook, onRun: undefined, onBeforeCommand: undefined, onUndoFailed: undefined });
 runEffect(configured, undefined, { onStep: fromConfig.hook, inherit: fromConfig.flag, flowName: fromConfig.name });
 const configuredRecorder = recorder({ redact: undefined, maxEntries: fromConfig.count, stack: fromConfig.flag });
 configuredRecorder.toTrace({ flowName: fromConfig.name, version: fromConfig.name });
@@ -1367,3 +1367,17 @@ expectAssignable<Effect<string, 'gone', {}>>(undoNode);
 expectType<string>(null as unknown as EffectValue<typeof undoNode>);
 // The undo's own return type is kept, so a walk calls it with no cast.
 expectType<typeof releaseSeatCmd>(undoNode.undo(undefined, undefined));
+
+// onUndoFailed is typed from its failure, and undefined is accepted under exactOptionalPropertyTypes.
+configureEffect({
+    onUndoFailed: (f) => {
+        const n: string = f.name;
+    }
+});
+runEffect(Success(1), undefined, {
+    onUndoFailed: async (f) => {
+        const n: string = f.name;
+        const p: string = f.path;
+    }
+});
+configureEffect({ onUndoFailed: undefined });

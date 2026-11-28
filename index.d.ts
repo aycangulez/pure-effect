@@ -1413,10 +1413,18 @@ export type CommandInterceptor =
     | ((command: CommandState<unknown, unknown>, context?: any) => Promise<void>)
     | ((command: CommandState<unknown, unknown>, context?: any) => void);
 
+/** An undo that ended in a Failure: the last Command it ran (else `'undo'`), the undo's path, and its error. */
+export type UndoFailure = { name: string; path: string; error: unknown };
+
+/** Called once for each undo that ends in a Failure; it need not be async. */
+export type UndoFailureListener =
+    ((failure: UndoFailure, context?: any) => Promise<void>) | ((failure: UndoFailure, context?: any) => void);
+
 export interface EffectConfiguration {
     onStep?: StepRunner | undefined;
     onRun?: RunWrapper | undefined;
     onBeforeCommand?: CommandInterceptor | undefined;
+    onUndoFailed?: UndoFailureListener | undefined;
 }
 
 /** Adds a layer of hooks and returns a function that removes it. With no arguments, removes every layer. */
