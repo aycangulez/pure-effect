@@ -7,6 +7,7 @@ import {
     Command,
     Ask,
     Parallel,
+    Undo,
     Retry,
     effectPipe,
     runEffect,
@@ -323,5 +324,57 @@ describe('examples/opentelemetry-example.js', function () {
             written[0].trace.map((/** @type {any} */ e) => e.command),
             ['cmdWork']
         );
+    });
+});
+
+describe('examples/opentelemetry-example.js and a failed undo', function () {
+    beforeEach(() => configureEffect());
+    afterEach(() => configureEffect());
+
+    it('should mark the root span of a run whose undo failed', async function () {
+        const spans = /** @type {any[]} */ ([]);
+        const tracer = /** @type {any} */ ({
+            startActiveSpan: (/** @type {string} */ name, /** @type {any} */ fn) => {
+                const span = {
+                    name,
+                    /** @type {Record<string, any>} */ attributes: {},
+                    setAttribute(/** @type {string} */ k, /** @type {any} */ v) {
+                        this.attributes[k] = v;
+                    },
+                    setStatus() {},
+                    recordException() {},
+                    end() {}
+                };
+                spans.push(span);
+                return fn(span);
+            }
+        });
+        configureEffect(telemetryHooks({ tracer }));
+        const result = await runEffect(
+            effectPipe(
+                () =>
+                    Undo(
+                        Command(() => 'a', { name: 'a' }),
+                        () =>
+                            Command(
+                                () => {
+                                    throw new Error('undo down');
+                                },
+                                { name: 'ua' }
+                            )
+                    ),
+                () =>
+                    Command(
+                        () => 'b',
+                        () => Failure('b refused'),
+                        { name: 'b' }
+                    )
+            )(null),
+            {},
+            { flowName: 'booking' }
+        );
+        assert.deepEqual(result, Failure('b refused'));
+        assert.equal(spans[0].attributes['pure_effect.undo_failed'], true);
+        assert.ok(spans.slice(1).every((s) => !('pure_effect.undo_failed' in s.attributes)));
     });
 });

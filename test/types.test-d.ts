@@ -940,6 +940,10 @@ const myInterceptor: CommandInterceptor = async (cmd, _ctx) => {
 // the runtime always passes a path and a flow name, so a hook may declare them as present
 const pathStep: StepRunner = async (name, type, op, path: string) => op();
 const namedRun: RunWrapper = async (op, flowName: string) => op();
+// an interceptor reads whether the step is part of an undo from its third argument
+const undoAware: CommandInterceptor = (cmd, ctx, step) => {
+    const u: true | undefined = step?.undo;
+};
 // a guard that throws to abort needs no async
 const syncGuard: CommandInterceptor = (cmd, ctx) => {
     if (!ctx) throw new Error('no context');

@@ -8,6 +8,7 @@ import {
     Ask,
     Undo,
     Retry,
+    Parallel,
     effectPipe,
     effectGen,
     step,
@@ -402,5 +403,111 @@ describe('Undo: reporting a failed undo', function () {
             ),
             /listener bug/
         );
+    });
+});
+
+describe('Undo: hooks', function () {
+    beforeEach(() => configureEffect());
+
+    it('should mark a step run as part of an undo with undo: true', async () => {
+        const t = track();
+        /** @type {Record<string, any>} */
+        const steps = {};
+        const flow = effectPipe(
+            () => Undo(t.ok('hold'), () => t.ok('release')),
+            () => t.refuses('charge')
+        );
+        await runEffect(
+            flow(null),
+            {},
+            {
+                onStep: async (name, type, op, path, step) => {
+                    steps[path ?? ''] = step;
+                    return await op();
+                }
+            }
+        );
+        assert.equal(steps['0u/0']?.undo, true);
+        assert.ok(!('undo' in steps['0d/0']));
+        assert.ok(!('undo' in steps['1']));
+    });
+    it('should hand onBeforeCommand the same step as onStep', async () => {
+        const t = track();
+        /** @type {any[]} */
+        const before = [];
+        /** @type {any[]} */
+        const during = [];
+        const flow = Parallel([t.ok('x'), Retry(t.ok('y'), { retries: 1, delay: 0 })]);
+        await runEffect(
+            flow,
+            {},
+            {
+                onBeforeCommand: (cmd, ctx, step) => {
+                    before.push([commandName(cmd), step]);
+                },
+                onStep: async (name, type, op, path, step) => {
+                    if (type === 'Command') during.push([name, step]);
+                    return await op();
+                }
+            }
+        );
+        assert.equal(before.length, 2);
+        assert.deepEqual(before, during);
+        assert.deepEqual(before[1][1], { attempts: [0], branches: [1], meta: { name: 'y' } });
+    });
+    it('should let a veto hook stop forward steps but let an undo through', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('hold'), () => t.ok('release')),
+            () => t.ok('charge')
+        );
+        const result = await runEffect(
+            flow(null),
+            {},
+            {
+                onBeforeCommand: (cmd, ctx, step) => {
+                    if (!step?.undo && commandName(cmd) === 'charge') throw new Error('breaker open');
+                }
+            }
+        );
+        assert.deepEqual(result, Failure(new Error('breaker open')));
+        assert.deepEqual(t.log, ['hold', 'release']);
+    });
+    it('should count a veto of an undo as a failed undo', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('hold'), () => t.ok('release')),
+            () => t.refuses('charge')
+        );
+        /** @type {any[]} */
+        const reports = [];
+        await runEffect(
+            flow(null),
+            {},
+            {
+                onBeforeCommand: (cmd, ctx, step) => {
+                    if (step?.undo) throw new Error('vetoed');
+                },
+                onUndoFailed: (failure) => {
+                    reports.push(failure);
+                }
+            }
+        );
+        assert.deepEqual(reports, [{ name: 'release', path: '0u/', error: new Error('vetoed') }]);
+        assert.deepEqual(t.log, ['hold', 'charge']);
+    });
+    it('should pass step on through every onBeforeCommand layer', async () => {
+        const t = track();
+        /** @type {any[]} */
+        const seen = [];
+        configureEffect({ onBeforeCommand: (cmd, ctx, step) => void seen.push(step) });
+        await runEffect(
+            Undo(t.ok('a'), () => t.ok('ua')),
+            {},
+            { onBeforeCommand: (cmd, ctx, step) => void seen.push(step) }
+        );
+        assert.equal(seen.length, 2);
+        assert.deepEqual(seen[0], { attempts: [], branches: [], meta: { name: 'a' } });
+        assert.deepEqual(seen[1], seen[0]);
     });
 });

@@ -1366,6 +1366,8 @@ export type StepInfo = {
     branches: readonly number[];
     /** The Command's `meta`, and `undefined` for one that has none and for a `Parallel`. */
     meta: CommandMeta | undefined;
+    /** `true` for a step run as part of an undo, and absent for every other step. */
+    undo?: true | undefined;
 };
 
 /**
@@ -1408,10 +1410,13 @@ export type RunWrapper = (
 ) => Promise<SuccessState<unknown> | FailureState<unknown>>;
 
 // A union, so a JSDoc `@type` on an async function fits it too.
-/** Runs before each Command; throw to stop it. It need not be async. */
+/**
+ * Runs before each Command; throw to stop it. It need not be async. `step` is what `onStep` is told about the same
+ * Command, so a hook can let an undo through by checking `step.undo`.
+ */
 export type CommandInterceptor =
-    | ((command: CommandState<unknown, unknown>, context?: any) => Promise<void>)
-    | ((command: CommandState<unknown, unknown>, context?: any) => void);
+    | ((command: CommandState<unknown, unknown>, context?: any, step?: StepInfo) => Promise<void>)
+    | ((command: CommandState<unknown, unknown>, context?: any, step?: StepInfo) => void);
 
 /** An undo that ended in a Failure: the last Command it ran (else `'undo'`), the undo's path, and its error. */
 export type UndoFailure = { name: string; path: string; error: unknown };

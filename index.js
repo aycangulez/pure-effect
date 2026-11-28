@@ -1199,8 +1199,8 @@ const effectGen = (body) => {
 
 /**
  * What a step hook is told about its step beyond the name: the attempt at each Retry and the branch at each Parallel
- * on its path, outermost first, and a Command's `meta`.
- * @typedef {{ attempts: number[], branches: number[], meta: any }} StepInfo
+ * on its path, outermost first, a Command's `meta`, and `undo: true` for a step run as part of an undo.
+ * @typedef {{ attempts: number[], branches: number[], meta: any, undo?: true }} StepInfo
  */
 /**
  * Wraps one Command, or one Parallel, whose `op` runs the branches and returns the decision, so a hook must call it.
@@ -1225,9 +1225,9 @@ const defaultStepRunner = async (name, type, op) => await op();
 /** @type RunWrapper */
 const defaultRunWrapper = async (op) => await op();
 
-/** @typedef {(command: CommandState, context?: any) => Promise<any>} CommandInterceptor */
+/** @typedef {(command: CommandState, context?: any, step?: StepInfo) => Promise<any>} CommandInterceptor */
 /** @type CommandInterceptor */
-const defaultCommandInterceptor = async (command, context) => {};
+const defaultCommandInterceptor = async (command, context, step) => {};
 
 /**
  * @typedef {(failure: { name: string, path: string, error: unknown }, context?: any) => Promise<void> | void} UndoFailureListener
@@ -1371,8 +1371,8 @@ const chainHooks = (...configs) => {
         );
     }
     if (interceptors.length) {
-        merged.onBeforeCommand = async (command, context) => {
-            for (const intercept of interceptors) await intercept(command, context);
+        merged.onBeforeCommand = async (command, context, step) => {
+            for (const intercept of interceptors) await intercept(command, context, step);
         };
     }
     const listeners = /** @type {UndoFailureListener[]} */ (present('onUndoFailed'));
@@ -1535,13 +1535,24 @@ const numbersAlong = (path, mark) =>
 const branchesOf = (path) => numbersAlong(path, 'p');
 
 /**
+ * Whether a path runs inside an undo: one of its segments is `<n>u`, which `rollback` opens for each undo.
+ * @param {string} path
+ * @returns {boolean}
+ */
+const insideUndo = (path) => path.split('/').some((segment) => /^\d+u$/.test(segment));
+
+/**
  * What a step hook is told about the step at `path`: the attempt at each Retry along it, outermost first and 0 for a
- * first try, from the `r` segments `runRetry` opens, the branches, and the Command's `meta`.
+ * first try, from the `r` segments `runRetry` opens, the branches, the Command's `meta`, and `undo: true` inside an
+ * undo (the key is absent otherwise).
  * @param {string} path
  * @param {any} [meta]
  * @returns {StepInfo}
  */
-const stepInfo = (path, meta) => ({ attempts: numbersAlong(path, 'r'), branches: branchesOf(path), meta });
+const stepInfo = (path, meta) => {
+    const info = { attempts: numbersAlong(path, 'r'), branches: branchesOf(path), meta };
+    return insideUndo(path) ? { ...info, undo: true } : info;
+};
 
 /** The longest wait `setTimeout` can hold, about 24.8 days; a longer one fires at once. */
 const longestWait = 2 ** 31 - 1;
@@ -2201,8 +2212,9 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
     const takesSignal = signal !== undefined && cmd.length > 0;
     const calls = trackCalls(() => (takesSignal ? cmd(signal) : cmd()));
     for (const key of runtime.undoNames.keys()) if (cmdPath.startsWith(key)) runtime.undoNames.set(key, cmdName);
+    const step = stepInfo(cmdPath, command.meta);
     try {
-        await runtime.onBeforeCommand(command, runtime.context);
+        await runtime.onBeforeCommand(command, runtime.context, step);
     } catch (e) {
         if (hasMark(e, harnessError)) throw e;
         return Failure(e);
@@ -2210,7 +2222,7 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
     // Again, since an interceptor can wait (a rate limiter, say) while a sibling fails.
     if (signal?.aborted) return cancelledBranch();
     try {
-        const returned = await runtime.onStep(cmdName, 'Command', calls.op, cmdPath, stepInfo(cmdPath, command.meta));
+        const returned = await runtime.onStep(cmdName, 'Command', calls.op, cmdPath, step);
         // A hook that returned without awaiting `op` is judged as though it had awaited it.
         const unwaited = returned === undefined && calls.running;
         if (unwaited) await calls.latest;
