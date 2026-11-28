@@ -142,9 +142,11 @@ describe("Undo: the run's boundary", function () {
             )(null)
         );
         await runEffect(Undo(t.refuses('a'), undo));
+        await runEffect(Undo(t.throws('a'), undo));
         assert.deepEqual(seen, [
             { value: 'a', failure: undefined },
-            { value: undefined, failure: Failure('a refused') }
+            { value: undefined, failure: Failure('a refused') },
+            { value: undefined, failure: Failure(new Error('a')) }
         ]);
     });
     it('should keep running the other undos after one fails', async () => {
@@ -463,5 +465,136 @@ describe('Undo: hooks', function () {
         assert.equal(seen.length, 2);
         assert.deepEqual(seen[0], { attempts: [], branches: [], meta: { name: 'a' } });
         assert.deepEqual(seen[1], seen[0]);
+    });
+});
+
+describe('Undo: Retry', function () {
+    beforeEach(() => configureEffect());
+
+    /** A Command that throws the first time it is called and succeeds after. */
+    const flaky = (/** @type {string[]} */ log, /** @type {string} */ name) => {
+        let calls = 0;
+        return Command(
+            async () => {
+                log.push(name);
+                if (calls++ === 0) throw new Error(name);
+                return name;
+            },
+            { name }
+        );
+    };
+
+    it('should undo a failed attempt before trying the unit again', async () => {
+        const t = track();
+        const b = flaky(t.log, 'b');
+        const unit = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => b
+        );
+        const result = await runEffect(Retry(unit(null), { retries: 2, delay: 0 }));
+        assert.deepEqual(result, Success('b'));
+        assert.deepEqual(t.log, ['a', 'b', 'ua', 'a', 'b']);
+    });
+    it("should decide on the attempt's error whatever its undos did", async () => {
+        const t = track();
+        /** @type {any[]} */ const asked = [];
+        const b = flaky(t.log, 'b');
+        const unit = effectPipe(
+            () => Undo(t.ok('a'), () => t.refuses('ua')),
+            () => b
+        );
+        const result = await runEffect(
+            Retry(unit(null), {
+                retries: 2,
+                delay: 0,
+                retryIf: (error) => (asked.push(error), true)
+            })
+        );
+        assert.deepEqual(result, Success('b'));
+        assert.deepEqual(asked, [new Error('b')]);
+    });
+    it("should hand a successful attempt's undos to the run", async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Retry(Undo(t.ok('a'), () => t.ok('ua'))),
+            () => t.refuses('c')
+        );
+        assert.equal((await runEffect(flow(null))).type, 'Failure');
+        assert.deepEqual(t.log, ['a', 'c', 'ua']);
+    });
+    it("should keep the fallback's work and undo each failed attempt", async () => {
+        for (const later of [false, true]) {
+            const t = track();
+            const retry = Retry(
+                effectPipe(
+                    () => Undo(t.ok('a'), () => t.ok('ua')),
+                    () => t.throws('b')
+                )(null),
+                { retries: 1, delay: 0, onExhausted: () => Undo(t.ok('cached'), () => t.ok('uncache')) }
+            );
+            const flow = later
+                ? effectPipe(
+                      () => retry,
+                      () => t.refuses('z')
+                  )(null)
+                : retry;
+            const result = await runEffect(flow);
+            if (later) {
+                assert.equal(result.type, 'Failure');
+                assert.deepEqual(t.log, ['a', 'b', 'ua', 'a', 'b', 'ua', 'cached', 'z', 'uncache']);
+            } else {
+                assert.deepEqual(result, Success('cached'));
+                assert.deepEqual(t.log, ['a', 'b', 'ua', 'a', 'b', 'ua', 'cached']);
+            }
+        }
+    });
+    it('should report a failed undo in an attempt the next attempt recovers from', async () => {
+        const t = track();
+        /** @type {any[]} */ const reports = [];
+        const b = flaky(t.log, 'b');
+        const unit = effectPipe(
+            () => Undo(t.ok('a'), () => t.refuses('ua')),
+            () => b
+        );
+        const result = await runEffect(
+            Retry(unit(null), { retries: 1, delay: 0 }),
+            {},
+            { onUndoFailed: (failure) => void reports.push(failure.path) }
+        );
+        assert.deepEqual(result, Success('b'));
+        assert.deepEqual(reports, ['0r0/0u/']);
+    });
+    it('should compose Undo(Retry(c), u) and Retry(Undo(c, u))', async () => {
+        for (const make of [
+            (/** @type {any} */ t) => Undo(Retry(t.ok('c'), { delay: 0 }), () => t.ok('u')),
+            (/** @type {any} */ t) =>
+                Retry(
+                    Undo(t.ok('c'), () => t.ok('u')),
+                    { delay: 0 }
+                )
+        ]) {
+            const t = track();
+            const flow = effectPipe(
+                () => make(t),
+                () => t.refuses('z')
+            );
+            assert.equal((await runEffect(flow(null))).type, 'Failure');
+            assert.deepEqual(t.log, ['c', 'z', 'u']);
+        }
+    });
+    it('should hand the undo the exhaustion after a Retry gave up, and the error onExhausted returned', async () => {
+        const t = track();
+        /** @type {any[]} */ const seen = [];
+        const undo = (/** @type {any} */ v, /** @type {any} */ f) => (seen.push(f), t.ok('u'));
+        await runEffect(Undo(Retry(t.throws('charge'), { retries: 1, delay: 0 }), undo));
+        assert.equal(seen[0].error.retryExhausted, true);
+        assert.equal(seen[0].error.lastError.message, 'charge');
+        await runEffect(
+            Undo(
+                Retry(t.throws('charge'), { retries: 1, delay: 0, onExhausted: () => Failure({ code: 'declined' }) }),
+                undo
+            )
+        );
+        assert.deepEqual(seen[1].error, { code: 'declined' });
     });
 });

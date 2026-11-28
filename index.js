@@ -1841,7 +1841,7 @@ const execute = async (runtime, eff, signal, path = '', undos = []) => {
         }
         const outcome =
             eff.type === 'Retry'
-                ? await runRetry(runtime, eff, signal, stepPath)
+                ? await runRetry(runtime, eff, signal, stepPath, undos)
                 : eff.type === 'Parallel'
                   ? await runParallel(runtime, eff, signal, stepPath)
                   : await runCommand(runtime, eff, signal, stepPath);
@@ -1898,14 +1898,17 @@ const retriesAfter = (retryIf, lastError, attempt) => {
  * Runs a Retry's wrapped tree until it succeeds, runs out of attempts or its `retryIf` gives up, then its fallback if
  * it has one.
  * Each attempt opens its own path prefix, and so does the fallback.
+ * Each attempt is a boundary with its own undo list: a failed one is undone before the Retry decides what to do
+ * next, and any other hands its undos to `undos`, as the fallback's run straight into it.
  *
  * @param {Runtime} runtime
  * @param {RetryState} retry
  * @param {AbortSignal | undefined} signal
  * @param {string} stepPath
+ * @param {UndoEntry[]} undos
  * @returns {Promise<SuccessState | FailureState | IoFaultState>}
  */
-const runRetry = async (runtime, retry, signal, stepPath) => {
+const runRetry = async (runtime, retry, signal, stepPath, undos) => {
     const given = Object.entries(retry.options ?? {}).filter(([, value]) => value !== undefined);
     const opts = /** @type {typeof defaultRetryOptions & RetryState['options']} */ ({
         ...defaultRetryOptions,
@@ -1925,10 +1928,16 @@ const runRetry = async (runtime, retry, signal, stepPath) => {
         // After the wait, so a branch cancelled mid-backoff makes no further attempt.
         if (signal?.aborted) return cancelledBranch();
         // The attempt's number in the path is what `stepInfo` hands a step hook.
-        const result = await execute(runtime, retry.effect, signal, `${stepPath}r${attempt}/`);
-        // Only an I/O fault is retried. An abort passes through unwrapped.
-        if (result.type !== 'IoFault') return result;
+        /** @type {UndoEntry[]} */
+        const own = [];
+        const result = await execute(runtime, retry.effect, signal, `${stepPath}r${attempt}/`, own);
+        // Only an I/O fault is retried. An abort passes through unwrapped, with its undos left to the run.
+        if (result.type !== 'IoFault') {
+            undos.push(...own);
+            return result;
+        }
         lastError = result.error;
+        await rollback(runtime, own, signal, undos);
         made = attempt;
         // A cancelled branch makes no further attempt, so `retryIf` is not asked about one.
         if (attempt < retries && !signal?.aborted && !retriesAfter(retryIf, lastError, attempt + 1)) break;
@@ -1938,7 +1947,13 @@ const runRetry = async (runtime, retry, signal, stepPath) => {
     if (typeof onExhausted !== 'function') return IoFault(exhausted);
     if (signal?.aborted) return cancelledBranch();
     // A failing fallback propagates as it is, not wrapped as another exhaustion.
-    return execute(runtime, asEffect(onExhausted(exhausted), "Retry option 'onExhausted'"), signal, `${stepPath}rf/`);
+    return execute(
+        runtime,
+        asEffect(onExhausted(exhausted), "Retry option 'onExhausted'"),
+        signal,
+        `${stepPath}rf/`,
+        undos
+    );
 };
 
 /**
