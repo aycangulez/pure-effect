@@ -2530,7 +2530,7 @@ describe('pure-effect/flight-recorder', function () {
         refused({ sample: { perMinute: 0 } }, /sample\.perMinute must be a positive integer, got the number 0\./);
         refused(
             { sample: { success: 1 } },
-            /sample has no key named 'success'; its keys are threw, failed, succeeded, perMinute, flows\./
+            /sample has no key named 'success'; its keys are undoFailed, threw, failed, succeeded, perMinute, flows\./
         );
         refused({ sample: { flows: [] } }, /sample\.flows must be an object, got an array\./);
         refused(
@@ -2574,5 +2574,145 @@ describe('pure-effect/flight-recorder', function () {
             written.map((t) => t.initialInput),
             ['a']
         );
+    });
+
+    describe('failed undos', function () {
+        /** A run that succeeds on its second attempt, after the first attempt's undo of `a` fails. */
+        const undoFailsThenSucceeds = () => {
+            let tries = 0;
+            return Retry(
+                Undo(
+                    Command(
+                        async () => 'a',
+                        () =>
+                            Command(
+                                async () => {
+                                    if (tries++ === 0) throw new Error('b');
+                                    return 'b';
+                                },
+                                { name: 'b' }
+                            ),
+                        { name: 'a' }
+                    ),
+                    () =>
+                        Command(
+                            async () => {
+                                throw new Error('ua');
+                            },
+                            { name: 'ua' }
+                        )
+                ),
+                { retries: 2, delay: 0 }
+            );
+        };
+        const quiet = { onUndoFailed: () => {}, onWarning: () => {} };
+
+        it("should keep a run that succeeded after an attempt's undo failed, with the default keep and sample", async function () {
+            for (const extra of [{}, { sample: {} }]) {
+                /** @type {any[]} */
+                const written = [];
+                const off = enableRecording({ ...quiet, ...extra, sink: (t) => void written.push(t) });
+                const result = await runEffect(undoFailsThenSucceeds(), undefined, { flowName: 'attempt' });
+                off();
+                assert.equal(result.type, 'Success');
+                assert.equal(written.length, 1, `kept with ${JSON.stringify(extra)}`);
+                assert.equal(written[0].undoFailed[0].name, 'ua');
+            }
+        });
+
+        it("should hand keep the run's failed undos as its fourth argument", async function () {
+            /** @type {any[]} */
+            const seen = [];
+            const off = enableRecording({
+                ...quiet,
+                keep: (result, entries, flowName, undoFailed) => (seen.push([flowName, undoFailed]), false)
+            });
+            await runEffect(undoFailsThenSucceeds(), undefined, { flowName: 'attempt' });
+            await runEffect(
+                Command(async () => 1, { name: 'plain' }),
+                undefined,
+                { flowName: 'plain' }
+            );
+            off();
+            assert.equal(seen[0][0], 'attempt');
+            assert.equal(seen[0][1].length, 1);
+            assert.equal(seen[0][1][0].name, 'ua');
+            assert.equal(seen[0][1][0].error.message, 'ua', 'the live error, not a trace copy');
+            assert.deepEqual(seen[1], ['plain', []]);
+        });
+
+        it('should let sample.undoFailed: 0 drop such a run, and refuse sample.undoFailed: 2', async function () {
+            /** @type {any[]} */
+            const written = [];
+            const off = enableRecording({
+                ...quiet,
+                sample: { undoFailed: 0 },
+                sink: (t) => void written.push(t)
+            });
+            await runEffect(undoFailsThenSucceeds());
+            off();
+            assert.equal(written.length, 0);
+            assert.throws(() => recordingHooks({ sample: { undoFailed: 2 } }), {
+                name: 'TypeError',
+                message: /sample\.undoFailed must be a number from 0 to 1/
+            });
+        });
+
+        it('should report failed undos to onUndoFailed once per run, kept or not', async function () {
+            /** @type {any[]} */
+            const reports = [];
+            const off = enableRecording({
+                keep: () => false,
+                onWarning: () => {},
+                onUndoFailed: (failures, flowName) => void reports.push([flowName, failures])
+            });
+            await runEffect(undoFailsThenSucceeds(), undefined, { flowName: 'attempt' });
+            await runEffect(
+                Command(async () => 1, { name: 'plain' }),
+                undefined,
+                { flowName: 'plain' }
+            );
+            off();
+            assert.equal(reports.length, 1, 'a run with no failed undo reports nothing');
+            assert.equal(reports[0][0], 'attempt');
+            assert.deepEqual(
+                reports[0][1].map((/** @type {any} */ f) => [f.name, f.path, f.error.message]),
+                [['ua', '0r0/0u/', 'ua']]
+            );
+        });
+
+        it("should send a throw from onUndoFailed to onSinkError and leave the run's result alone", async function () {
+            /** @type {any[]} */
+            const errors = [];
+            /** @type {any[]} */
+            const written = [];
+            const off = enableRecording({
+                onWarning: () => {},
+                onUndoFailed: () => {
+                    throw new Error('report broke');
+                },
+                onSinkError: (error, flowName) => void errors.push([flowName, /** @type {Error} */ (error).message]),
+                sink: (t) => void written.push(t)
+            });
+            const result = await runEffect(undoFailsThenSucceeds(), undefined, { flowName: 'attempt' });
+            off();
+            assert.equal(result.type, 'Success');
+            assert.deepEqual(errors, [['attempt', 'report broke']]);
+            assert.equal(written.length, 1, 'the trace was still stored');
+        });
+
+        it("should store the trace's undoFailed through redact", async function () {
+            /** @type {any[]} */
+            const written = [];
+            const off = enableRecording({
+                ...quiet,
+                redact: (value, name, kind) =>
+                    kind === 'error' && name === 'ua' ? { __error: true, message: 'hidden' } : value,
+                sink: (t) => void written.push(t)
+            });
+            await runEffect(undoFailsThenSucceeds());
+            off();
+            assert.equal(written[0].undoFailed[0].error.message, 'hidden');
+        });
     });
 });
