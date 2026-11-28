@@ -1129,6 +1129,54 @@ describe('Undo: replay', function () {
         assert.equal(replayed.log.at(-2), '0p1/0d/1u/2', 'no undo step is asked for after the one that threw');
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
+    it('should hand on an undo production refused when a replay cuts its step short', async () => {
+        const t = track();
+        /** @type {any[]} */ const seen = [];
+        const unit = effectPipe(
+            () => afterCancel(t.log, 'b1'),
+            () => t.ok('b2')
+        );
+        const flow = () => Parallel([t.refuses('a'), Undo(unit(null), (v, f) => (seen.push(f), t.ok('ub')))]);
+        const live = watch();
+        const { result, trace } = await recordEffect(flow());
+        live.remove();
+        assert.deepEqual(t.log, ['a', 'b1', 'ub']);
+        assert.deepEqual(live.log, ['0p', '0p0/0', '0p1/0d/0', 'settled', '0p1/0u/0']);
+        t.log.length = 0;
+        const replayed = watch();
+        const replay = await replayEffect(flow(), trace, { hooks: true });
+        replayed.remove();
+        assert.deepEqual(replay.result, result);
+        assert.deepEqual(replay.unreached, [], "the undo is answered in the run's rollback");
+        // The replay asks for b2, which production never reached, and the cut stops the branch there.
+        assert.deepEqual(replayed.log, ['0p', '0p0/0', '0p1/0d/0', '0p1/0d/1', 'settled', '0p1/0u/0']);
+        assert.deepEqual(seen, [undefined, undefined]);
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+    it('should start no undo in a replay for an Undo a cancellation skipped in production', async () => {
+        const t = track();
+        /** @type {any[]} */ const called = [];
+        /** @type {any[]} */ const reports = [];
+        configureEffect({ onUndoFailed: (failure) => void reports.push(failure) });
+        const branch = effectPipe(
+            () => Undo(afterCancel(t.log, 'x'), () => t.ok('ux')),
+            () => Undo(t.ok('y', { id: 'y1' }), (held) => (called.push(held), t.ok(`uy:${held.id}`)))
+        );
+        const flow = () => Parallel([t.refuses('a'), branch(null)]);
+        const { result, trace } = await recordEffect(flow());
+        assert.deepEqual(result, Failure('a refused'));
+        assert.deepEqual(t.log, ['a', 'x', 'ux']);
+        assert.deepEqual(called, [], 'production skipped the second Undo');
+        for (const hooks of [false, true]) {
+            t.log.length = 0;
+            const replay = await replayEffect(flow(), trace, { hooks });
+            assert.deepEqual(replay.result, result);
+            assert.deepEqual(replay.unreached, []);
+            assert.deepEqual(called, [], 'the replay starts no undo production never registered');
+            assert.deepEqual(reports, []);
+            assert.deepEqual(t.log, [], 'a replay runs no Command');
+        }
+    });
     it("should run a missing undo step live under onMissing: 'execute' and nowhere else", async () => {
         const t = track();
         const flow = effectPipe(

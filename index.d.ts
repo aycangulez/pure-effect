@@ -1385,7 +1385,7 @@ export type StepRunner = (
 /**
  * Which branch, if any, cancelled a `Parallel`, whether it threw, how many branches it had, and whether it was settled;
  * `branch: null` means an enclosing one did. A replay refuses a `Parallel` whose count or `settled` differs, and a
- * decision without one is not checked by it. `deferred` lists, by path, the undos its cancelled branches handed on.
+ * decision without one is not checked by it. `deferred` lists, by path, the undos its branches were refused, which a replay follows.
  */
 export type ParallelDecision =
     | { cancelled: false; branches?: number | undefined; settled?: boolean | undefined }

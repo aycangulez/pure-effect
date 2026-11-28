@@ -1403,7 +1403,7 @@ const cancelledBranch = () =>
  * branch threw, which marked the scope, so a replay stops no generator flow there, as production did not once the
  * throw came. `deferred` lists the undos its branches were not allowed to start, by path, since a replay reproduces a
  * cancellation without aborting the scope, and an undo handed on runs later at the same path, so the trace cannot show
- * where it ran.
+ * where it ran. An entry handed on behind a refused one is not listed, since nothing asked about it.
  * @typedef {{ cancelled: false, branches: number, settled?: boolean }
  *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true, deferred?: string[] }
  * } ParallelDecision
@@ -1457,6 +1457,23 @@ const asDecision = (value, branches) => {
  * `resolveByPath` raises it, and `runCommand` and `runParallel` catch it and stop the branch there, as production did.
  */
 const replayCut = Symbol('pure-effect.replayCut');
+
+/**
+ * The errors of the Failures a cut stopped a branch with, so an `Undo` whose step a cut stopped can tell that
+ * production never ran it.
+ * @type {WeakSet<object>}
+ */
+const cutErrors = new WeakSet();
+
+/**
+ * The Failure a branch stops with when a replay cuts it, as production's cancellation did.
+ * @returns {FailureState}
+ */
+const cutBranch = () => {
+    const stopped = cancelledBranch();
+    cutErrors.add(stopped.error);
+    return stopped;
+};
 
 /**
  * @param {string} path
@@ -1878,10 +1895,16 @@ const execute = async (runtime, eff, signal, path = '', undos = []) => {
                 eff = eff.next(done.value);
                 continue;
             }
-            // A cancelled branch starts no undo, so the unit goes to `undos` unrun, its `failure` left unset. It asks
-            // about the entry `rollback` would start with, which then asks again at once and gets the same answer, so
-            // no path is allowed here and refused later, which a replay's recorded list could not tell apart.
-            if (!mayStartUndo(runtime, signal, (own.at(-1) ?? entry).path)) {
+            // It asks about the entry `rollback` would start with, which then asks again at once and gets the same
+            // answer, so no path is allowed here and refused later, which a replay's recorded list could not tell apart.
+            const first = (own.at(-1) ?? entry).path;
+            // A step a replay cut short never ran in production. Unless production refused its undo here, its
+            // cancellation skipped this Undo before it started, so it registers nothing.
+            const cut = cutErrors.has(/** @type {FailureState} */ (asOutcome(done)).error);
+            if (cut && !(signal && runtime.deferrals.get(signal)?.recorded?.has(first)))
+                return stopAt(eff, done, signal);
+            // A cancelled branch starts no undo, so the unit goes to `undos` unrun, its `failure` left unset.
+            if (!mayStartUndo(runtime, signal, first)) {
                 undos.push(entry, ...own);
                 return stopAt(eff, done, signal);
             }
@@ -2047,7 +2070,7 @@ const runParallel = async (runtime, parallel, signal, stepPath, undos) => {
         // Parallel, and `stopSkipped` tells the flows built in its branches, as production's cancellation did.
         if (hasMark(e, replayCut)) {
             parallel.effects.forEach((branch) => stopSkipped(branch, cancelledBranch(), signal));
-            return cancelledBranch();
+            return cutBranch();
         }
         throw e;
     }
@@ -2333,7 +2356,7 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
         return Success(returned);
     } catch (e) {
         // A cut from `fromTrace`: production stopped this branch before this step.
-        if (hasMark(e, replayCut)) return cancelledBranch();
+        if (hasMark(e, replayCut)) return cutBranch();
         if (hasMark(e, harnessError)) throw e;
         // After the function succeeded, a throw is a bug in a hook, the lost result above included. From a hook that
         // never called `op` it is a fault, which is how replay reports a recorded error.
