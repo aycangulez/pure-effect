@@ -3,13 +3,13 @@
 // Contents. Each section is a `#region`, so an editor can fold it.
 //
 // 1. Types: the JSDoc shapes of the nodes a flow is made of.
-// 2. Building flows: the constructors; the checks, error messages and kinds of failure the later sections
+// 2. Building flows: the constructors, `Undo` among them; the checks, error messages and kinds of failure the later sections
 //    share, `checkOptions` and `Retry`'s defaults among them; `effectPipe`, with the `chain` that joins its
 //    steps, the stop listeners and `restarts` `chain` keeps for generator flows, and the `flowInputs` it records
 //    for `onRun` and `recordEffect`; and `step` and `effectGen`, which build a flow from a generator function.
 // 3. Configuration: the hook types and their defaults, `configureEffect` and its layers, and `chainHooks`, which
 //    merges them.
-// 4. Running flows: the helpers `Retry`, `Parallel` and Commands run on; `interpret`, which builds a run's
+// 4. Running flows: the helpers `Retry`, `Parallel`, `Undo` and Commands run on; `interpret`, which builds a run's
 //    `Runtime`, then `stopAt`, which tells a waiting generator flow its step stopped, `ownRun`, which builds a
 //    generator flow again for each execution after its first, `execute` and a function for each kind of node,
 //    which each take it; and `runEffect`.
