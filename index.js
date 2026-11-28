@@ -1898,8 +1898,8 @@ const retriesAfter = (retryIf, lastError, attempt) => {
  * Runs a Retry's wrapped tree until it succeeds, runs out of attempts or its `retryIf` gives up, then its fallback if
  * it has one.
  * Each attempt opens its own path prefix, and so does the fallback.
- * Each attempt is a boundary with its own undo list: a failed one is undone before the Retry decides what to do
- * next, and any other hands its undos to `undos`, as the fallback's run straight into it.
+ * Each attempt is a boundary with its own undo list: one that fails is undone before the Failure or the Retry's next
+ * move, and only a successful one hands its undos to `undos`. The fallback registers straight into `undos`.
  *
  * @param {Runtime} runtime
  * @param {RetryState} retry
@@ -1931,9 +1931,13 @@ const runRetry = async (runtime, retry, signal, stepPath, undos) => {
         /** @type {UndoEntry[]} */
         const own = [];
         const result = await execute(runtime, retry.effect, signal, `${stepPath}r${attempt}/`, own);
-        // Only an I/O fault is retried. An abort passes through unwrapped, with its undos left to the run.
-        if (result.type !== 'IoFault') {
+        // Only an I/O fault is retried. An abort passes through unwrapped, after its attempt's undos have run.
+        if (result.type === 'Success') {
             undos.push(...own);
+            return result;
+        }
+        if (result.type !== 'IoFault') {
+            await rollback(runtime, own, signal, undos);
             return result;
         }
         lastError = result.error;

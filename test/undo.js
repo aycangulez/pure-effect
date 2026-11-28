@@ -597,4 +597,31 @@ describe('Undo: Retry', function () {
         );
         assert.deepEqual(seen[1].error, { code: 'declined' });
     });
+    it('should undo an attempt that returns a Failure before the Failure leaves it', async () => {
+        const t = track();
+        const unit = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.refuses('b')
+        );
+        const flow = effectGen(function* () {
+            try {
+                yield* step(Retry(unit(null), { delay: 0 }));
+            } finally {
+                t.log.push('finally');
+            }
+            return Success(null);
+        });
+        assert.equal((await runEffect(flow(null))).type, 'Failure');
+        assert.deepEqual(t.log, ['a', 'b', 'ua', 'finally']);
+    });
+    it('should undo every attempt when the Retry is exhausted with no onExhausted', async () => {
+        const t = track();
+        const unit = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.throws('b')
+        );
+        const result = await runEffect(Retry(unit(null), { retries: 1, delay: 0 }));
+        assert.equal(result.type, 'Failure');
+        assert.deepEqual(t.log, ['a', 'b', 'ua', 'a', 'b', 'ua']);
+    });
 });
