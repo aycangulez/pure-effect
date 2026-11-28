@@ -5,6 +5,7 @@ import {
     Success,
     Failure,
     Command,
+    Ask,
     Undo,
     effectPipe,
     effectGen,
@@ -92,5 +93,206 @@ describe('Undo: the node', function () {
             return Success(s);
         });
         assert.deepEqual(await runEffect(flow(null)), Success('s1'));
+    });
+});
+
+describe("Undo: the run's boundary", function () {
+    beforeEach(() => configureEffect());
+
+    it('should run undos latest first when the run ends in a returned Failure', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => Undo(t.ok('b'), () => t.ok('ub')),
+            () => t.refuses('c')
+        );
+        assert.deepEqual(await runEffect(flow(null)), Failure('c refused'));
+        assert.deepEqual(t.log, ['a', 'b', 'c', 'ub', 'ua']);
+    });
+    it('should drop every undo when the run succeeds', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => Undo(t.ok('b'), () => t.ok('ub')),
+            () => t.ok('c')
+        );
+        assert.deepEqual(await runEffect(flow(null)), Success('c'));
+        assert.deepEqual(t.log, ['a', 'b', 'c']);
+    });
+    it('should undo a step that threw, since the call may have gone through', async () => {
+        const t = track();
+        const result = await runEffect(Undo(t.throws('a'), () => t.ok('ua')));
+        assert.equal(result.type, 'Failure');
+        assert.ok(result.type === 'Failure' && result.error instanceof Error && result.error.message === 'a');
+        assert.deepEqual(t.log, ['a', 'ua']);
+    });
+    it('should hand the undo the value on success and the Failure on failure', async () => {
+        const t = track();
+        /** @type {any[]} */ const seen = [];
+        const undo = (/** @type {any} */ value, /** @type {any} */ failure) => (
+            seen.push({ value, failure }),
+            t.ok('u')
+        );
+        await runEffect(
+            effectPipe(
+                () => Undo(t.ok('a'), undo),
+                () => t.refuses('c')
+            )(null)
+        );
+        await runEffect(Undo(t.refuses('a'), undo));
+        assert.deepEqual(seen, [
+            { value: 'a', failure: undefined },
+            { value: undefined, failure: Failure('a refused') }
+        ]);
+    });
+    it('should keep running the other undos after one fails', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => Undo(t.ok('b'), () => t.refuses('ub')),
+            () => t.refuses('c')
+        );
+        assert.deepEqual(await runEffect(flow(null)), Failure('c refused'));
+        assert.deepEqual(t.log, ['a', 'b', 'c', 'ub', 'ua']);
+    });
+    it("should undo nothing when a step's next throws", async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => {
+                throw new Error('step bug');
+            }
+        );
+        await assert.rejects(runEffect(flow(null)), /step bug/);
+        assert.deepEqual(t.log, ['a']);
+    });
+    it("should reject at once when an undo's own code throws, leaving the rest", async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () =>
+                Undo(t.ok('b'), () => {
+                    throw new Error('bug');
+                }),
+            () => t.refuses('c')
+        );
+        await assert.rejects(runEffect(flow(null)), /bug/);
+        assert.deepEqual(t.log, ['a', 'b', 'c']);
+    });
+    it("should reject when an undo reads its failed step's value", async () => {
+        const t = track();
+        const flow = Undo(t.refuses('a'), (/** @type {any} */ held) => t.ok(held.id));
+        await assert.rejects(runEffect(flow), TypeError);
+        assert.deepEqual(t.log, ['a']);
+    });
+    it("should reject with an EffectTypeError naming Undo's undo when the undo returns nothing", async () => {
+        const t = track();
+        const flow = Undo(
+            t.refuses('a'),
+            // @ts-expect-error an undo that forgets to return
+            () => {
+                t.ok('ua');
+            }
+        );
+        await assert.rejects(
+            runEffect(flow),
+            (/** @type {any} */ e) => e.name === 'EffectTypeError' && /Undo's undo/.test(e.message)
+        );
+        assert.deepEqual(t.log, ['a']);
+    });
+    it('should undo only its own run when one flow tree runs twice at once', async () => {
+        const t = track();
+        /** @typedef {{ id: number }} Run */
+        /** @type {number[]} */ const undone = [];
+        // One tree, built once, as a module-level flow is.
+        const tree = effectPipe(
+            () => Undo(t.ok('a'), () => Ask((/** @type {Run} */ ctx) => (undone.push(ctx.id), Success(null)))),
+            () => Ask((/** @type {Run} */ ctx) => (ctx.id === 2 ? t.refuses('c') : t.ok('c')))
+        )(null);
+        const [first, second] = await Promise.all([runEffect(tree, { id: 1 }), runEffect(tree, { id: 2 })]);
+        assert.deepEqual(first, Success('c'));
+        assert.deepEqual(second, Failure('c refused'));
+        assert.deepEqual(undone, [2]);
+    });
+    it("should run a generator flow's finally before the run's undos", async () => {
+        const t = track();
+        const flow = effectGen(function* () {
+            try {
+                yield* step(Undo(t.ok('a'), () => t.ok('ua')));
+                yield* step(t.refuses('b'));
+            } finally {
+                t.log.push('finally');
+            }
+            return Success(null);
+        });
+        assert.equal((await runEffect(flow(null))).type, 'Failure');
+        assert.deepEqual(t.log, ['a', 'b', 'finally', 'ua']);
+    });
+    it('should leave the Failure unchanged whatever the undos return', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua', 'ignored')),
+            () => t.refuses('c')
+        );
+        assert.deepEqual(await runEffect(flow(null)), Failure('c refused'));
+        assert.deepEqual(t.log, ['a', 'c', 'ua']);
+    });
+});
+
+describe('Undo: units', function () {
+    beforeEach(() => configureEffect());
+
+    it("should replace the undos inside a unit with the unit's own undo when it succeeds", async () => {
+        const t = track();
+        const unit = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => Undo(t.ok('b'), () => t.ok('ub'))
+        );
+        const flow = effectPipe(
+            () => Undo(unit(null), () => t.ok('uUnit')),
+            () => t.refuses('c')
+        );
+        assert.equal((await runEffect(flow(null))).type, 'Failure');
+        assert.deepEqual(t.log, ['a', 'b', 'c', 'uUnit']);
+    });
+    it("should run the unit's inner undos and then its own when its step fails", async () => {
+        const t = track();
+        const unit = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.refuses('b')
+        );
+        assert.equal((await runEffect(Undo(unit(null), () => t.ok('uUnit')))).type, 'Failure');
+        assert.deepEqual(t.log, ['a', 'b', 'ua', 'uUnit']);
+    });
+    it('should make a unit final with Undo(unit, () => Success(null))', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () =>
+                Undo(
+                    Undo(t.ok('a'), () => t.ok('ua')),
+                    () => Success(null)
+                ),
+            () => t.refuses('c')
+        );
+        assert.equal((await runEffect(flow(null))).type, 'Failure');
+        assert.deepEqual(t.log, ['a', 'c']);
+    });
+    it("should run an undo's own undos when it fails partway, and drop them when it succeeds", async () => {
+        for (const [last, expected] of /** @type {const} */ ([
+            ['refuses', ['a', 'c', 'u1', 'u2', 'uu1']],
+            ['ok', ['a', 'c', 'u1', 'u2']]
+        ])) {
+            const t = track();
+            const undo = effectPipe(
+                () => Undo(t.ok('u1'), () => t.ok('uu1')),
+                () => t[last]('u2')
+            );
+            const flow = effectPipe(
+                () => Undo(t.ok('a'), () => undo(null)),
+                () => t.refuses('c')
+            );
+            assert.deepEqual(await runEffect(flow(null)), Failure('c refused'));
+            assert.deepEqual(t.log, expected);
+        }
     });
 });

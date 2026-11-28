@@ -11,8 +11,8 @@
 //    merges them.
 // 4. Running flows: the helpers `Retry`, `Parallel`, `Undo` and Commands run on; `interpret`, which builds a run's
 //    `Runtime`, then `stopAt`, which tells a waiting generator flow its step stopped, `ownRun`, which builds a
-//    generator flow again for each execution after its first, `execute` and a function for each kind of node,
-//    which each take it; and `runEffect`.
+//    generator flow again for each execution after its first, `rollback`, which runs a boundary's undos, `execute`
+//    and a function for each kind of node, which each take it; and `runEffect`.
 // 5. Recording and replay: the trace format and replay errors, copying values, errors and outcomes into a trace,
 //    `recorder` and `recordEffect`, then `fromTrace`, `replayEffect` and `timeTravel`, each followed by the
 //    functions it hands its parts to.
@@ -66,6 +66,17 @@
  *   undo: (value: any, failure: FailureState | undefined) => Effect,
  *   next: (value: any) => Effect
  * }} UndoState
+ */
+
+/**
+ * An undo registered with a boundary: what to call, at which path, and what its step did. `value` is the step's
+ * success value, and `failure` how it failed; each is `undefined` otherwise.
+ * @typedef {{
+ *   path: string,
+ *   undo: (value: any, failure: FailureState | undefined) => Effect,
+ *   value: any,
+ *   failure: FailureState | undefined
+ * }} UndoEntry
  */
 
 /**
@@ -1635,8 +1646,16 @@ const interpret = async (
         onBeforeCommand: resolved.onBeforeCommand || defaultCommandInterceptor
     };
     const onRun = resolved.onRun || defaultRunWrapper;
-    // An I/O fault becomes a plain Failure here, where every outcome leaves.
-    const calls = trackCalls(async () => asOutcome(await execute(runtime, effect)));
+    const calls = trackCalls(async () => {
+        // The run is the outermost boundary: a run that fails runs the undos left on its list, and one that succeeds
+        // drops them. A throw passes straight out, so a rejected run undoes nothing.
+        /** @type {UndoEntry[]} */
+        const undos = [];
+        const result = await execute(runtime, effect, undefined, '', undos);
+        if (result.type !== 'Success') await rollback(runtime, undos, undefined, undefined);
+        // An I/O fault becomes a plain Failure here, where every outcome leaves.
+        return asOutcome(result);
+    });
     const returned = await onRun(calls.op, flowName, flowInputs.get(effect), context);
     if (isOutcome(returned)) return returned;
     // As with onStep, a hook that returned while the run went on is judged once the run has finished.
@@ -1707,6 +1726,27 @@ const ownRun = (eff) => {
 };
 
 /**
+ * Runs a boundary's undos, latest first, one at a time. Each undo is a boundary of its own: if it fails, the undos
+ * inside it run, and the others still run. A throw from an undo's own code, or an undo that returns no Effect, is a
+ * bug, so it rejects the run at once and leaves the undos not yet run.
+ *
+ * @param {Runtime} runtime
+ * @param {UndoEntry[]} list - Emptied as it runs
+ * @param {AbortSignal | undefined} signal
+ * @param {UndoEntry[] | undefined} handOn - Where an entry this boundary may not start goes
+ * @returns {Promise<void>}
+ */
+const rollback = async (runtime, list, signal, handOn) => {
+    for (let entry = list.pop(); entry; entry = list.pop()) {
+        /** @type {UndoEntry[]} */
+        const nested = [];
+        const undo = asEffect(entry.undo(entry.value, entry.failure), "Undo's undo");
+        const done = await execute(runtime, undo, undefined, entry.path, nested);
+        if (done.type !== 'Success') await rollback(runtime, nested, signal, handOn);
+    }
+};
+
+/**
  * Walks a subtree until it reaches a Success, a Failure or an I/O fault. Every node but `Ask` runs in its
  * own function, which returns a Success carrying the value for the node's `next`, or what stops the subtree.
  *
@@ -1715,9 +1755,10 @@ const ownRun = (eff) => {
  * @param {AbortSignal} [signal] - Cancellation for this subtree, set for `Parallel` branches.
  * @param {string} [path] - This subtree's prefix. Each `Parallel` branch and `Retry` attempt opens its own, so
  *        a path depends only on the tree's shape, never on the order branches finish in.
+ * @param {UndoEntry[]} [undos] - The list of the boundary this subtree runs in, which each `Undo` that succeeds joins
  * @returns {Promise<SuccessState | FailureState | IoFaultState>}
  */
-const execute = async (runtime, eff, signal, path = '') => {
+const execute = async (runtime, eff, signal, path = '', undos = []) => {
     let step = 0;
     /** @type {Effect | undefined} The node whose `next` returned `eff`, which an error names. */
     let from;
@@ -1736,14 +1777,27 @@ const execute = async (runtime, eff, signal, path = '') => {
             eff = eff.next(runtime.context);
             continue;
         }
-        if (eff.type === 'Undo') {
-            const done = await execute(runtime, eff.effect, signal, `${path}${step++}d/`);
-            if (done.type !== 'Success') return stopAt(eff, done, signal);
-            from = eff;
-            eff = eff.next(done.value);
-            continue;
-        }
         const stepPath = `${path}${step++}`;
+        if (eff.type === 'Undo') {
+            // The step is a boundary: the Undos inside it register on `own`.
+            /** @type {UndoEntry} */
+            const entry = { path: `${stepPath}u/`, undo: eff.undo, value: undefined, failure: undefined };
+            /** @type {UndoEntry[]} */
+            const own = [];
+            const done = await execute(runtime, eff.effect, signal, `${stepPath}d/`, own);
+            if (done.type === 'Success') {
+                // Once the step has succeeded, its own undo stands in for the undos inside it.
+                entry.value = done.value;
+                undos.push(entry);
+                from = eff;
+                eff = eff.next(done.value);
+                continue;
+            }
+            // A step that threw is undone too, since the call may have gone through.
+            entry.failure = /** @type {FailureState} */ (asOutcome(done));
+            await rollback(runtime, [entry, ...own], signal, undos);
+            return stopAt(eff, done, signal);
+        }
         const outcome =
             eff.type === 'Retry'
                 ? await runRetry(runtime, eff, signal, stepPath)
