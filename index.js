@@ -60,6 +60,15 @@
  */
 
 /**
+ * @typedef {{
+ *   type: 'Undo',
+ *   effect: Effect,
+ *   undo: (value: any, failure: FailureState | undefined) => Effect,
+ *   next: (value: any) => Effect
+ * }} UndoState
+ */
+
+/**
  * `settled` hands branch outcomes to `next` instead of failing on the first one; `limit` caps how many
  * branches run at once.
  * @typedef {{ limit?: number, settled?: boolean }} ParallelOptions
@@ -76,7 +85,7 @@
 
 /**
  * Every node a flow can be made of.
- * @typedef {SuccessState | FailureState | CommandState | AskState | RetryState | ParallelState} Effect
+ * @typedef {SuccessState | FailureState | CommandState | AskState | RetryState | ParallelState | UndoState} Effect
  */
 
 // #endregion
@@ -231,6 +240,31 @@ const Retry = (effect, options, ...extra) => {
         );
     }
     return { type: 'Retry', effect, options: Object.freeze({ ...options }), next: (value) => Success(value) };
+};
+
+/**
+ * A step and the step that undoes it. For now it runs the step and passes its value on.
+ *
+ * @param {Effect} effect - The step to run
+ * @param {(value: any, failure: FailureState | undefined) => Effect} undo - Builds the step that undoes it
+ * @param {...any} extra - Refused, since nothing reads it
+ * @returns {UndoState}
+ */
+const Undo = (effect, undo, ...extra) => {
+    if (!isEffect(effect)) throw malformed(`Undo expects the Effect to run, got ${describeValue(effect)}.`, effect);
+    if (typeof undo !== 'function') {
+        throw malformed(
+            `Undo takes the step and a function that returns the step that undoes it, got ${describeArgument(undo)}.`,
+            undo
+        );
+    }
+    if (extra[0] != null) {
+        throw malformed(
+            `Undo takes the step and its undo, so its third argument, ${describeArgument(extra[0])}, would be ignored.`,
+            extra[0]
+        );
+    }
+    return { type: 'Undo', effect, undo, next: (value) => Success(value) };
 };
 
 /**
@@ -550,9 +584,9 @@ const isOutcome = (value) => ['Success', 'Failure'].includes(value?.type);
 /**
  * A Command, Ask, Retry, or Parallel: a flow the interpreter still has work to do on.
  * @param {any} value
- * @returns {value is CommandState | AskState | RetryState | ParallelState}
+ * @returns {value is CommandState | AskState | RetryState | ParallelState | UndoState}
  */
-const isPending = (value) => ['Command', 'Ask', 'Retry', 'Parallel'].includes(value?.type);
+const isPending = (value) => ['Command', 'Ask', 'Retry', 'Parallel', 'Undo'].includes(value?.type);
 
 /**
  * @param {any} value
@@ -1643,7 +1677,7 @@ const stopSkipped = (node, result, signal) => {
     // A generator flow another execution took over, or a test walked, is not this one's to stop.
     const restart = restarts.get(node);
     if (restart && !takeBuiltRun(restart.built)) return result;
-    if (node.type === 'Retry') stopSkipped(node.effect, result, signal);
+    if (node.type === 'Retry' || node.type === 'Undo') stopSkipped(node.effect, result, signal);
     if (node.type === 'Parallel') node.effects.forEach((branch) => stopSkipped(branch, result, signal));
     return stopAt(node, result, signal);
 };
@@ -1700,6 +1734,13 @@ const execute = async (runtime, eff, signal, path = '') => {
             if (runtime.noContext) throw runtime.noContext();
             from = eff;
             eff = eff.next(runtime.context);
+            continue;
+        }
+        if (eff.type === 'Undo') {
+            const done = await execute(runtime, eff.effect, signal, `${path}${step++}d/`);
+            if (done.type !== 'Success') return stopAt(eff, done, signal);
+            from = eff;
+            eff = eff.next(done.value);
             continue;
         }
         const stepPath = `${path}${step++}`;
@@ -2668,7 +2709,7 @@ const hasPath = (step) => typeof step.path === 'string';
  */
 const isInsideParallel = (path) => typeof path === 'string' && /p\d+\//.test(path);
 
-/** @typedef {'Command' | 'Retry' | 'Parallel'} NodeKind */
+/** @typedef {'Command' | 'Retry' | 'Parallel' | 'Undo'} NodeKind */
 
 /**
  * The positions a path passes through, each with the kind of node there. `0p1/2r0/1` passes a Parallel at `0` and a
@@ -2682,10 +2723,10 @@ const nodesAlong = (path) => {
     const nodes = [];
     let prefix = '';
     for (const segment of path.split('/')) {
-        const match = /^(\d+)(?:(p)\d*|(r)(?:\d+|f))?$/.exec(segment);
+        const match = /^(\d+)(?:(p)\d*|(r)(?:\d+|f)|([du]))?$/.exec(segment);
         if (!match) return [];
-        const [, step, parallel, retry] = match;
-        nodes.push([prefix + step, parallel ? 'Parallel' : retry ? 'Retry' : 'Command']);
+        const [, step, parallel, retry, undo] = match;
+        nodes.push([prefix + step, parallel ? 'Parallel' : retry ? 'Retry' : undo ? 'Undo' : 'Command']);
         prefix += `${segment}/`;
     }
     return nodes;
@@ -3692,6 +3733,7 @@ export {
     Ask,
     Retry,
     Parallel,
+    Undo,
     effectPipe,
     runEffect,
     configureEffect,

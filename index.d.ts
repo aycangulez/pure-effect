@@ -79,6 +79,17 @@ export type RetryExhaustedError<Thrown = unknown> = {
     retries: number;
 };
 
+// `U` is the undo's own return, so a test walking the node calls `undo` with no cast.
+/**
+ * A step and the step that undoes it. `E` is what the step can fail with, and `undo` gets how it failed, or `undefined`.
+ */
+export type UndoState<T, E = unknown, Ctx = unknown, U extends AnyEffect = AnyEffect> = {
+    type: 'Undo';
+    effect: Effect<T, E, Ctx>;
+    undo(value: T | undefined, failure: FailureState<E | Error> | undefined): U;
+    next(value: T): Effect<T, E, Ctx>;
+};
+
 export type ParallelOptions = {
     /** Most branches in flight at once. Results and paths stay in array order regardless. */
     limit?: number | undefined;
@@ -108,11 +119,12 @@ export type Effect<T, E = unknown, Ctx = unknown> =
     | CommandState<any, T, E, Ctx>
     | AskState<T, E, Ctx>
     | RetryState<T, E, Ctx, any>
+    | UndoState<T, E, Ctx, any>
     | ParallelState<any, T, E, Ctx, any, any>;
 
 // No type parameters, so as the constraint on a callback's return it gives a call written inline there nothing to infer.
-/** Any Effect: a `Success`, `Failure`, `Command`, `Ask`, `Retry` or `Parallel`. */
-export type AnyEffect = { readonly type: 'Success' | 'Failure' | 'Command' | 'Ask' | 'Retry' | 'Parallel' };
+/** Any Effect: a `Success`, `Failure`, `Command`, `Ask`, `Retry`, `Parallel` or `Undo`. */
+export type AnyEffect = { readonly type: 'Success' | 'Failure' | 'Command' | 'Ask' | 'Retry' | 'Parallel' | 'Undo' };
 
 /** The value an Effect succeeds with. */
 export type EffectValue<X> =
@@ -126,7 +138,9 @@ export type EffectValue<X> =
               ? T
               : X extends ParallelState<any, infer T, any, any, any, any>
                 ? T
-                : never;
+                : X extends UndoState<infer T, any, any, any>
+                  ? T
+                  : never;
 
 /** The error an Effect can fail with: what it returns as a `Failure`, not what a Command's function throws. */
 export type EffectError<X> =
@@ -140,7 +154,9 @@ export type EffectError<X> =
               ? E
               : X extends ParallelState<any, any, infer E, any, any, any>
                 ? E
-                : never;
+                : X extends UndoState<any, infer E, any, any>
+                  ? E
+                  : never;
 
 type NodeContext<X> =
     X extends CommandState<any, any, any, infer C>
@@ -151,7 +167,9 @@ type NodeContext<X> =
             ? C
             : X extends ParallelState<any, any, any, infer C, any, any>
               ? C
-              : unknown;
+              : X extends UndoState<any, any, infer C, any>
+                ? C
+                : unknown;
 // A node that reads no context gives `unknown`, which would erase the others in an intersection, so it is dropped. Each
 // context is boxed, so one that is itself a union is intersected whole rather than member by member.
 type ContextNeeds<X> = X extends unknown
@@ -256,6 +274,14 @@ export declare function Retry<T, E = never, Ctx = unknown, N extends AnyEffect =
     effect: Effect<T, E, Ctx>,
     options?: RetryOptions & { onExhausted?: ((error: RetryExhaustedError) => N) | undefined }
 ): RetryState<T | EffectValue<N>, E | EffectError<N> | RetryExhaustedError, Ctx & EffectContext<N>>;
+
+/**
+ * Runs `effect`, then passes its value on. `undo` builds the step that undoes it.
+ */
+export declare function Undo<N extends AnyEffect, U extends AnyEffect>(
+    effect: N,
+    undo: (value: EffectValue<N> | undefined, failure: FailureState<EffectError<N> | Error> | undefined) => U
+): UndoState<EffectValue<N>, EffectError<N>, EffectContext<N>, U>;
 
 // `settled?: false | undefined` keeps a `settled` typed boolean from matching; `| []` infers tuples on TypeScript 5.1.
 // `N` defaults to an Effect rather than `never`, so a call no overload matches reports its options, not `next`.

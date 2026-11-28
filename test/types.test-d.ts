@@ -6,6 +6,7 @@ import {
     Ask,
     Retry,
     Parallel,
+    Undo,
     effectPipe,
     runEffect,
     configureEffect,
@@ -25,6 +26,8 @@ import type {
     AskState,
     RetryState,
     ParallelState,
+    UndoState,
+    EffectValue,
     ParallelOutcomes,
     ParallelOptions,
     ParallelDecision,
@@ -1347,3 +1350,20 @@ const auditThen = <T>(value: T) =>
         return value;
     });
 expectType<Effect<number, never, unknown>>(auditThen(42)(undefined));
+
+// --- Undo ---
+
+const holdSeatCmd = Command(
+    () => Promise.resolve('seat'),
+    (seat) => (seat === 'seat' ? Success(seat) : Failure('gone' as const))
+);
+const releaseSeatCmd = Command(() => Promise.resolve(1));
+const undoNode = Undo(holdSeatCmd, (v, f) => {
+    expectType<string | undefined>(v);
+    expectType<FailureState<'gone' | Error> | undefined>(f);
+    return releaseSeatCmd;
+});
+expectAssignable<Effect<string, 'gone', {}>>(undoNode);
+expectType<string>(null as unknown as EffectValue<typeof undoNode>);
+// The undo's own return type is kept, so a walk calls it with no cast.
+expectType<typeof releaseSeatCmd>(undoNode.undo(undefined, undefined));
