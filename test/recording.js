@@ -6,6 +6,7 @@ import {
     Failure,
     Command,
     Ask,
+    Undo,
     Retry,
     Parallel,
     effectPipe,
@@ -328,6 +329,65 @@ describe('Recording', function () {
         // Nothing is stored for the value, and the entry says why.
         const [{ durationMs, ...entry }] = rec.entries;
         assert.deepEqual(entry, { command: 'cmdWork', path: '0', unrecorded: 'redact' });
+    });
+
+    describe('a failed undo in the trace', function () {
+        /** A flow whose undo of `a` fails with `error`, then a step that fails so the undo runs. */
+        const failingUndo = (/** @type {() => any} */ error) =>
+            effectPipe(
+                () =>
+                    Undo(
+                        Command(async () => 'a', { name: 'a' }),
+                        () =>
+                            Command(
+                                async () => {
+                                    throw error();
+                                },
+                                { name: 'ua' }
+                            )
+                    ),
+                () =>
+                    Command(
+                        async () => 'b',
+                        () => Failure('b refused'),
+                        { name: 'b' }
+                    )
+            )(null);
+
+        it("should pass a failed undo's error through redact, as an error named after its Command", async function () {
+            const { trace } = await recordEffect(
+                failingUndo(() => new Error('ua')),
+                {
+                    redact: (value, name, kind) =>
+                        kind === 'error' && name === 'ua' ? { __error: true, message: 'hidden' } : value
+                }
+            );
+            assert.equal(/** @type {any} */ (trace.undoFailed)[0].error.message, 'hidden');
+        });
+        it('should mark a failed undo unrecorded when redact throws on it', async function () {
+            const { trace } = await recordEffect(
+                failingUndo(() => new Error('ua')),
+                {
+                    redact: (value, name) => {
+                        if (name === 'ua') throw new Error('redact');
+                        return value;
+                    }
+                }
+            );
+            assert.deepEqual(trace.undoFailed, [{ name: 'ua', path: '0u/', unrecorded: 'redact' }]);
+        });
+        it('should mark a failed undo unrecorded when its error cannot be copied', async function () {
+            const { trace } = await recordEffect(
+                failingUndo(() =>
+                    Object.defineProperty(new Error('ua'), 'cause', {
+                        get() {
+                            throw new Error('getter');
+                        }
+                    })
+                )
+            );
+            assert.deepEqual(trace.undoFailed, [{ name: 'ua', path: '0u/', unrecorded: 'copy' }]);
+        });
     });
 
     it('should stop a replay at a step redact threw on, rather than hand the flow a stand-in', async function () {

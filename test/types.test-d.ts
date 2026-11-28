@@ -27,6 +27,7 @@ import type {
     RetryState,
     ParallelState,
     UndoState,
+    UndoFailureListener,
     EffectValue,
     ParallelOutcomes,
     ParallelOptions,
@@ -1317,7 +1318,7 @@ expectType<Effect<any, 'DB_DOWN', unknown>>(returnsAny('a@b.c'));
 
 // The helpers behind effectGen's types are internal, as is CheckedContext.
 // @ts-expect-error GenValue is not exported
-import type { GenValue, UndoFailureListener } from '../index.js';
+import type { GenValue } from '../index.js';
 // @ts-expect-error CheckedContext is not exported
 import type { CheckedContext } from '../index.js';
 

@@ -1288,22 +1288,6 @@ describe('Undo: failed undos in a trace', function () {
         assert.deepEqual(heard, ['ua']);
         assert.equal(trace.undoFailed?.length, 1);
     });
-    it("should pass a failed undo's error through redact, as an error named after its Command", async () => {
-        const { trace } = await recordEffect(failingUndo()(null), {
-            redact: (value, name, kind) =>
-                kind === 'error' && name === 'ua' ? { __error: true, message: 'hidden' } : value
-        });
-        assert.equal(/** @type {any} */ (trace.undoFailed)[0].error.message, 'hidden');
-    });
-    it('should mark a failed undo unrecorded when redact throws on it', async () => {
-        const { trace } = await recordEffect(failingUndo()(null), {
-            redact: (value, name) => {
-                if (name === 'ua') throw new Error('redact');
-                return value;
-            }
-        });
-        assert.deepEqual(trace.undoFailed, [{ name: 'ua', path: '0u/', unrecorded: 'redact' }]);
-    });
     it('should leave undoFailed out of a run with none', async () => {
         const t = track();
         const flow = effectPipe(
