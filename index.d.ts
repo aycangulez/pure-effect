@@ -1507,6 +1507,8 @@ export type TraceLog<I = unknown, C = unknown> = {
     outcome?: RecordedOutcome;
     /** Why the trace holds no `initialInput`, `context` or `outcome`, as an entry's `unrecorded` says it for a step. */
     unrecorded?: { initialInput?: string; context?: string; outcome?: string };
+    /** Each undo that ended in a Failure: its Command's name or `'undo'`, its path, and its error after `redact`. Data only; a replay ignores it. */
+    undoFailed?: { name: string; path: string; error?: unknown; unrecorded?: string }[] | undefined;
     dropped?: number;
     trace: TraceEntry[];
 };
@@ -1543,6 +1545,8 @@ export interface TraceMeta<I = unknown, C = unknown> {
 /** An `onStep` hook that records each step, and `toTrace` to package the recording as a trace. */
 export declare function recorder(options?: RecorderOptions): {
     onStep: StepRunner;
+    /** Install it as an `onUndoFailed` hook so the trace keeps the run's failed undos. */
+    onUndoFailed: UndoFailureListener;
     entries: TraceEntry[];
     toTrace<I = unknown, C = unknown>(meta?: TraceMeta<I, C>): TraceLog<I, C>;
 };

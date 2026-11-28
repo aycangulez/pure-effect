@@ -2432,9 +2432,16 @@ const isReplayOutcome = (value) => isObject(value) && ('result' in value || 'err
  *   context?: any,
  *   outcome?: RecordedOutcome,
  *   unrecorded?: { initialInput?: UnrecordedCause, context?: UnrecordedCause, outcome?: UnrecordedCause },
+ *   undoFailed?: RecordedUndoFailure[],
  *   dropped?: number,
  *   trace: TraceEntry[]
  * }} TraceLog
+ */
+
+/**
+ * An undo that ended in a Failure, as a trace holds it: the Command it was running or `'undo'`, its path, and its error
+ * after `redact`, or why it holds none. Data only: a replay does not read it.
+ * @typedef {{ name: string, path: string, error?: any, unrecorded?: UnrecordedCause }} RecordedUndoFailure
  */
 
 /**
@@ -2670,7 +2677,7 @@ const redactCopy = (redact, copy, name, kind) => (redact === noRedact ? copy : s
  * a replay refuses. pure-effect/flight-recorder does this for an application.
  *
  * @param {RecorderOptions} [options] - Redaction and size limits
- * @returns {{ onStep: StepRunner, entries: TraceEntry[], toTrace: (meta?: TraceMeta) => TraceLog }}
+ * @returns {{ onStep: StepRunner, onUndoFailed: UndoFailureListener, entries: TraceEntry[], toTrace: (meta?: TraceMeta) => TraceLog }}
  */
 const recorder = (options = {}) => {
     checkOptions(options, 'recorder', recorderOptionRules);
@@ -2704,9 +2711,25 @@ const recorder = (options = {}) => {
         }
     };
 
+    /** @type {RecordedUndoFailure[]} */
+    const undoFailed = [];
+
+    /**
+     * Keeps a failed undo, its error copied and redacted as it happens, as an error named after the undo's Command.
+     * @type {UndoFailureListener}
+     */
+    const onUndoFailed = ({ name, path, error }) => {
+        const recorded = recordError(settings, error, name);
+        undoFailed.push(
+            'unrecorded' in recorded
+                ? { name, path, unrecorded: recorded.unrecorded }
+                : { name, path, error: recorded.value }
+        );
+    };
+
     /** @param {TraceMeta} [meta] */
-    const toTrace = (meta = {}) => packTrace(settings, meta, entries, dropped);
-    return { onStep, entries, toTrace };
+    const toTrace = (meta = {}) => packTrace(settings, meta, entries, dropped, undoFailed);
+    return { onStep, onUndoFailed, entries, toTrace };
 };
 
 /**
@@ -2825,9 +2848,10 @@ const recordOutcome = (settings, outcome) => {
  * @param {TraceMeta} meta
  * @param {TraceEntry[]} entries
  * @param {number} dropped
+ * @param {RecordedUndoFailure[]} undoFailed - The recorder's failed undos, left out of the trace when there are none
  * @returns {TraceLog}
  */
-const packTrace = (settings, meta, entries, dropped) => {
+const packTrace = (settings, meta, entries, dropped, undoFailed) => {
     const field = (/** @type {any} */ value, /** @type {string} */ kind) =>
         value === undefined ? { value } : copyAndRedact(settings, value, kind, kind);
     const initialInput = field(meta.initialInput, 'initialInput');
@@ -2845,6 +2869,7 @@ const packTrace = (settings, meta, entries, dropped) => {
         context: 'value' in context ? context.value : undefined,
         ...(outcome !== undefined && 'value' in outcome ? { outcome: outcome.value } : {}),
         ...(Object.keys(unrecorded).length > 0 ? { unrecorded } : {}),
+        ...(undoFailed.length > 0 ? { undoFailed: undoFailed.slice() } : {}),
         dropped,
         trace: entries.slice()
     };
@@ -2877,7 +2902,7 @@ const recordEffect = async (effect, options = {}) => {
     const initialInput = flowInputs.get(effect);
     const head = rec.toTrace({ initialInput, flowName, context, version });
     // Merged over the global wiring, so recording inside an instrumented application keeps its spans.
-    const result = await runEffect(effect, context, { onStep: rec.onStep, flowName });
+    const result = await runEffect(effect, context, { onStep: rec.onStep, onUndoFailed: rec.onUndoFailed, flowName });
     const tail = rec.toTrace(withOutcome ? { outcome: result } : {});
     return { result, trace: joinTrace(head, tail, context === undefined) };
 };
@@ -2898,6 +2923,7 @@ const joinTrace = (head, tail, noContext) => {
         ...(noContext && { context: {} }),
         ...('outcome' in tail && { outcome: tail.outcome }),
         ...(Object.keys(unrecorded).length > 0 && { unrecorded }),
+        ...('undoFailed' in tail && { undoFailed: tail.undoFailed }),
         dropped: tail.dropped,
         trace: tail.trace
     };

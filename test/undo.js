@@ -1259,3 +1259,72 @@ describe('Undo: replay', function () {
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
 });
+
+describe('Undo: failed undos in a trace', function () {
+    beforeEach(() => configureEffect());
+
+    const failingUndo = () => {
+        const t = track();
+        return effectPipe(
+            () => Undo(t.ok('a'), () => t.throws('ua')),
+            () => t.refuses('b')
+        );
+    };
+
+    it('should keep a failed undo in the trace, undoFailed', async () => {
+        const { result, trace } = await recordEffect(failingUndo()(null));
+        assert.deepEqual(result, Failure('b refused'));
+        assert.equal(trace.undoFailed?.length, 1);
+        const [{ error, ...rest }] = /** @type {any[]} */ (trace.undoFailed);
+        assert.deepEqual(rest, { name: 'ua', path: '0u/' });
+        assert.equal(error.name, 'Error');
+        assert.equal(error.message, 'ua');
+    });
+    it('should still call the callers own onUndoFailed while recording', async () => {
+        /** @type {any[]} */
+        const heard = [];
+        configureEffect({ onUndoFailed: (failure) => void heard.push(failure.name) });
+        const { trace } = await recordEffect(failingUndo()(null));
+        assert.deepEqual(heard, ['ua']);
+        assert.equal(trace.undoFailed?.length, 1);
+    });
+    it("should pass a failed undo's error through redact, as an error named after its Command", async () => {
+        const { trace } = await recordEffect(failingUndo()(null), {
+            redact: (value, name, kind) =>
+                kind === 'error' && name === 'ua' ? { __error: true, message: 'hidden' } : value
+        });
+        assert.equal(/** @type {any} */ (trace.undoFailed)[0].error.message, 'hidden');
+    });
+    it('should mark a failed undo unrecorded when redact throws on it', async () => {
+        const { trace } = await recordEffect(failingUndo()(null), {
+            redact: (value, name) => {
+                if (name === 'ua') throw new Error('redact');
+                return value;
+            }
+        });
+        assert.deepEqual(trace.undoFailed, [{ name: 'ua', path: '0u/', unrecorded: 'redact' }]);
+    });
+    it('should leave undoFailed out of a run with none', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.refuses('b')
+        );
+        const { trace } = await recordEffect(flow(null));
+        assert.equal('undoFailed' in trace, false);
+    });
+    it('should replay a trace that holds undoFailed, which is data only', async () => {
+        const flow = failingUndo();
+        const { result, trace } = await recordEffect(flow(null));
+        const stored = JSON.parse(JSON.stringify(trace));
+        assert.equal(stored.undoFailed.length, 1);
+        const replay = await replayEffect(flow(null), stored);
+        assert.deepEqual(replay.result, result);
+        assert.deepEqual(replay.unreached, []);
+    });
+    it("should keep a bare recorder's failed undos when its onUndoFailed is installed", async () => {
+        const rec = recorder();
+        await runEffect(failingUndo()(null), undefined, { onStep: rec.onStep, onUndoFailed: rec.onUndoFailed });
+        assert.equal(rec.toTrace().undoFailed?.[0]?.name, 'ua');
+    });
+});
