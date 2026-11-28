@@ -8,6 +8,7 @@ import {
     Retry,
     Parallel,
     Undo,
+    commandName,
     effectPipe,
     runEffect,
     configureEffect,
@@ -399,6 +400,58 @@ describe('What onStep is told about a step', function () {
                 ['cmdCached@0rf/0', []]
             ]
         );
+    });
+
+    it('should mark a step run as part of an undo with undo: true', async function () {
+        const named = (/** @type {string} */ name) => Command(() => Promise.resolve(name), { name });
+        /** @type {Record<string, any>} */
+        const steps = {};
+        const flow = effectPipe(
+            () => Undo(named('hold'), () => named('release')),
+            () =>
+                Command(
+                    () => Promise.resolve('charge'),
+                    () => Failure('refused'),
+                    { name: 'charge' }
+                )
+        );
+        await runEffect(
+            flow(null),
+            {},
+            {
+                onStep: async (name, type, op, path, step) => {
+                    steps[path ?? ''] = step;
+                    return await op();
+                }
+            }
+        );
+        assert.equal(steps['0u/0']?.undo, true);
+        assert.ok(!('undo' in steps['0d/0']));
+        assert.ok(!('undo' in steps['1']));
+    });
+
+    it('should hand onBeforeCommand the same step as onStep', async function () {
+        const named = (/** @type {string} */ name) => Command(() => Promise.resolve(name), { name });
+        /** @type {any[]} */
+        const before = [];
+        /** @type {any[]} */
+        const during = [];
+        await runEffect(
+            Parallel([named('x'), Retry(named('y'), { retries: 1, delay: 0 })]),
+            {},
+            {
+                onBeforeCommand: (cmd, ctx, step) => {
+                    before.push([commandName(cmd), step]);
+                },
+                onStep: async (name, type, op, path, step) => {
+                    if (type === 'Command') during.push([name, step]);
+                    return await op();
+                }
+            }
+        );
+        assert.equal(before.length, 2);
+        assert.deepEqual(before, during);
+        assert.deepEqual(before[1][1], { attempts: [0], branches: [1], meta: { name: 'y' } });
     });
 
     it('should hand every layer and a per-call hook the same step', async function () {

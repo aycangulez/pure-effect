@@ -1,10 +1,9 @@
 // @ts-check
 
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { trace, SpanStatusCode } from '@opentelemetry/api';
+import { trace, context, createContextKey, SpanStatusCode } from '@opentelemetry/api';
 import { configureEffect } from 'pure-effect';
 
-/** @import { Tracer } from "@opentelemetry/api" */
+/** @import { Span, Tracer } from "@opentelemetry/api" */
 /** @import { EffectConfiguration, ParallelDecision, RunWrapper, StepRunner, UndoFailureListener } from "pure-effect" */
 
 /**
@@ -62,8 +61,8 @@ const statusMessage = (error) =>
 export function telemetryHooks(options = {}) {
     const { tracerName = 'pure-effect', tracer = trace.getTracer(tracerName) } = options;
 
-    /** The run's root span, for a listener that has no span of its own to mark. @type {AsyncLocalStorage<any>} */
-    const runSpan = new AsyncLocalStorage();
+    /** Holds the run's root span in OpenTelemetry's context, for a listener that has no span of its own to mark. */
+    const runSpanKey = createContextKey('pure-effect run span');
 
     /**
      * The root span is named after the flow, so traces are distinguishable in a UI. Every span
@@ -74,7 +73,7 @@ export function telemetryHooks(options = {}) {
         tracer.startActiveSpan(flowName || 'Effect Pipeline', async (rootSpan) => {
             rootSpan.setAttribute('effect.flow', flowName || '');
             try {
-                const result = await runSpan.run(rootSpan, op);
+                const result = await context.with(context.active().setValue(runSpanKey, rootSpan), op);
                 if (result.type === 'Failure') {
                     // Left out rather than set to undefined, which a project with exactOptionalPropertyTypes refuses.
                     const message = statusMessage(result.error);
@@ -131,7 +130,8 @@ export function telemetryHooks(options = {}) {
      * @type {UndoFailureListener}
      */
     const onUndoFailed = () => {
-        runSpan.getStore()?.setAttribute('pure_effect.undo_failed', true);
+        const span = /** @type {Span | undefined} */ (context.active().getValue(runSpanKey));
+        span?.setAttribute('pure_effect.undo_failed', true);
     };
 
     return { onRun, onStep, onUndoFailed };
