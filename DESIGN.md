@@ -329,7 +329,7 @@ The maintainer's choice, made in November 2026. `onStep` had `(name, type, op, p
 `onStep`'s `step` has `undo: true` for a step run as part of an undo, and `onBeforeCommand` gets the same `step` as its third argument. The critique of the first `Undo` design found that without it a circuit breaker or kill switch that vetoed a forward step, and so failed the run, also vetoed every refund that run's undos asked for. With it, such a hook lets an undo through by checking `step.undo`. A veto of an undo step still counts as a failed undo, reported like any other.
 
 - `step` is a third argument rather than a field on the Command, since the Command is the flow's own data and one Command can run both forward and in an undo.
-- In TypeScript the parameter is optional, so an existing `onBeforeCommand(command, context)` hook still fits, and so does a call that leaves `step` out. Nothing reports a wrapper that drops it, which is why the changelog marks passing it on as breaking, as it marked `onStep`'s fifth argument in 0.24.0, which the declarations require.
+- In TypeScript the parameter is optional: a required one cannot follow the optional `context`, and making `context` required too would break every call that leaves it out, so a call that leaves `step` out still compiles. This is why the changelog's Breaking entry does not say "in TypeScript", unlike 0.24.0's for `onStep`, whose `step` the declarations require. Nothing reports a wrapper that drops it, which is why that entry marks passing it on as breaking.
 
 ### Layers
 

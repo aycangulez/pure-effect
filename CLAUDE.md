@@ -84,7 +84,7 @@ Pure Effect is a zero-dependency effect system for JavaScript implementing the "
 
 ### Undo
 
-- A boundary is undone as a whole when it ends in a `Failure`: the run, a `Retry` attempt, a `Parallel` branch, an `Undo`'s step and each undo. One that fails runs its undos latest first, each to its end (`rollback`); one that succeeds hands them on, and the run drops them.
+- A boundary is undone as a whole when it ends in a `Failure`: the run, a `Retry` attempt, a `Parallel` branch, an `Undo`'s step and each undo. One that fails runs its undos latest first, each to its end (`rollback`). One that succeeds hands them on, except that an `Undo`'s step hands on only its own undo and an undo drops its own, and the run drops what reaches it.
 - An `Undo` registers its undo before its step runs, so an undo must be safe when there is nothing to undo.
 - A rejected run undoes nothing, and a throw from an undo's own code rejects at once.
 - A cancelled branch, or one under a thrown scope, starts no undo and hands it on (`mayStartUndo`); a replay follows the decision's `deferred`.
