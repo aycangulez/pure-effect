@@ -1226,7 +1226,7 @@ const defaultStepRunner = async (name, type, op) => await op();
 /** @type RunWrapper */
 const defaultRunWrapper = async (op) => await op();
 
-/** @typedef {(command: CommandState, context?: any, step?: StepInfo) => Promise<any>} CommandInterceptor */
+/** @typedef {(command: CommandState, context: any, step: StepInfo) => Promise<any>} CommandInterceptor */
 /** @type CommandInterceptor */
 const defaultCommandInterceptor = async (command, context, step) => {};
 

@@ -329,7 +329,7 @@ The maintainer's choice, made in November 2026. `onStep` had `(name, type, op, p
 `onStep`'s `step` has `undo: true` for a step run as part of an undo, and `onBeforeCommand` gets the same `step` as its third argument. The critique of the first `Undo` design found that without it a circuit breaker or kill switch that vetoed a forward step, and so failed the run, also vetoed every refund that run's undos asked for. With it, such a hook lets an undo through by checking `step.undo`. A veto of an undo step still counts as a failed undo, reported like any other.
 
 - `step` is a third argument rather than a field on the Command, since the Command is the flow's own data and one Command can run both forward and in an undo.
-- In TypeScript the parameter is optional: a required one cannot follow the optional `context`, and making `context` required too would break every call that leaves it out, so a call that leaves `step` out still compiles. This is why the changelog's Breaking entry does not say "in TypeScript", unlike 0.24.0's for `onStep`, whose `step` the declarations require. Nothing reports a wrapper that drops it, which is why that entry marks passing it on as breaking.
+- In TypeScript `CommandInterceptor` requires both `context` and `step`, since a required parameter cannot follow an optional one. Hooks a user writes stay assignable, since a function that declares fewer parameters fits, and every wrapper already receives both from the library, so only code that calls a hook itself must pass both. That is the change the changelog's Breaking entry announces "in TypeScript", as 0.24.0's did for `onStep`. With `step` optional, a wrapper that dropped it compiled and then vetoed every undo, and a kill switch reading `step.undo` did not compile without a check the runtime never needs.
 
 ### Layers
 
@@ -633,8 +633,9 @@ Each of these is pinned in the tsd file, unless it says otherwise. The tsd file 
 
 - `UndoState<T, E, Ctx, U>`'s fourth parameter, `U`, is what the undo function returns, so a test walking a flow calls `node.undo(undefined, undefined)` and gets that Effect's own type, ready for `assertCommand`, with no cast. `Effect`'s `Undo` member takes `any` for it, as its `Retry` member takes `any` for `R`, so an `Undo` built with any undo is still an `Effect`, and `AnyEffect` lists `'Undo'` among its types.
 - `undo`'s `failure` is `FailureState<E | Error> | undefined`, with `E` the step's declared error, since a thrown call reaches it too, as a result's error adds `Error` (see [A result's error includes `Error`](#a-results-error-includes-error)). `value` is `T | undefined`, since a step that failed has none.
-- `EffectValue`, `EffectError` and `EffectContext` read an `Undo` as the step it wraps, so wrapping a step changes no pipeline's types and the error union is unchanged: an undo's own failure never reaches the result.
-- `onBeforeCommand`'s `step` is optional; see [Hooks see undo steps](#hooks-see-undo-steps).
+- `EffectValue` and `EffectError` read an `Undo` as the step it wraps, so wrapping a step changes no pipeline's value type and the error union is unchanged: an undo's own failure never reaches the result.
+- `EffectContext` reads an `Undo` as the step's context and the undo's, as `Retry` adds `onExhausted`'s, so `runEffect` requires the context an undo reads. Without it, the undo's Command would fail at runtime on the missing service, reported only where `onUndoFailed` is wired.
+- `onBeforeCommand`'s `context` and `step` are required, so a call that leaves `step` out does not compile; see [Hooks see undo steps](#hooks-see-undo-steps).
 
 #### Every `next` is a method signature
 

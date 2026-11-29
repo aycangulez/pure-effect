@@ -6,7 +6,7 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 
 ### Added
 
-- `Undo(effect, undo)` pairs a step with the step that undoes it: when the run ends in a `Failure`, its undos run, latest first, and the `Failure` is returned unchanged. A run that rejects undoes nothing, so undo those from a recovery job.
+- `Undo(effect, undo)` pairs a step with the step that undoes it: when the run ends in a `Failure`, its undos run, latest first, and the `Failure` is returned unchanged. A run that rejects undoes nothing, so undo those from a recovery job. A walk over a flow's `type` now meets `'Undo'`.
 - `onUndoFailed(failure, context)`, a hook for `configureEffect` and `runEffect`'s call configuration, is called once for each undo that ends in a `Failure`. The core logs nothing, so wire it to your logger or pager.
 - The flight recorder keeps a run in which an undo failed, stores the failures in the trace's `undoFailed`, and reports them through its `onUndoFailed` option, by default to `console.error`. Pass `sample.undoFailed`, or a `keep` that reads its new fourth argument, to keep fewer such runs.
 - `recorder()` returns an `onUndoFailed` hook, which `recordEffect` installs, so a trace keeps the run's failed undos as `undoFailed`, passed through `redact` as errors. Install it beside `onStep` where you wire a recorder by hand.
@@ -15,7 +15,7 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 ### Changed
 
 - Breaking: a `Retry` wait of 0 ms, as `delay: 0` gives, no longer runs in turn with your own `setTimeout` calls of 0 ms in Node, where it now takes `setImmediate`. A test that counted on that order should wait for the run's result instead.
-- Breaking: `onBeforeCommand` gets the step as its third argument, as `onStep` does, and the step has `undo: true` for a step an undo runs. Code that calls an `onBeforeCommand` hook itself must pass `step` on, as 0.24.0 required for `onStep`.
+- Breaking: `onBeforeCommand` gets the step as its third argument, as `onStep` does, and the step has `undo: true` for a step an undo runs. In TypeScript, code that calls an `onBeforeCommand` hook itself must pass `context` and `step` on, as 0.24.0 required for `onStep`.
 - A replay no longer waits a millisecond between the attempts of a `Retry` in Node, so a test that replays one finishes in a fraction of the time.
 
 ## [0.24.0] - 2026-11-12

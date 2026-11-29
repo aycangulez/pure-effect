@@ -29,6 +29,7 @@ import type {
     UndoState,
     UndoFailureListener,
     EffectValue,
+    EffectError,
     ParallelOutcomes,
     ParallelOptions,
     ParallelDecision,
@@ -1373,6 +1374,26 @@ expectAssignable<Effect<string, 'gone', {}>>(undoNode);
 expectType<string>(null as unknown as EffectValue<typeof undoNode>);
 // The undo's own return type is kept, so a walk calls it with no cast.
 expectType<typeof releaseSeatCmd>(undoNode.undo(undefined, undefined));
+// EffectError reads an Undo as the step it wraps: an undo's own failure never reaches the result.
+expectType<'gone'>(null as unknown as EffectError<typeof undoNode>);
+// EffectContext reads an Undo as its step's context and the undo's, as Retry adds onExhausted's.
+const releaseInDb = Ask((ctx: { db: string }) => releaseSeatCmd);
+const undoReadingDb = Undo(
+    Ask((ctx: { tenant: string }) => holdSeatCmd),
+    () => releaseInDb
+);
+expectType<{ tenant: string } & { db: string }>(null as unknown as EffectContext<typeof undoReadingDb>);
+runEffect(undoReadingDb, { tenant: 't', db: 'conn' });
+// @ts-expect-error the undo reads a db, so the run's context needs one
+runEffect(Undo(holdSeatCmd, () => releaseInDb));
+
+// onBeforeCommand is called with the step, so a kill switch reads step.undo without a check.
+const killSwitch: CommandInterceptor = (command, context, step) => {
+    if (command.meta?.payment && !step.undo) throw new Error('payments are off');
+};
+killSwitch(releaseSeatCmd, {}, { attempts: [], branches: [], meta: undefined });
+// @ts-expect-error code that calls a hook itself passes step on, or a veto would stop every undo
+killSwitch(releaseSeatCmd, {});
 
 // onUndoFailed is typed from its failure, and undefined is accepted under exactOptionalPropertyTypes.
 configureEffect({

@@ -281,7 +281,7 @@ export declare function Retry<T, E = never, Ctx = unknown, N extends AnyEffect =
 export declare function Undo<N extends AnyEffect, U extends AnyEffect>(
     effect: N,
     undo: (value: EffectValue<N> | undefined, failure: FailureState<EffectError<N> | Error> | undefined) => U
-): UndoState<EffectValue<N>, EffectError<N>, EffectContext<N>, U>;
+): UndoState<EffectValue<N>, EffectError<N>, EffectContext<N> & EffectContext<U>, U>;
 
 // `settled?: false | undefined` keeps a `settled` typed boolean from matching; `| []` infers tuples on TypeScript 5.1.
 // `N` defaults to an Effect rather than `never`, so a call no overload matches reports its options, not `next`.
@@ -1413,11 +1413,12 @@ export type RunWrapper = (
 // A union, so a JSDoc `@type` on an async function fits it too.
 /**
  * Runs before each Command; throw to stop it. It need not be async. `step` is what `onStep` is told about the same
- * Command, so a hook can let an undo through by checking `step.undo`.
+ * Command, so a hook can let an undo through by checking `step.undo`. A hook that calls another passes `context` and
+ * `step` on.
  */
 export type CommandInterceptor =
-    | ((command: CommandState<unknown, unknown>, context?: any, step?: StepInfo) => Promise<void>)
-    | ((command: CommandState<unknown, unknown>, context?: any, step?: StepInfo) => void);
+    | ((command: CommandState<unknown, unknown>, context: any, step: StepInfo) => Promise<void>)
+    | ((command: CommandState<unknown, unknown>, context: any, step: StepInfo) => void);
 
 /** An undo that ended in a Failure: the last Command it ran (else `'undo'`), the undo's path, and its error. */
 export type UndoFailure = { name: string; path: string; error: unknown };
