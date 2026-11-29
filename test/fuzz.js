@@ -6,6 +6,7 @@
 // FUZZ_SEED=<seed> FUZZ_N=1 npx mocha test/fuzz.js. FUZZ_SCALE multiplies the number of flows; CI's fuzz job sets it.
 // A Retry's wait of 0 ms takes setImmediate too (`callAfter` in index.js), and the two must stay in one queue: with
 // the hops on timers, the pipeline run and the generator run of one flow order their Commands differently.
+// The undo mode builds Undo nodes into the flows and holds every run to the undo laws, read from what an onStep saw.
 
 import { strict as assert } from 'assert';
 import { isDeepStrictEqual, inspect } from 'node:util';
@@ -23,10 +24,11 @@ import {
     recordEffect,
     replayEffect,
     effectGen,
-    step
+    step,
+    Undo
 } from '../index.js';
 
-/** @import { Effect, CallConfiguration } from "../index.js" */
+/** @import { Effect, CallConfiguration, StepRunner } from "../index.js" */
 
 /**
  * One node of a random flow. A `cmd` answers each call in turn from `outcomes`; `ok` is a pure step that builds an
@@ -38,13 +40,25 @@ import {
  *   | { kind: 'seq', id: number, children: Spec[], useGen: boolean, ending: 'vals' | 'returnLast' | 'retFail',
  *       body: 'rethrow' | 'swallow' | 'cleanup', cleanup?: CmdSpec }
  *   | { kind: 'retry', id: number, child: Spec, retries: number, fallback: Spec | null }
- *   | { kind: 'par', id: number, children: Spec[], settled: boolean, limit: number | undefined }} Spec
+ *   | { kind: 'par', id: number, children: Spec[], settled: boolean, limit: number | undefined }
+ *   | { kind: 'undo', id: number, child: Spec, outcomes: ('ok' | 'throw' | 'fail')[] }} Spec
  */
 
 /**
- * What one run did: the Commands it called, in order, and what each generator body did.
+ * What an undo-mode run's onStep and Commands saw, in order: a Command step, with the start token and whether the
+ * step it undoes succeeded for an undo's Command; an undo starting; a Parallel's scope aborting, and its step
+ * returning; and a Command whose `next` is about to throw.
+ * @typedef {{ at: 'cmd', name: string, path: string, token: number | undefined, succeeded: boolean }
+ *   | { at: 'start', token: number } | { at: 'abort', scope: string } | { at: 'settled', scope: string }
+ *   | { at: 'throw', path: string }} TrailEvent
+ */
+
+/**
+ * What one run did: the Commands it called, in order, and what each generator body did. A watched log also keeps the
+ * trail the undo laws read, which needs every Command to take its Parallel's signal, used only by those that honour it.
  * @typedef {{ counts: Map<number, number>, calls: string[], events: [number, number, string][], anomalies: string[],
- *   bodyRun: number, inflight: Map<number, number> }} RunLog
+ *   bodyRun: number, inflight: Map<number, number>, watch: boolean, trail: TrailEvent[], tokens: number,
+ *   current: string, scopes: WeakSet<AbortSignal> }} RunLog
  */
 
 const scale = Number(process.env.FUZZ_SCALE ?? 1);
@@ -65,30 +79,35 @@ const seeded = (seed) => () => {
 
 /**
  * @param {() => number} rand
- * @param {{ harness: boolean, veto: boolean, unsafe: boolean }} mode
+ * @param {{ harness: boolean, veto: boolean, unsafe: boolean, undo?: boolean }} mode
  * @returns {Spec}
  */
 const randomSpec = (rand, mode) => {
     let nextId = 0;
     const int = (/** @type {number} */ lo, /** @type {number} */ hi) => lo + Math.floor(rand() * (hi - lo + 1));
+    /** @returns {CmdSpec} */
+    const command = (/** @type {number} */ id) => {
+        const calls = int(1, 4);
+        const outcomes = Array.from({ length: calls }, () => {
+            const x = rand();
+            // The undo mode throws more often, so enough runs reject to hold the rule that a rejected run undoes nothing.
+            if (mode.harness && x < (mode.undo ? 0.08 : 0.03)) return 'nextThrows';
+            return x < 0.6 ? 'ok' : x < 0.85 ? 'throw' : 'fail';
+        });
+        const ticks = Array.from({ length: calls }, () => int(0, 5));
+        return { kind: 'cmd', id, outcomes, ticks, honors: rand() < 0.4, veto: mode.veto && rand() < 0.08 };
+    };
     /** @returns {Spec} */
-    const leaf = () => {
+    const leaf = (inPar = false) => {
         const r = rand();
         const id = nextId++;
-        if (r < 0.7) {
-            const calls = int(1, 4);
-            const outcomes = Array.from({ length: calls }, () => {
-                const x = rand();
-                if (mode.harness && x < 0.03) return 'nextThrows';
-                return x < 0.6 ? 'ok' : x < 0.85 ? 'throw' : 'fail';
-            });
-            const ticks = Array.from({ length: calls }, () => int(0, 5));
-            return { kind: 'cmd', id, outcomes, ticks, honors: rand() < 0.4, veto: mode.veto && rand() < 0.08 };
-        }
+        if (r < 0.7) return command(id);
         // A replay finds where a cancelled branch stopped only by its Commands, so it carries a body past an Ask, or
         // a Retry or Parallel with no Command in it, where production stopped it (Documented sharp edges). The mode that
-        // holds a replay of a crash to its recording makes every leaf a Command.
-        if (mode.harness && mode.unsafe) {
+        // holds a replay of a crash to its recording makes every leaf a Command. So does the undo mode inside a
+        // Parallel: carried past where its branch stopped, an Undo's step can succeed, or an Undo with no Command in
+        // its step can register its undo, where production skipped it, and the replay undoes different steps.
+        if ((mode.harness && mode.unsafe) || (mode.undo && inPar)) {
             const outcome = r >= 0.8 && r < 0.87 ? 'fail' : 'ok';
             return { kind: 'cmd', id, outcomes: [outcome], ticks: [0], honors: false, veto: false };
         }
@@ -96,13 +115,48 @@ const randomSpec = (rand, mode) => {
         if (r < 0.87) return { kind: 'fail', id };
         return { kind: 'ask', id };
     };
+    /**
+     * An Undo around a random step, whose undo fails now and then, by a throw or a returned Failure.
+     * @returns {Spec}
+     */
+    const undoNode = (/** @type {number} */ depth, /** @type {boolean} */ inPar) => {
+        const id = nextId++;
+        const outcomes = Array.from({ length: int(1, 3) }, () => {
+            const x = rand();
+            return x < 0.15 ? 'throw' : x < 0.23 ? 'fail' : 'ok';
+        });
+        return { kind: 'undo', id, child: node(depth + 1, inPar), outcomes };
+    };
+    /**
+     * A Retry around a pipeline with an Undo in it and a step after it, so a later failure in an attempt sets the undo
+     * off before the next attempt. A broken attempt rollback once showed only at ten times the default scale.
+     * @returns {Spec}
+     */
+    const retryAroundUndo = (/** @type {number} */ depth, /** @type {boolean} */ inPar) => {
+        const id = nextId++;
+        const n = int(2, 3);
+        const at = int(0, n - 2);
+        const children = Array.from({ length: n }, (_, i) =>
+            i === at ? undoNode(depth + 2, inPar) : node(depth + 2, inPar)
+        );
+        /** @type {Spec} */
+        const pipeline = { kind: 'seq', id: nextId++, children, useGen: false, ending: 'vals', body: 'rethrow' };
+        const fallback = rand() < 0.4 ? node(depth + 1, inPar) : null;
+        return { kind: 'retry', id, child: pipeline, retries: int(1, 3), fallback };
+    };
     /** @returns {Spec} */
-    const node = (/** @type {number} */ depth) => {
-        if (depth >= 4 || rand() < 0.25 + depth * 0.1) return leaf();
+    const node = (/** @type {number} */ depth, inPar = false) => {
+        // Drawn only in this mode, so the other modes keep the flows their seeds always built.
+        if (mode.undo && depth < 5) {
+            const u = rand();
+            if (u < 0.12) return retryAroundUndo(depth, inPar);
+            if (u < 0.4) return undoNode(depth, inPar);
+        }
+        if (depth >= 4 || rand() < 0.25 + depth * 0.1) return leaf(inPar);
         const id = nextId++;
         const r = rand();
         if (r < 0.45) {
-            const children = Array.from({ length: int(1, 4) }, () => node(depth + 1));
+            const children = Array.from({ length: int(1, 4) }, () => node(depth + 1, inPar));
             const end = rand();
             /** @type {'vals' | 'returnLast' | 'retFail'} */
             let ending = end < 0.15 ? 'returnLast' : end < 0.22 ? 'retFail' : 'vals';
@@ -126,10 +180,11 @@ const randomSpec = (rand, mode) => {
             return { kind: 'seq', id, children, useGen, ending, body, cleanup };
         }
         if (r < 0.7) {
-            const child = node(depth + 1);
-            return { kind: 'retry', id, child, retries: int(1, 3), fallback: rand() < 0.4 ? node(depth + 1) : null };
+            const child = node(depth + 1, inPar);
+            const fallback = rand() < 0.4 ? node(depth + 1, inPar) : null;
+            return { kind: 'retry', id, child, retries: int(1, 3), fallback };
         }
-        const children = Array.from({ length: int(1, 4) }, () => node(depth + 1));
+        const children = Array.from({ length: int(1, 4) }, () => node(depth + 1, true));
         return { kind: 'par', id, children, settled: rand() < 0.35, limit: rand() < 0.35 ? int(1, 3) : undefined };
     };
     const flow = node(0);
@@ -165,7 +220,39 @@ const randomSpec = (rand, mode) => {
 };
 
 /** @returns {RunLog} */
-const newLog = () => ({ counts: new Map(), calls: [], events: [], anomalies: [], bodyRun: 0, inflight: new Map() });
+const newLog = (watch = false) => ({
+    counts: new Map(),
+    calls: [],
+    events: [],
+    anomalies: [],
+    bodyRun: 0,
+    inflight: new Map(),
+    watch,
+    trail: [],
+    tokens: 0,
+    current: '',
+    scopes: new WeakSet()
+});
+
+/**
+ * The cancellation scopes around a path, outermost first, each named by its Parallel's own path, as `0r1/3p`.
+ * @param {string} path
+ * @returns {string[]}
+ */
+const scopesOf = (path) => [...path.matchAll(/(\d+p)\d+\//g)].map((m) => path.slice(0, m.index + m[1].length));
+
+/**
+ * Notes when the Parallel scope a Command runs in aborts. The step hook sets `current` just before it calls `op`,
+ * which calls the Command's function at once, so the path read here is this Command's.
+ * @param {RunLog} log
+ * @param {AbortSignal | undefined} signal
+ */
+const watchScope = (log, signal) => {
+    if (!log.watch || !signal || log.scopes.has(signal)) return;
+    log.scopes.add(signal);
+    const scope = scopesOf(log.current).at(-1);
+    if (scope !== undefined) signal.addEventListener('abort', () => log.trail.push({ at: 'abort', scope }));
+};
 
 /**
  * Waits `hops` setImmediate calls, ending early when a Command that honours its signal is cancelled.
@@ -201,21 +288,26 @@ const wait = (hops, signal) =>
  */
 const makeCommand = (spec, log, owner) => {
     const call = async (/** @type {AbortSignal | undefined} */ signal) => {
+        watchScope(log, signal);
         const c = log.counts.get(spec.id) ?? 0;
         log.counts.set(spec.id, c + 1);
         const i = Math.min(c, spec.outcomes.length - 1);
         log.calls.push(`c${spec.id}.${c}`);
         if (owner !== undefined) log.inflight.set(owner, (log.inflight.get(owner) ?? 0) + 1);
         try {
-            await wait(spec.ticks[i], signal);
+            await wait(spec.ticks[i], spec.honors ? signal : undefined);
         } finally {
             if (owner !== undefined) log.inflight.set(owner, (log.inflight.get(owner) ?? 1) - 1);
         }
         if (spec.outcomes[i] === 'throw') throw new Error(`E${spec.id}.${c}`);
         return { v: `v${spec.id}.${c}`, o: spec.outcomes[i] };
     };
-    // A function that declares a parameter gets the Parallel's signal; one that does not, none.
-    const cmd = spec.honors ? (/** @type {AbortSignal | undefined} */ signal) => call(signal) : () => call(undefined);
+    // A function that declares a parameter gets the Parallel's signal; one that does not, none. A watched log's
+    // Commands all take it, to see their scope abort, and only those that honour it stop early.
+    const cmd =
+        spec.honors || log.watch
+            ? (/** @type {AbortSignal | undefined} */ signal) => call(signal)
+            : () => call(undefined);
     return Command(
         cmd,
         (/** @type {{ v: string, o: string }} */ r) => {
@@ -288,6 +380,35 @@ const parallelNext = (spec) => (/** @type {any[]} */ xs) =>
     Success(spec.settled ? xs.map((o) => (o.type === 'Success' ? o.value : ['ERR', normal(o.error)])) : xs);
 
 /**
+ * An Undo around a built child, whose undo is a Command that logs itself, then succeeds, throws or returns a Failure
+ * as its outcomes say. Its meta carries a token for the start the undo function logged, and whether the step it
+ * undoes succeeded, which the undo laws read through onStep.
+ * @param {Extract<Spec, { kind: 'undo' }>} spec
+ * @param {(spec: Spec, log: RunLog) => Effect<any, any, any>} build
+ * @param {RunLog} log
+ * @returns {Effect<any, any, any>}
+ */
+const undoOf = (spec, build, log) =>
+    Undo(build(spec.child, log), (/** @type {any} */ value) => {
+        const token = log.tokens++;
+        log.trail.push({ at: 'start', token });
+        return Command(
+            async () => {
+                const c = log.counts.get(-spec.id - 1) ?? 0;
+                log.counts.set(-spec.id - 1, c + 1);
+                log.calls.push(`u${spec.id}.${c}`);
+                await wait(1, undefined);
+                const outcome = spec.outcomes[Math.min(c, spec.outcomes.length - 1)];
+                if (outcome === 'throw') throw new Error(`U${spec.id}.${c}`);
+                return outcome;
+            },
+            (/** @type {string} */ outcome) =>
+                outcome === 'fail' ? Failure(`UF${spec.id}`) : Success(`undone${spec.id}`),
+            { name: `u${spec.id}`, token, succeeded: value !== undefined }
+        );
+    });
+
+/**
  * The flow as pipelines only.
  * @param {Spec} spec
  * @param {RunLog} log
@@ -329,6 +450,8 @@ const buildPipe = (spec, log) => {
         }
         case 'retry':
             return retryOf(spec, buildPipe, log);
+        case 'undo':
+            return undoOf(spec, buildPipe, log);
         case 'par':
             return parallelOf(spec, buildPipe, log);
     }
@@ -348,6 +471,7 @@ const buildGen = (spec, log) => {
     if (spec.kind === 'par') {
         return parallelOf(spec, buildGen, log);
     }
+    if (spec.kind === 'undo') return undoOf(spec, buildGen, log);
     if (spec.kind !== 'seq') return buildPipe(spec, log);
     if (!spec.useGen) {
         const n = spec.children.length;
@@ -492,15 +616,187 @@ const ruleBreakers = (spec, ids = new Map()) => {
         ruleBreakers(spec.child, ids);
         if (spec.fallback) ruleBreakers(spec.fallback, ids);
     }
+    if (spec.kind === 'undo') ruleBreakers(spec.child, ids);
     return ids;
+};
+
+/**
+ * A step hook that keeps a watched log's trail: each Command step as it starts, each Parallel's step as it returns,
+ * and each Command whose `next` is about to throw, since its function returned 'nextThrows'.
+ * @param {RunLog} log
+ * @returns {StepRunner}
+ */
+const watchSteps = (log) => async (name, type, op, path, step) => {
+    if (type === 'Parallel') {
+        try {
+            return await op();
+        } finally {
+            log.trail.push({ at: 'settled', scope: path });
+        }
+    }
+    const { token, succeeded } = step.meta ?? {};
+    log.trail.push({
+        at: 'cmd',
+        name,
+        path,
+        token: /** @type {number | undefined} */ (token),
+        succeeded: succeeded === true
+    });
+    log.current = path;
+    const result = await op();
+    if (/** @type {{ o?: string } | undefined} */ (result)?.o === 'nextThrows') log.trail.push({ at: 'throw', path });
+    return result;
+};
+
+/**
+ * Holds one run to the undo laws (the Undo design's Tests section), read from its trail. An Undo is named by its
+ * step's path, as `0p1/2`: its step's Commands run under `0p1/2d/` and its undo's under `0p1/2u/`. The run's own Undos
+ * are the ones it holds directly, with no prefix.
+ * @param {RunLog} log
+ * @param {{ ok?: any, err?: any }} outcome
+ * @param {string} label
+ * @param {string[]} problems
+ */
+const checkUndoLaws = (log, outcome, label, problems) => {
+    const broke = (/** @type {number | string} */ law, /** @type {string} */ message) =>
+        problems.push(`${label}: law ${law}: ${message}`);
+    const { trail } = log;
+    /** @type {Map<number, number>} */
+    const startedAt = new Map();
+    trail.forEach((event, i) => {
+        if (event.at === 'start') startedAt.set(event.token, i);
+    });
+    /** Every Undo whose step started: one with a Command under its `d/`, or one that was undone. */
+    const started = new Set();
+    /** @type {{ at: string, index: number, succeeded: boolean }[]} Each undo that ran, by when it started. */
+    const undone = [];
+    for (const event of trail) {
+        if (event.at !== 'cmd') continue;
+        const segments = event.path.split('/');
+        segments.forEach((segment, k) => {
+            const d = /^(\d+)d$/.exec(segment);
+            if (d) started.add([...segments.slice(0, k), d[1]].join('/'));
+        });
+        if (event.token === undefined) continue;
+        const index = startedAt.get(event.token);
+        if (index === undefined || !event.path.endsWith('u/0')) {
+            problems.push(`${label}: an undo's Command at ${event.path} had no start`);
+            continue;
+        }
+        undone.push({ at: event.path.slice(0, -'u/0'.length), index, succeeded: event.succeeded });
+    }
+    undone.sort((a, b) => a.index - b.index);
+    for (const { at } of undone) started.add(at);
+    const own = undone.filter(({ at }) => !at.includes('/'));
+    const ownList = own.map(({ at }) => at).join(', ');
+    /** Whether the Undo at `inner` is inside the step of the one at `outer`. */
+    const insideStep = (/** @type {string} */ inner, /** @type {string} */ outer) => inner.startsWith(`${outer}d/`);
+    /** Whether the Undo at `at` is undone, itself or by an enclosing Undo whose step succeeded, before `before`. */
+    const covered = (/** @type {string} */ at, within = '', before = Infinity) =>
+        undone.some(
+            (u) => u.index < before && u.at.startsWith(within) && (u.at === at || (insideStep(at, u.at) && u.succeeded))
+        );
+
+    // 1. An Undo's undo runs at most once for each time its step started: each Undo has its own path, and starts once.
+    /** @type {Map<string, number>} */
+    const counts = new Map();
+    for (const { at } of undone) counts.set(at, (counts.get(at) ?? 0) + 1);
+    for (const [at, n] of counts) if (n > 1) broke(1, `the undo of the Undo at ${at} ran ${n} times`);
+
+    const rejected = outcome.err !== undefined;
+    const failed = !rejected && outcome.ok?.type !== 'Success';
+    // 2. When the run ends in a Failure, every Undo whose step started was undone: itself, or by an enclosing Undo whose
+    // step succeeded.
+    if (failed) {
+        for (const at of started) if (!covered(at)) broke(2, `the run failed, and the Undo at ${at} was never undone`);
+    }
+    // 3. When the run succeeds, none of the run's own Undos was undone.
+    if (!rejected && !failed && own.length) broke(3, `the run succeeded, and its own Undos at ${ownList} were undone`);
+    // 4. When the run rejects, no undo started in a scope after a throw marked it, and the run's own undos did not run.
+    // A throw marks every scope it passes out of, and a scope it marks starts no undo once it has aborted, whatever
+    // aborted it first, since what it hands on never leaves it. A scope is seen to abort only when a Command in it ran.
+    if (rejected) {
+        if (own.length) broke(4, `the run rejected, and its own Undos at ${ownList} were undone`);
+        for (const event of trail) {
+            if (event.at !== 'throw') continue;
+            for (const scope of scopesOf(event.path)) {
+                const abortAt = trail.findIndex((e) => e.at === 'abort' && e.scope === scope);
+                if (abortAt < 0) continue;
+                for (const u of undone) {
+                    if (u.index > abortAt && scopesOf(u.at).includes(scope)) {
+                        broke(
+                            4,
+                            `the undo of the Undo at ${u.at} started after a throw at ${event.path} marked ${scope}`
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // A cancelled branch starts no undo, so no boundary inside a scope starts one between its abort and its Parallel's
+    // step returning. What it hands on runs outside, later.
+    trail.forEach((event, abortAt) => {
+        if (event.at !== 'abort') return;
+        const end = trail.findIndex((e, i) => i > abortAt && e.at === 'settled' && e.scope === event.scope);
+        for (const u of undone) {
+            if (u.index > abortAt && (end < 0 || u.index < end) && scopesOf(u.at).includes(event.scope)) {
+                problems.push(
+                    `${label}: the undo of the Undo at ${u.at} started in ${event.scope} after it was cancelled`
+                );
+            }
+        }
+    });
+    // 5. The run's own undos ran latest first.
+    const order = own.map(({ at }) => Number(at));
+    if (order.some((n, i) => i > 0 && n >= order[i - 1])) {
+        broke(5, `the run's own undos ran in the order ${order.join(', ')}, not latest first`);
+    }
+    // 6. An Undo whose step succeeded and one inside it are never both undone, unless a Retry attempt or Parallel
+    // branch between them undid the inner one on its own.
+    for (const outer of undone) {
+        if (!outer.succeeded) continue;
+        for (const inner of undone) {
+            if (!insideStep(inner.at, outer.at)) continue;
+            if (!/(^|\/)\d+[rp]\d+\//.test(inner.at.slice(outer.at.length + 2))) {
+                broke(
+                    6,
+                    `the Undo at ${outer.at} succeeded, and both it and the Undo inside it at ${inner.at} were undone`
+                );
+            }
+        }
+    }
+    // 7. A Retry attempt followed by another attempt or the fallback undid everything it started, before what followed.
+    const commands = trail.flatMap((event, i) => (event.at === 'cmd' ? [{ path: event.path, i }] : []));
+    for (const at of started) {
+        for (const m of at.matchAll(/(\d+)r(\d+)\//g)) {
+            const retry = at.slice(0, /** @type {number} */ (m.index) + m[1].length + 1);
+            const attempt = Number(m[2]);
+            const next = commands.find(({ path }) => {
+                const later = path.startsWith(retry) && /^(\d+|f)\//.exec(path.slice(retry.length));
+                return later && (later[1] === 'f' || Number(later[1]) > attempt);
+            });
+            if (next && !covered(at, `${retry}${attempt}/`, next.i)) {
+                broke(7, `attempt ${attempt} of the Retry at ${retry.slice(0, -1)} left the Undo at ${at} in place`);
+            }
+        }
+    }
 };
 
 /**
  * Builds and runs `count` flows from consecutive seeds, and fails with the first seed's problems.
  * @param {{ name: string, firstSeed: number, count: number, harness?: boolean, veto?: boolean, replay?: boolean,
- *   unsafe?: boolean }} options
+ *   unsafe?: boolean, undo?: boolean }} options
  */
-const fuzz = async ({ name, firstSeed, count, harness = false, veto = false, replay = false, unsafe = false }) => {
+const fuzz = async ({
+    name,
+    firstSeed,
+    count,
+    harness = false,
+    veto = false,
+    replay = false,
+    unsafe = false,
+    undo = false
+}) => {
     /** @type {CallConfiguration} */
     const callConfig = veto
         ? {
@@ -516,11 +812,12 @@ const fuzz = async ({ name, firstSeed, count, harness = false, veto = false, rep
             ? [onlySeed]
             : Array.from({ length: onlyCount ?? count * scale }, (_, i) => firstSeed + i);
     for (const seed of seeds) {
-        const spec = randomSpec(seeded(seed), { harness, veto, unsafe });
-        const pipeLog = newLog();
-        const genLog = newLog();
-        const piped = await settle(() => runEffect(buildPipe(spec, pipeLog), context, callConfig));
-        const generated = await settle(() => runEffect(buildGen(spec, genLog), context, callConfig));
+        const spec = randomSpec(seeded(seed), { harness, veto, unsafe, undo });
+        const pipeLog = newLog(undo);
+        const genLog = newLog(undo);
+        const watched = (/** @type {RunLog} */ log) => (undo ? { ...callConfig, onStep: watchSteps(log) } : callConfig);
+        const piped = await settle(() => runEffect(buildPipe(spec, pipeLog), context, watched(pipeLog)));
+        const generated = await settle(() => runEffect(buildGen(spec, genLog), context, watched(genLog)));
         /** @type {string[]} */
         const problems = [];
         const breakers = ruleBreakers(spec);
@@ -528,6 +825,10 @@ const fuzz = async ({ name, firstSeed, count, harness = false, veto = false, rep
             log.events.some(([, id, event]) => event === 'catch' && breakers.get(id) === body);
         const caught = (/** @type {'swallow' | 'cleanup'} */ body) => caughtIn(genLog, body);
         const realBug = /^Hv/.test(generated.err?.message ?? '');
+        if (undo) {
+            checkUndoLaws(pipeLog, piped, 'pipeline', problems);
+            checkUndoLaws(genLog, generated, 'generator flow', problems);
+        }
         if (caught('cleanup')) {
             // A step in a body's finally is unsupported: an error passing through can be lost when a cancellation
             // skips that step (Documented sharp edges), but the run never succeeds.
@@ -567,7 +868,10 @@ const fuzz = async ({ name, firstSeed, count, harness = false, veto = false, rep
                 if (!isDeepStrictEqual(normalOutcome(recorded.result), normalOutcome(replayed.ok.result))) {
                     problems.push('the replay ended differently');
                 }
-                if (replayed.ok.unreached?.length) problems.push('the replay left recorded steps unreached');
+                if (replayed.ok.unreached?.length) {
+                    const unreached = replayed.ok.unreached.map((/** @type {any} */ e) => `${e.command}@${e.path}`);
+                    problems.push(`the replay left recorded steps unreached: ${unreached.join(' ')}`);
+                }
                 if (replayLog.calls.length) problems.push(`the replay made I/O: ${replayLog.calls.join(' ')}`);
                 checkBodies(replayLog, 'replay', problems);
             }
@@ -637,5 +941,24 @@ describe('Generator flows against pipelines, at random', function () {
 
     it('should replay a throw to the same error when a sibling body would swallow its stop', async function () {
         await fuzz({ name: 'sibling body would swallow', firstSeed: 60001, count: 100, unsafe: true, harness: true });
+    });
+
+    it('should keep the undo laws in every random flow with Undos', async function () {
+        await fuzz({ name: 'every random flow with Undos', firstSeed: 70001, count: 300, undo: true, replay: true });
+    });
+
+    it('should keep the undo laws when a step throws, and replay to the same rejection', async function () {
+        await fuzz({ name: 'undo laws when a step throws', firstSeed: 90001, count: 300, undo: true, harness: true });
+    });
+
+    it('should keep the undo laws when onBeforeCommand vetoes', async function () {
+        await fuzz({
+            name: 'undo laws when onBeforeCommand',
+            firstSeed: 100001,
+            count: 120,
+            undo: true,
+            veto: true,
+            replay: true
+        });
     });
 });

@@ -7,6 +7,7 @@ import {
     Command,
     Retry,
     Parallel,
+    Undo,
     effectPipe,
     effectGen,
     step,
@@ -179,6 +180,33 @@ describe('pure-effect/testing', function () {
             });
             await replayEffect(registerUserFlow(input), leftover);
             assert.deepEqual(leftover.unused(), ['cmdSaveUser: 1 of 2 answers left']);
+        });
+
+        it('should list every Command a replay asked for, undo steps included', async function () {
+            const booking = effectPipe(
+                () =>
+                    Undo(Command(unreachable('holdSeat'), { name: 'holdSeat' }), () =>
+                        Command(unreachable('releaseSeat'), { name: 'releaseSeat' })
+                    ),
+                () => Command(unreachable('charge'), { name: 'charge' })
+            );
+            const answer = answers({
+                holdSeat: { result: 'seat-1' },
+                charge: { error: new Error('card declined') },
+                releaseSeat: { result: undefined }
+            });
+            const { result } = await replayEffect(booking(undefined), answer);
+            assert.equal(errorOf(result).message, 'card declined');
+            const expected = [
+                { name: 'holdSeat', path: '0d/0' },
+                { name: 'charge', path: '1' },
+                { name: 'releaseSeat', path: '0u/0' }
+            ];
+            const asked = answer.asked();
+            assert.deepEqual(asked, expected);
+            asked.pop();
+            asked[0].name = 'changed';
+            assert.deepEqual(answer.asked(), expected, 'each call returns a fresh copy');
         });
 
         it('should answer a generator flow, whose for loop leaves branches empty', async function () {

@@ -69,10 +69,16 @@ export function answers(table: Readonly<Record<string, Answer>>): AnswerResolver
  */
 export type Answer = ReplayOutcome | ReplayOutcome[] | ((step: ReplayStep) => ReplayOutcome | undefined);
 /**
- * The Resolver `answers` returns, which also reports the answers a replay never asked for.
+ * The Resolver `answers` returns, which also reports the answers a replay never asked for, and lists every Command
+ * it was asked about, in order, undo steps included. Inside a Parallel that order is the order steps finished in, so
+ * check membership or paths there.
  */
 export type AnswerResolver = Resolver & {
     unused: () => string[];
+    asked: () => {
+        name: string;
+        path: string;
+    }[];
 };
 import type { Replay } from './index.js';
 import type { ReplayOutcome } from './index.js';

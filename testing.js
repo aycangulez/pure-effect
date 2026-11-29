@@ -17,8 +17,10 @@ import { commandName } from './index.js';
  */
 
 /**
- * The Resolver `answers` returns, which also reports the answers a replay never asked for.
- * @typedef {Resolver & { unused: () => string[] }} AnswerResolver
+ * The Resolver `answers` returns, which also reports the answers a replay never asked for, and lists every Command
+ * it was asked about, in order, undo steps included. Inside a Parallel that order is the order steps finished in, so
+ * check membership or paths there.
+ * @typedef {Resolver & { unused: () => string[], asked: () => { name: string, path: string }[] }} AnswerResolver
  */
 
 /**
@@ -180,10 +182,13 @@ export function answers(table) {
         entries.set(name, Array.isArray(entry) ? [...entry] : entry);
     }
     /** The names a replay asked for, so `unused` can report the rest. */
-    const asked = new Set();
+    const askedNames = new Set();
+    /** Every Command step a replay asked about, answered or not, for `asked`. @type {{ name: string, path: string }[]} */
+    const steps = [];
     /** @type {Resolver} */
     const resolve = (step) => {
-        asked.add(step.name);
+        askedNames.add(step.name);
+        if (step.type === 'Command') steps.push({ name: step.name, path: String(step.path) });
         const entry = entries.get(step.name);
         if (typeof entry === 'function') return entry(step);
         if (Array.isArray(entry)) return entry.shift();
@@ -192,9 +197,11 @@ export function answers(table) {
     /** Each answer the replay never asked for: an entry never reached, or a list not used up. */
     const unused = () =>
         [...entries].flatMap(([name, entry]) => {
-            if (!asked.has(name)) return [`${name}: never asked for`];
+            if (!askedNames.has(name)) return [`${name}: never asked for`];
             if (!Array.isArray(entry) || entry.length === 0) return [];
             return [`${name}: ${entry.length} of ${/** @type {unknown[]} */ (table[name]).length} answers left`];
         });
-    return Object.assign(resolve, { unused });
+    /** A fresh copy each time, so a test that changes what it got leaves the next call whole. */
+    const asked = () => steps.map((step) => ({ ...step }));
+    return Object.assign(resolve, { unused, asked });
 }
