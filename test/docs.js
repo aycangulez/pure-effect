@@ -924,9 +924,10 @@ describe('Documented sharp edges', function () {
         assert.equal(refunds, 0);
     });
 
-    it("should leave a run a bug rejected to the guide's recovery job, which undoes it", async function () {
-        // Pinned deliberately: a run that rejects undoes nothing, as a crash does not. The failures guide teaches a
-        // recovery job for both; this runs that job's code, taken from the guide, against a run its bug rejected.
+    it("should leave a run a bug rejected, or one whose undo failed, to the guide's recovery job, which undoes it", async function () {
+        // Pinned deliberately: a run that rejects undoes nothing, as a crash does not, and a run whose undo failed
+        // left something in place. The failures guide teaches a recovery job for all three; this runs that job's code,
+        // taken from the guide, against a run its bug rejected and one whose refund failed.
         const guide = readFileSync('guides/failures.md', 'utf8');
         const heading = '### A recovery job for runs that rejected';
         const start = guide.indexOf(`\n${heading}\n`);
@@ -944,14 +945,34 @@ describe('Documented sharp edges', function () {
         const charged = new Set();
         /** @type {Map<string, string>} */
         const status = new Map();
+        let failNextRefund = false;
+        // The alert an application wires at startup, which the guide's per-call hook must not replace.
+        /** @type {[string, string][]} */
+        const alerts = [];
+        configureEffect({
+            onUndoFailed: (failure, context) => {
+                alerts.push([context.bookingId, failure.name]);
+            }
+        });
         const { book, recoverBookings } = makeBookings({
             airline: {
                 hold: async (/** @type {string} */ id) => held.add(id),
                 release: async (/** @type {string} */ id) => held.delete(id)
             },
             payments: {
-                charge: async (/** @type {string} */ id) => charged.add(id),
-                refund: async (/** @type {string} */ id) => charged.delete(id)
+                charge: async (/** @type {string} */ id) => {
+                    if (id === 'bk_declined')
+                        throw Object.assign(new Error('Card declined.'), { code: 'card_declined' });
+                    charged.add(id);
+                    if (id === 'bk_timeout') throw Object.assign(new Error('Gateway timeout.'), { code: 'ETIMEDOUT' });
+                },
+                refund: async (/** @type {string} */ id) => {
+                    if (failNextRefund) {
+                        failNextRefund = false;
+                        throw new Error('Gateway unavailable.');
+                    }
+                    charged.delete(id);
+                }
             },
             trips: {
                 start: async (/** @type {string} */ id) => status.set(id, 'started'),
@@ -964,8 +985,27 @@ describe('Documented sharp edges', function () {
         await assert.rejects(book({ id: 'bk_bug', flight: 'TK1', total: 500 }), TypeError);
         assert.deepEqual([held.has('bk_bug'), charged.has('bk_bug'), status.get('bk_bug')], [true, true, 'started']);
 
+        // A run whose undos all worked is finished as undone; one whose refund failed stays started, and is alerted.
+        await book({ id: 'bk_declined', flight: 'TK1', total: 500, passenger: 'Ada' });
+        assert.deepEqual(
+            [held.has('bk_declined'), charged.has('bk_declined'), status.get('bk_declined')],
+            [false, false, 'undone']
+        );
+        failNextRefund = true;
+        const timedOut = await book({ id: 'bk_timeout', flight: 'TK1', total: 500, passenger: 'Ada' });
+        assert.equal(/** @type {any} */ (timedOut).error.code, 'ETIMEDOUT');
+        assert.deepEqual(
+            [held.has('bk_timeout'), charged.has('bk_timeout'), status.get('bk_timeout')],
+            [false, true, 'started']
+        );
+        assert.deepEqual(alerts, [['bk_timeout', 'cmdRefundCard']]);
+
         await recoverBookings();
         assert.deepEqual([held.has('bk_bug'), charged.has('bk_bug'), status.get('bk_bug')], [false, false, 'undone']);
+        assert.deepEqual(
+            [held.has('bk_timeout'), charged.has('bk_timeout'), status.get('bk_timeout')],
+            [false, false, 'undone']
+        );
         assert.deepEqual([held.has('bk_ok'), charged.has('bk_ok'), status.get('bk_ok')], [true, true, 'booked']);
     });
 });

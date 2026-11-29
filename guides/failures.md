@@ -394,7 +394,7 @@ Exact rules: [`Undo`](../REFERENCE.md#undoeffect-undo).
 
 ### A recovery job for runs that rejected
 
-A run that rejects undoes nothing: a bug in a step or in an undo leaves every undo unrun, as a crash does. So an application with undos needs a recovery job. The code that calls `runEffect` records the item as started, and marks it when the run ends. An item still started later was left by a run that rejected or crashed. The job finds it, runs the same undo steps, and marks it. Every undo is safe when there is nothing to undo, so the job need not know how far the run got.
+A run that rejects undoes nothing: a bug in a step or in an undo leaves every undo unrun, as a crash does. So an application with undos needs a recovery job. The code that calls `runEffect` records the item as started, and marks it when the run ends. An item still started later was left by a run that rejected, crashed, or had an undo fail. The job finds it, runs the same undo steps, and marks it. Every undo is safe when there is nothing to undo, so the job need not know how far the run got.
 
 The flow and the job take their services, so a test can run them against fakes, as [Passing Runtime Context](../README.md#passing-runtime-context) shows:
 
@@ -430,11 +430,21 @@ const makeBookings = ({ airline, payments, trips }) => {
         Success({ bookingId: booking.id, greeting: `Have a good trip, ${booking.passenger.trim()}!` });
     const bookTrip = (booking) => effectPipe(holdSeat, chargeCard, confirm)(booking);
 
-    // Marks the booking started before the run. A run that rejects never marks it again.
+    // Marks the booking started before the run, and finished only once nothing is left to undo. A run that rejects,
+    // or one in which an undo failed, leaves it started for the job.
     const book = async (booking) => {
         await trips.start(booking.id);
-        const result = await runEffect(bookTrip(booking), { bookingId: booking.id });
-        await trips.finish(booking.id, result.type === 'Success' ? 'booked' : 'undone');
+        let undoFailed = false;
+        const result = await runEffect(
+            bookTrip(booking),
+            { bookingId: booking.id },
+            {
+                onUndoFailed: () => {
+                    undoFailed = true;
+                }
+            }
+        );
+        if (!undoFailed) await trips.finish(booking.id, result.type === 'Success' ? 'booked' : 'undone');
         return result;
     };
 
@@ -450,16 +460,30 @@ const makeBookings = ({ airline, payments, trips }) => {
 };
 ```
 
-A test runs a booking the bug rejects, then the job:
+A test runs a booking the bug rejects, and one whose refund fails, then the job:
 
 ```js
 // In-memory services, so the test sees what each call did.
 const held = new Set();
 const charged = new Set();
 const status = new Map();
+let failNextRefund = false;
 const { book, recoverBookings } = makeBookings({
     airline: { hold: async (id) => held.add(id), release: async (id) => held.delete(id) },
-    payments: { charge: async (id) => charged.add(id), refund: async (id) => charged.delete(id) },
+    payments: {
+        // bk_2's charge goes through and then times out.
+        charge: async (id) => {
+            charged.add(id);
+            if (id === 'bk_2') throw Object.assign(new Error('Gateway timeout.'), { code: 'ETIMEDOUT' });
+        },
+        refund: async (id) => {
+            if (failNextRefund) {
+                failNextRefund = false;
+                throw new Error('Gateway unavailable.');
+            }
+            charged.delete(id);
+        }
+    },
     trips: {
         start: async (id) => status.set(id, 'started'),
         finish: async (id, to) => status.set(id, to),
@@ -471,12 +495,20 @@ const { book, recoverBookings } = makeBookings({
 await assert.rejects(book({ id: 'bk_1', flight: 'TK1', total: 500 }), TypeError);
 assert.deepEqual([held.has('bk_1'), charged.has('bk_1'), status.get('bk_1')], [true, true, 'started']);
 
-// The job finds the booking, refunds the card, releases the seat, and marks it.
+// The charge times out, so the run fails and its undos run, but the refund fails: the card is still charged, the
+// seat is released, and the booking stays started. The alert wired at startup reports the failed refund too.
+failNextRefund = true;
+const timedOut = await book({ id: 'bk_2', flight: 'TK1', total: 500, passenger: 'Ada' });
+assert.equal(timedOut.error.code, 'ETIMEDOUT');
+assert.deepEqual([held.has('bk_2'), charged.has('bk_2'), status.get('bk_2')], [false, true, 'started']);
+
+// The job finds both bookings, refunds each card, releases each seat, and marks them.
 await recoverBookings();
 assert.deepEqual([held.has('bk_1'), charged.has('bk_1'), status.get('bk_1')], [false, false, 'undone']);
+assert.deepEqual([held.has('bk_2'), charged.has('bk_2'), status.get('bk_2')], [false, false, 'undone']);
 ```
 
-In production, have `findStarted` return only bookings started longer ago than a run can take, so the job never undoes one still running. The same job undoes a booking a crash left started. A run that ended in a `Failure` marks its booking `undone` even when one of its undos failed, so the record `onUndoFailed` keeps, as above, is how the job or a person finds that booking.
+In production, have `findStarted` return only bookings started longer ago than a run can take, so the job never undoes one still running. The same job undoes a booking a crash left started. The per-call `onUndoFailed` in `book` only notes that an undo failed; the hook wired at startup still alerts a person, since a booking that keeps failing its undo needs one.
 
 ## Undoing what succeeded when a branch fails
 
