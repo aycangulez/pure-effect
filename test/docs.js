@@ -15,7 +15,8 @@ import {
     recorder,
     Ask,
     effectGen,
-    step
+    step,
+    Undo
 } from '../index.js';
 import * as lib from '../index.js';
 import * as testing from '../testing.js';
@@ -225,6 +226,13 @@ describe('README examples', function () {
         },
         // The courier the undo list example books, which its walk never calls.
         courier: { book: async () => ({ ok: true, bookingId: 'bk_1' }) },
+        // The services the Undo examples name, which their replays and walks never call.
+        airline: { hold: async () => ({ held: true }), release: async () => ({ released: true }) },
+        bookings: { save: async () => ({ saved: true }) },
+        events: { publish: async () => ({ published: true }) },
+        // The onUndoFailed example's record and alert; no undo in a later example fails, so neither is called.
+        recovery: { record: async () => {} },
+        pager: { alert: async () => {} },
         sku: 'sku_1',
         summarize: (/** @type {any} */ outcome) => outcome.type,
         sink: () => {},
@@ -750,6 +758,215 @@ describe('Documented sharp edges', function () {
         const result = await runEffect(Parallel([failing, outer(undefined)], { limit: 1 }));
         assert.equal(result.type, 'Failure');
         assert.equal(/** @type {any} */ (result).error.message, 'declined');
+    });
+
+    it('should undo the booking when a step after the point of no return fails, and leave it when that step cannot fail the run', async function () {
+        // Pinned deliberately: an undo is set off by any Failure later in the run, not only its own step's. The docs
+        // say to give such a step an onExhausted that returns a Success, or to run it in a second runEffect.
+        /** @type {Set<string>} */
+        const booked = new Set();
+        const saveBooking = (/** @type {string} */ bookingId) =>
+            Undo(
+                Command(function cmdSaveBooking() {
+                    booked.add(bookingId);
+                    return bookingId;
+                }),
+                () =>
+                    Command(function cmdCancelBooking() {
+                        booked.delete(bookingId);
+                        return bookingId;
+                    })
+            );
+        const publishBooked = (/** @type {string} */ bookingId, /** @type {Record<string, any>} */ options) =>
+            Retry(
+                Command(
+                    function cmdPublishBooked() {
+                        throw new Error('broker down');
+                    },
+                    () => Success({ bookingId, published: true })
+                ),
+                { retries: 1, delay: 0, ...options }
+            );
+
+        const failing = (/** @type {string} */ bookingId) =>
+            effectPipe(saveBooking, (id) => publishBooked(id, {}))(bookingId);
+        const result = await runEffect(failing('bk_1'), { bookingId: 'bk_1' });
+        assert.equal(/** @type {any} */ (result).error.retryExhausted, true);
+        assert.equal(booked.has('bk_1'), false, 'the publish failed the run, so the saved booking was undone');
+
+        const safe = (/** @type {string} */ bookingId) =>
+            effectPipe(saveBooking, (id) =>
+                publishBooked(id, { onExhausted: () => Success({ bookingId: id, published: false }) })
+            )(bookingId);
+        assert.deepEqual(
+            await runEffect(safe('bk_2'), { bookingId: 'bk_2' }),
+            Success({ bookingId: 'bk_2', published: false })
+        );
+        assert.equal(booked.has('bk_2'), true, 'a publish that cannot fail the run leaves the booking');
+    });
+
+    it("should undo a later step inside an Undo's tree with the unit, by the unit's undo only", async function () {
+        // Pinned deliberately: what is inside an Undo is the tree it wraps, a Command's `next` included, as for Retry.
+        // A `next` that continues the flow puts the room inside the seat's unit, so once the unit succeeds the room's
+        // own undo is dropped and only the seat's runs.
+        /** @type {string[]} */
+        const log = [];
+        const ok = (/** @type {string} */ name) => Command(() => (log.push(name), name), { name });
+        const holdRoom = () => Undo(ok('cmdHoldRoom'), () => ok('cmdReleaseRoom'));
+        const declined = Command(
+            () => {
+                log.push('cmdChargeCard');
+                throw new Error('declined');
+            },
+            { name: 'cmdChargeCard' }
+        );
+
+        const inside = effectPipe(
+            () =>
+                Undo(
+                    Command(() => (log.push('cmdHoldSeat'), 'seat'), holdRoom, { name: 'cmdHoldSeat' }),
+                    () => ok('cmdReleaseSeat')
+                ),
+            () => declined
+        )(null);
+        assert.equal((await runEffect(inside, { bookingId: 'bk_1' })).type, 'Failure');
+        assert.deepEqual(log, ['cmdHoldSeat', 'cmdHoldRoom', 'cmdChargeCard', 'cmdReleaseSeat']);
+
+        // Continued in a later step, the room is a unit of its own, and both are undone, latest first.
+        log.length = 0;
+        const later = effectPipe(
+            () => Undo(ok('cmdHoldSeat'), () => ok('cmdReleaseSeat')),
+            holdRoom,
+            () => declined
+        )(null);
+        assert.equal((await runEffect(later, { bookingId: 'bk_1' })).type, 'Failure');
+        assert.deepEqual(log, ['cmdHoldSeat', 'cmdHoldRoom', 'cmdChargeCard', 'cmdReleaseRoom', 'cmdReleaseSeat']);
+    });
+
+    it('should duplicate stock with one Undo per step where the undos depend on each other, and not with one around the unit', async function () {
+        // Pinned deliberately: separate Undos are independent, so one that fails stops none of the others. Stock
+        // taken back out of the destination must come before stock put back into the source; one Undo around the
+        // unit, whose undo is a pipeline, stops at the first undo that fails.
+        const stock = { source: 10, destination: 0 };
+        const step = (/** @type {string} */ name, /** @type {() => boolean} */ change) =>
+            Command(change, (done) => (done ? Success(name) : Failure(`${name} failed`)), { name });
+        const take = () => step('cmdTake', () => (stock.source--, true));
+        const put = () => step('cmdPut', () => (stock.destination++, true));
+        // The destination has already shipped the unit, so it cannot be taken back out.
+        const cancelPut = () => step('cmdCancelPut', () => false);
+        const cancelTake = () => step('cmdCancelTake', () => (stock.source++, true));
+        const failLater = () => Failure('label printer down');
+        /** @type {string[]} */
+        const reported = [];
+        const onUndoFailed = (/** @type {{ name: string }} */ failure) => {
+            reported.push(failure.name);
+        };
+
+        const perStep = effectPipe(
+            () => Undo(take(), cancelTake),
+            () => Undo(put(), cancelPut),
+            failLater
+        )('tr_1');
+        assert.deepEqual(
+            await runEffect(perStep, { transferId: 'tr_1' }, { onUndoFailed }),
+            Failure('label printer down')
+        );
+        assert.deepEqual(stock, { source: 10, destination: 1 }, 'the unit is in both places');
+        assert.deepEqual(reported, ['cmdCancelPut']);
+
+        stock.source = 10;
+        stock.destination = 0;
+        reported.length = 0;
+        const unit = effectPipe(
+            () => Undo(effectPipe(take, put)('tr_2'), () => effectPipe(cancelPut, cancelTake)('tr_2')),
+            failLater
+        )('tr_2');
+        assert.deepEqual(
+            await runEffect(unit, { transferId: 'tr_2' }, { onUndoFailed }),
+            Failure('label printer down')
+        );
+        assert.deepEqual(stock, { source: 9, destination: 1 }, 'the unit is in one place, and the failure reported');
+        assert.deepEqual(reported, ['cmdCancelPut']);
+    });
+
+    it("should decide differently in a replay when an undo decides by an error's class", async function () {
+        // Pinned deliberately: a trace keeps an error as data, so a replay hands an undo a plain Error, as it hands
+        // retryIf one. The docs say to decide on the error's fields.
+        class CardDeclined extends Error {}
+        let refunds = 0;
+        const charge = (/** @type {(failure: any) => boolean} */ declined) =>
+            Undo(
+                Command(function cmdChargeCard() {
+                    throw Object.assign(new CardDeclined('declined'), { code: 'card_declined' });
+                }),
+                (_, failure) =>
+                    declined(failure)
+                        ? Success(null)
+                        : Command(function cmdRefundCard() {
+                              refunds++;
+                              return 'refunded';
+                          })
+            );
+        const byClass = (/** @type {any} */ failure) => failure.error instanceof CardDeclined;
+        const { result, trace } = await recordEffect(charge(byClass));
+        assert.equal(/** @type {any} */ (result).error.code, 'card_declined');
+        const replay = await replayEffect(charge(byClass), trace);
+        const error = /** @type {any} */ (replay.result).error;
+        assert.equal(error.name, 'ReplayError', 'the replay asked for a refund the run skipped');
+        assert.equal(error.path, '0u/0');
+        assert.equal(refunds, 0);
+        assert.deepEqual(replay.unreached, []);
+
+        // Deciding on a field the trace keeps makes the same decision both times.
+        const byCode = (/** @type {any} */ failure) => failure.error.code === 'card_declined';
+        const recorded = await recordEffect(charge(byCode));
+        assert.equal((await replayEffect(charge(byCode), recorded.trace)).changed, null);
+        assert.equal(refunds, 0);
+    });
+
+    it("should leave a run a bug rejected to the guide's recovery job, which undoes it", async function () {
+        // Pinned deliberately: a run that rejects undoes nothing, as a crash does not. The failures guide teaches a
+        // recovery job for both; this runs that job's code, taken from the guide, against a run its bug rejected.
+        const guide = readFileSync('guides/failures.md', 'utf8');
+        const heading = '### A recovery job for runs that rejected';
+        const start = guide.indexOf(`\n${heading}\n`);
+        assert.ok(start !== -1, `guides/failures.md has no '${heading}' section`);
+        const section = guide.slice(start + heading.length + 2).split(/\n#+ /)[0];
+        const code = /```js\n([\s\S]*?)```/.exec(section)?.[1];
+        assert.ok(code, `the '${heading}' section has no js block`);
+        const AsyncFunction = /** @type {any} */ (Object.getPrototypeOf(async function () {}).constructor);
+        const build = new AsyncFunction(...Object.keys(lib), `${code}\nreturn makeBookings;`);
+        const makeBookings = await build(...Object.values(lib));
+
+        /** @type {Set<string>} */
+        const held = new Set();
+        /** @type {Set<string>} */
+        const charged = new Set();
+        /** @type {Map<string, string>} */
+        const status = new Map();
+        const { book, recoverBookings } = makeBookings({
+            airline: {
+                hold: async (/** @type {string} */ id) => held.add(id),
+                release: async (/** @type {string} */ id) => held.delete(id)
+            },
+            payments: {
+                charge: async (/** @type {string} */ id) => charged.add(id),
+                refund: async (/** @type {string} */ id) => charged.delete(id)
+            },
+            trips: {
+                start: async (/** @type {string} */ id) => status.set(id, 'started'),
+                finish: async (/** @type {string} */ id, /** @type {string} */ to) => status.set(id, to),
+                findStarted: async () => [...status].filter(([, to]) => to === 'started').map(([id]) => id)
+            }
+        });
+
+        await book({ id: 'bk_ok', flight: 'TK1', total: 500, passenger: 'Ada' });
+        await assert.rejects(book({ id: 'bk_bug', flight: 'TK1', total: 500 }), TypeError);
+        assert.deepEqual([held.has('bk_bug'), charged.has('bk_bug'), status.get('bk_bug')], [true, true, 'started']);
+
+        await recoverBookings();
+        assert.deepEqual([held.has('bk_bug'), charged.has('bk_bug'), status.get('bk_bug')], [false, false, 'undone']);
+        assert.deepEqual([held.has('bk_ok'), charged.has('bk_ok'), status.get('bk_ok')], [true, true, 'booked']);
     });
 });
 

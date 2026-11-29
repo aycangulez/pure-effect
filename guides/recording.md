@@ -29,13 +29,15 @@ enableRecording({
             ? { ...value, password: value.password.length >= 8 ? '[redacted]' : '' }
             : value,
     maxEntries: 500,
-    keep: (result, entries) => result.type === 'Failure' || entries.some((e) => e.threw) // the default
+    // The default: a run that failed, one in which a Command threw, and one in which an undo failed.
+    keep: (result, entries, flowName, undoFailed) =>
+        result.type === 'Failure' || entries.some((e) => e.threw) || undoFailed.length > 0
 });
 ```
 
 To install it beside other hooks, such as the [telemetry example](hooks.md#tracing-with-opentelemetry)'s, pass `recordingHooks` to `configureEffect` instead. It takes the same options, and [Hooks](hooks.md#hooks) shows how hooks installed together run.
 
-The flight recorder keeps the trace of a run that failed or in which a Command threw, passes every value through `redact`, caps a trace at `maxEntries`, reports a storage failure to `onSinkError`, and warns once per flow about a trace that has no input, was capped, is missing values, or has steps named `'anonymous'`. Each trace also holds how its run ended, unless it is given `recordOutcome: false`, so a replay can say whether it ends the same way; see [Checking that a replay ends the same way](time-travel.md#checking-that-a-replay-ends-the-same-way).
+The flight recorder keeps the trace of a run that failed, in which a Command threw, or in which an undo failed, passes every value through `redact`, caps a trace at `maxEntries`, reports a storage failure to `onSinkError` and a failed undo to `onUndoFailed`, which default to `console.error`, and warns once per flow about a trace that has no input, was capped, is missing values, or has steps named `'anonymous'`. Each trace also holds how its run ended, unless it is given `recordOutcome: false`, so a replay can say whether it ends the same way; see [Checking that a replay ends the same way](time-travel.md#checking-that-a-replay-ends-the-same-way).
 
 A trace stores every value as JSON, so return plain data from Commands; [Keeping a replay faithful](time-travel.md#keeping-a-replay-faithful) shows how.
 
@@ -43,7 +45,7 @@ Exact rules: [the flight recorder](../REFERENCE.md#pure-effectflight-recorder).
 
 ## Storing fewer traces
 
-By default the flight recorder stores every run that ended in a `Failure` or in which a Command threw. A busy application returns many routine failures, such as a rejected email, and one fault can repeat thousands of times while a supplier is down. `sample` stores a share of each kind of run, and caps how many traces a flow stores in a minute:
+By default the flight recorder stores every run that ended in a `Failure`, in which a Command threw, or in which an undo failed. A busy application returns many routine failures, such as a rejected email, and one fault can repeat thousands of times while a supplier is down. `sample` stores a share of each kind of run, and caps how many traces a flow stores in a minute:
 
 ```js
 import { enableRecording } from 'pure-effect/flight-recorder';
@@ -51,6 +53,7 @@ import { enableRecording } from 'pure-effect/flight-recorder';
 enableRecording({
     sink, // your function that stores a trace, as in Recording in Production
     sample: {
+        undoFailed: 1, // an undo failed, so something may be left in place: store every run
         threw: 1, // a Command threw, or the flow's own code did: store every run
         failed: 0.1, // a step returned a Failure: store one run in ten
         succeeded: 0, // store none
@@ -66,14 +69,14 @@ enableRecording({
 
 What to know:
 
-- **Every run is one kind.** A run in which a Command threw is `threw`, even when a `Retry` then made it succeed. Any other run is `failed` or `succeeded`, by how it ended.
+- **Every run is one kind.** A run in which an undo failed is `undoFailed`, whatever else happened in it. Otherwise a run in which a Command threw is `threw`, even when a `Retry` then made it succeed. Any other run is `failed` or `succeeded`, by how it ended.
 - **A share is counted, not picked at random.** One in ten is a flow's first run of that kind, then its eleventh, so a failure is stored the first time it happens.
-- **A share left out keeps what the flight recorder stores without `sample`:** 1 for `threw` and `failed`, 0 for `succeeded`, and no cap.
+- **A share left out keeps what the flight recorder stores without `sample`:** 1 for `undoFailed`, `threw` and `failed`, 0 for `succeeded`, and no cap.
 - **The cap comes after the shares.** It counts one flow's traces of every kind together, so a fault that makes every run throw cannot fill your storage.
 - **`sample` saves storage, not work.** The choice is made once a run has ended, since a failure is not known before then, so every run is still recorded in memory.
 - **Each process counts for itself.** Ten servers with `perMinute: 20` can store 200 traces of a flow in a minute.
 
-`sample` takes the place of `keep`, so pass one or the other. For a choice `sample` cannot make, such as one that reads the result, write a `keep`; it gets the run's `flowName` as its third argument.
+`sample` takes the place of `keep`, so pass one or the other. For a choice `sample` cannot make, such as one that reads the result, write a `keep`; it gets the run's `flowName` as its third argument, and its failed undos as its fourth.
 
 Exact rules: [the flight recorder](../REFERENCE.md#pure-effectflight-recorder).
 

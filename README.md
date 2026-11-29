@@ -9,13 +9,13 @@
 - Read request values, such as the tenant, from any step with `Ask`, without passing them along
 - Built-in retry, plus parallel execution that cancels sibling branches on the first failure
 - OpenTelemetry-ready via lifecycle hooks, with a reference integration to copy
-- Zero dependencies, about 14 KB minified and gzipped
+- Zero dependencies, about 15 KB minified and gzipped
 - Works in JavaScript on Node 22 or later, and in TypeScript 5.1 or later (full generics, bundled `.d.ts`)
 
 ## Table of Contents
 
 - **Getting started:** [Installation](#installation) · [The Core](#the-core) · [Quick Start](#quick-start) · [Coming from async/await](#coming-from-asyncawait) · [Writing Flows as Generators](#writing-flows-as-generators) · [Testing Without Mocks](#testing-without-mocks) · [Rules for Writing a Flow](#rules-for-writing-a-flow)
-- **Building flows:** [Passing Runtime Context](#passing-runtime-context) · [Retrying Transient Failures](#retrying-transient-failures) · [Running Effects in Parallel](#running-effects-in-parallel) · [Composing Larger Flows](#composing-larger-flows) · [Writing Loops](#writing-loops) · [Handling Failure](guides/failures.md) · [TypeScript](guides/typescript.md)
+- **Building flows:** [Passing Runtime Context](#passing-runtime-context) · [Retrying Transient Failures](#retrying-transient-failures) · [Undoing Work When a Flow Fails](#undoing-work-when-a-flow-fails) · [Running Effects in Parallel](#running-effects-in-parallel) · [Composing Larger Flows](#composing-larger-flows) · [Writing Loops](#writing-loops) · [Handling Failure](guides/failures.md) · [TypeScript](guides/typescript.md)
 - **Recording and replay:** [Time-Travel Debugging](guides/time-travel.md) · [Recording in Production](guides/recording.md) · [Hooks](guides/hooks.md) · [Tracing with OpenTelemetry](guides/hooks.md#tracing-with-opentelemetry)
 - **Reference:** [Why Pure Effect](#why-pure-effect) · [Limitations](#limitations) · [REFERENCE.md](REFERENCE.md): the API and the exact rules
 
@@ -39,7 +39,7 @@ Every flow is built from these:
 | `effectPipe(...)`, `effectGen(...)` | Join steps into a flow: as a pipeline, or written like `async` code with `yield* step(...)`. |
 | `runEffect(flow)` | Runs the flow, the only place the calls are made, and returns a `Success` or a `Failure`. |
 
-Everything else adds to these. `Ask` reads request values, `Retry` and `Parallel` wrap steps, and recording and replay watch `runEffect` make its calls.
+Everything else adds to these. `Ask` reads request values, `Retry` and `Parallel` wrap steps, `Undo` pairs a step with the step that undoes it, and recording and replay watch `runEffect` make its calls.
 
 ## Quick Start
 
@@ -168,6 +168,7 @@ Where the two styles differ:
 The rest are the same in both styles, and a generator flow runs each one with `yield* step(...)`:
 
 - `try`/`catch` around a call: a catch inside the Command's function
+- a `catch` that undoes earlier calls when a later one fails: `Undo`, which pairs a step with the step that undoes it
 - a loop that retries a call: `Retry`
 - `await Promise.all([...])`: `Parallel`
 - a loop that keeps going past a failure: `Parallel` with `settled: true`
@@ -290,7 +291,7 @@ assert.equal(commandName(step2), 'cmdSaveUser');
 
 Write both kinds: only a step test sees the value passed from one step to the next. Suppose the email guard returned `Success(true)` instead of `Success(input)`. The step test would fail. The flow test would still pass, since the calls and their order are unchanged, while the flow saved `true` instead of the user.
 
-A walk meets a `Retry` or a `Parallel` as a step of its own. A `Retry` holds the step it repeats as `effect`, a `Parallel` holds its branches as `effects`, and the `next` of either is the rest of the flow. The walks in [Writing Loops](#writing-loops) and [Undoing what succeeded when a branch fails](guides/failures.md#undoing-what-succeeded-when-a-branch-fails) go through each.
+A walk meets a `Retry`, a `Parallel` or an `Undo` as a step of its own. A `Retry` holds the step it repeats as `effect`, a `Parallel` holds its branches as `effects`, an `Undo` holds its step as `effect` and the function that builds its undo as `undo`, and the `next` of each is the rest of the flow. The walks in [Writing Loops](#writing-loops) and [Undoing what succeeded when a branch fails](guides/failures.md#undoing-what-succeeded-when-a-branch-fails) go through each.
 
 So a flow does not always start with a Command. One that reads the context first starts with an `Ask`, whose `next` takes the context. Check each step's `type` as the walk goes, since `commandName` takes only a Command:
 
@@ -373,7 +374,7 @@ Twelve rules cover most of what goes wrong. The same rules ship in the package a
 3. **Put each decision in a step function.** A step receives one value and returns `Success`, `Failure` or the next Command. A test can call it directly, without mocks. That is why a flow has more functions than its `async` version. See [Coming from async/await](#coming-from-asyncawait).
 4. **Return an outcome the caller should see as `Failure(error)`; never throw it.** A `Failure` stops the flow and is never retried. Only the code that calls `runEffect` acts on it. See [Which Errors Are Data](guides/failures.md#which-errors-are-data).
 5. **A `catch` in a generator flow cannot recover.** It can only log and rethrow. It sees a `FlowStopped` error saying where the flow stopped, not the original error. To handle an error, catch it inside the Command's function and return it as data. See [How a generator flow stops](REFERENCE.md#how-a-generator-flow-stops).
-6. **Let a Command's function throw only an error `Retry` should decide on.** An error it catches and returns is data, and `Retry` never sees it. `Retry` tries a thrown error again unless its `retryIf` returns `false`, and `onExhausted` handles what it gave up on. A throw also skips any undo in the Command's `next`. See [Which Errors Are Data](guides/failures.md#which-errors-are-data).
+6. **Let a Command's function throw only an error `Retry` should decide on.** An error it catches and returns is data, and `Retry` never sees it. `Retry` tries a thrown error again unless its `retryIf` returns `false`, and `onExhausted` handles what it gave up on. To undo an earlier step when a later one fails, however it fails, wrap the earlier step in `Undo` rather than undoing in a `next`, which a throw skips. See [Which Errors Are Data](guides/failures.md#which-errors-are-data).
 7. **Wrap only the failing Command in `Retry`, and continue in a later step.** `Retry` runs everything it wraps again, the Command's `next` included. `retries: 2` means up to three calls. `onExhausted` is where you give up. See [Retrying Transient Failures](#retrying-transient-failures).
 8. **Write a loop as a `for` loop with `yield*` in a generator flow.** In a pipeline, write `Parallel(list.map(f), { limit: 1 })`. In either form, use `Parallel` with a higher `limit` to run items at the same time, or with `settled: true` to keep going past a failure. See [Writing Loops](#writing-loops).
 9. **Get the time, random IDs and other values that change between runs from a Command.** A value read once per request, such as its start time, can come from the context instead, which a trace also records. A replay then gets the recorded value. A generator body can run more than once, and it sees the same value each time. See [What runs once, and what runs again](REFERENCE.md#what-runs-once-and-what-runs-again).
@@ -567,6 +568,61 @@ const deliverWebhook = (event) => {
 
 The function works out every wait, so `backoff` beside it throws. It is ordinary code, not I/O: if it throws, or returns anything but a number of 0 or more, the run rejects instead of retrying. A replay does not wait, so it does not call the function; test it on its own, as you would a step.
 
+## Undoing Work When a Flow Fails
+
+Two rules first. An undo runs when the run ends in a `Failure`, whatever step failed, not only its own. A run that rejects because of a bug undoes nothing; a recovery job does that, as it does after a crash.
+
+A flow that holds a seat and then fails to charge has to release the seat. Wrap the step in `Undo`, with the step that undoes it. If the flow fails at that step or anywhere after it, the undo runs, and the caller still gets the original `Failure`. If the flow succeeds, nothing is undone.
+
+```js
+import { Undo } from 'pure-effect';
+import { answers } from 'pure-effect/testing';
+
+// The airline releases a hold by booking ID, and releasing one it never made changes nothing.
+const releaseSeat = (bookingId) => {
+    const cmdReleaseSeat = () => airline.release(bookingId);
+    return Command(cmdReleaseSeat);
+};
+
+const holdSeat = (booking) => {
+    const cmdHoldSeat = () => airline.hold(booking.id, booking.flight);
+    return Undo(
+        Command(cmdHoldSeat, () => Success(booking)),
+        () => releaseSeat(booking.id)
+    );
+};
+
+const chargeCard = (booking) => {
+    const cmdChargeCard = () => payments.charge(booking.id, booking.total);
+    return Command(cmdChargeCard, () => Success(booking));
+};
+
+const bookSeat = (booking) => effectPipe(holdSeat, chargeCard)(booking);
+
+// A declined card releases the seat. Answers stand in for the airline and the gateway, as in Testing a whole flow.
+const answer = answers({
+    cmdHoldSeat: { result: { held: true } },
+    cmdChargeCard: { error: Object.assign(new Error('Card declined.'), { code: 'card_declined' }) },
+    cmdReleaseSeat: { result: { released: true } }
+});
+const booking = { id: 'bk_1', flight: 'TK1', total: 500 };
+// Pass the booking's ID in the context, so a report of a failed undo can say which booking it was.
+const { result } = await replayEffect(bookSeat(booking), answer, { context: { bookingId: booking.id } });
+assert.equal(result.error.code, 'card_declined');
+assert.deepEqual(
+    answer.asked().map((asked) => asked.name),
+    ['cmdHoldSeat', 'cmdChargeCard', 'cmdReleaseSeat']
+);
+```
+
+The undo also runs when its own step fails, since a call that timed out may have gone through, so write it to be safe when there is nothing to undo: release by ID, refund by ID. It gets the step's `Failure` as its second argument, to skip an undo after a refusal that left nothing behind.
+
+When undos depend on each other, as putting stock back into the source only once it has come out of the destination, wrap the whole unit in one `Undo` and make its undo a pipeline, which stops at its first `Failure`. One `Undo` per step suits undos that are independent, as releasing a seat and refunding a charge are.
+
+A step after the point of no return, such as publishing an event once a booking is saved, must not fail the run, or it undoes the booking: give it an `onExhausted` that returns a `Success`. A run that rejects because of a bug is not undone; neither is one a crash stopped. Undo those from a recovery job, with the same steps. Report a failed undo with `onUndoFailed`. [Undoing work when a flow fails](guides/failures.md#undoing-work-when-a-flow-fails) has the rest.
+
+Exact rules: [`Undo`](REFERENCE.md#undoeffect-undo).
+
 ## Running Effects in Parallel
 
 `Parallel` runs several flows at the same time and passes their results to `next` as an array, in order. If a branch fails, the other branches are cancelled, `next` is not called, and that branch's `Failure` is returned.
@@ -653,7 +709,7 @@ A function passed by name gets the signal too. Inside a `Parallel`, `Command(lis
 
 Branches built by the same function share their Commands' names. A trace tells them apart by their path, so recording and replay work. A test that answers Commands by name, though, gives every branch the same answer. To answer each branch differently, give each Command its own `meta.name`, or answer by `path`. With no `next`, `meta` can come second: `Command(cmdQuote, { name: 'cmdQuote:ups' })`.
 
-When one branch fails after another has already done something, such as charging a card, see [Undoing what succeeded when a branch fails](guides/failures.md#undoing-what-succeeded-when-a-branch-fails).
+When one branch fails after another has already done something, such as charging a card, wrap that branch's step in `Undo`; see [Undoing Work When a Flow Fails](#undoing-work-when-a-flow-fails).
 
 Exact rules: [`Parallel`](REFERENCE.md#paralleleffects-next-options).
 
@@ -734,8 +790,10 @@ When the rest of the flow is longer, the step returns it as a pipeline of its ow
 
 A claim like this has to be released if a later step fails. Otherwise the provider's retry is answered as `duplicate`, and the event is never processed. A flow has no `finally`, so the release goes in one of two places:
 
-- **In the flow, for a failure the flow handles as data.** Have the `next` that returns the `Failure` release the claim first, and give a `Retry` after the claim an `onExhausted` that does the same. See [Translating `try`/`catch`](guides/failures.md#translating-trycatch).
-- **In the code that calls `runEffect`, for everything else,** such as a Command that throws. That code has the event, so it can release the claim when the run fails. Release only a claim this run made, for example one recorded with the delivery's own ID, as in `eventLog.release(event.eventId, deliveryId)` that deletes the claim only when `deliveryId` made it. Otherwise a duplicate delivery that fails would release the claim of one still running.
+- **In the flow, with `Undo`.** Wrap the claim in `Undo`, with the release as its undo, so any `Failure` after the claim releases it, a Command that throws included; see [Undoing Work When a Flow Fails](#undoing-work-when-a-flow-fails).
+- **In the code that calls `runEffect`, for a run that rejects,** since a bug rejects the run and undoes nothing. That code has the event, so it can release the claim when `runEffect` rejects.
+
+Either way, release only a claim this run made, for example one recorded with the delivery's own ID, as in `eventLog.release(event.eventId, deliveryId)` that deletes the claim only when `deliveryId` made it. An undo also runs when the claim itself fails, and a duplicate delivery that fails would otherwise release the claim of one still running.
 
 ## Writing Loops
 
@@ -849,8 +907,10 @@ Exact rules: [loops](REFERENCE.md#loops).
 - **Cancelling a `Parallel` branch cannot stop a call already running.** A cancelled branch starts no new Commands, but a function that ignores its `AbortSignal`, or is never given one, runs to the end. See [cancellation and the signal](REFERENCE.md#cancellation-and-the-signal).
 - **Inside a `Parallel`, a Command's function that takes a parameter without a default value gets the `AbortSignal` in it.** So `Command(listUsers)`, where `listUsers(page)` treats `page` as optional, gets the signal as its page inside a `Parallel` and nothing outside one. Wrap such a function, as in `Command(() => listUsers())`; see [cancellation and the signal](REFERENCE.md#cancellation-and-the-signal).
 - **`redact` covers a trace, not a result.** A `Failure` holds the full error, and an error can quote what a Command sent, as a database's duplicate-key error quotes the key. Keeping it out of your logs is up to you.
+- **An undo runs when anything later in the run fails, not only its own step.** A step after the point of no return, such as publishing an event once a booking is saved, undoes the booking if it fails the run. Give it an `onExhausted` that returns a `Success`, or run it in a second `runEffect`; see [when undos run](REFERENCE.md#when-undos-run).
+- **A run that rejects, or that a crash stopped, undoes nothing.** A bug in a step or an undo rejects the run with every undo left unrun, so a saved booking stands. Undo such runs from a recovery job, with the same undo steps; see [A recovery job for runs that rejected](guides/failures.md#a-recovery-job-for-runs-that-rejected).
 - **Replay checks the path, not the values.** Every result comes from the recording, so a replay cannot check a fix that changes what a flow computes. See [What a replay cannot check](guides/time-travel.md#what-a-replay-cannot-check).
-- **A trace keeps data, not objects.** A replayed value is what JSON stores: a class instance loses its methods, a `Date` becomes a string, and a thrown error comes back as a plain `Error`, so check `error.name` rather than `instanceof`. A `retryIf` that decides by class gives up in a replay where the run tried again. See [what a trace keeps](REFERENCE.md#what-a-trace-keeps).
+- **A trace keeps data, not objects.** A replayed value is what JSON stores: a class instance loses its methods, a `Date` becomes a string, and a thrown error comes back as a plain `Error`, so check `error.name` rather than `instanceof`. A `retryIf` that decides by class gives up in a replay where the run tried again, and an undo that decides by class can ask in a replay for a step the run skipped. See [what a trace keeps](REFERENCE.md#what-a-trace-keeps).
 - **A trace records the input as the run starts, and a step before the first Command has already run by then.** That step runs as the flow is built, so one that changes its input, as `input.count++` does, leaves the trace holding the changed input. Return a new value rather than change the one a step receives.
 - **Replay reproduces what one flow saw, not timing.** See [timing](REFERENCE.md#timing).
 - **Configuration and recording belong to one copy of the library.** Two copies in one process, such as two versions in the dependency tree, a linked package beside an installed one, or a worker thread, do not share hooks, and a flow built with one copy and run with another records no input, so its trace cannot be replayed. `import` and `require()` load the same copy.

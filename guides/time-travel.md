@@ -137,8 +137,9 @@ A trace is plain JSON. This one is from a checkout whose card charge timed out o
 
 `trace` holds one entry per step, in the order the steps finished; [`recorder`](../REFERENCE.md#recorderoptions) lists each kind of entry. A replay matches each step by its `path`, its position in the flow, and a `TimeParadox` names the path where the flow and the trace part ways:
 
-- A number counts the Commands, `Retry`s and `Parallel`s the flow reached, from `0`. A `Success` or an `Ask` between them adds nothing.
+- A number counts the Commands, `Retry`s, `Parallel`s and `Undo`s the flow reached, from `0`. A `Success` or an `Ask` between them adds nothing.
 - `r` and a number is one attempt of the `Retry` at that position, `r0` being the first try, and `rf` is its `onExhausted` fallback.
+- `d` is the step of the `Undo` at that position, and `u` its undo: `2d/0` is the first Command of the step the `Undo` at position 2 wraps, and `2u/0` the first of its undo. See [paths](../REFERENCE.md#paths).
 - `p` and a number is one branch of the `Parallel` at that position, from `p0`. The `Parallel` has an entry of its own, at a path such as `2p`, which records whether a branch cancelled the others.
 - `/` goes one level in. `1r1/0` is the first step of the second try of the `Retry` at position 1. `2p1/0` is the first step of the second branch of the `Parallel` at position 2.
 

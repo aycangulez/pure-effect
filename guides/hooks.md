@@ -2,7 +2,7 @@
 
 This guide continues the [README](../README.md), and its examples use the Quick Start's `registerUserFlow` and `input`. The exact rules are in [REFERENCE.md](../REFERENCE.md#configureeffectconfigs).
 
-Hooks see every run, and recording, replay and the [telemetry example](#tracing-with-opentelemetry) are built on them. There are three: `onRun` wraps a whole run, `onStep` wraps each Command and each `Parallel`, and `onBeforeCommand` runs before each Command and can veto it by throwing. A hook that only watches must `await` what it wraps and return its result; [`configureEffect`](../REFERENCE.md#configureeffectconfigs) lists each hook's arguments.
+Hooks see every run, and recording, replay and the [telemetry example](#tracing-with-opentelemetry) are built on them. There are four: `onRun` wraps a whole run, `onStep` wraps each Command and each `Parallel`, `onBeforeCommand` runs before each Command and can veto it by throwing, and `onUndoFailed` is told about each undo that fails. A hook that only watches must `await` what it wraps and return its result; [`configureEffect`](../REFERENCE.md#configureeffectconfigs) lists each hook's arguments.
 
 Use a veto as a guardrail, not as part of the flow's logic. A veto stops the whole run. The trace has no entry for the vetoed Command, so a replay of that run fails there. Put a decision the flow should handle in a step instead. Check a permission with `Ask` before the first Command writes anything, so a refusal leaves nothing half done. To turn off a supplier, read the switch in a Command and let its `next` fall back or return a `Failure`. The trace then records the switch, and a replay makes the same decision; [Errors no branch returned](../REFERENCE.md#errors-no-branch-returned) shows one.
 
@@ -34,7 +34,7 @@ runEffect(flow(input))
 ├─ telemetry.onRun returns
 ```
 
-Neither the telemetry example nor the flight recorder has an `onBeforeCommand` hook. One you add runs before `onStep` for each Command. If several layers have one, they run in the order the layers were installed.
+Neither the telemetry example nor the flight recorder has an `onBeforeCommand` hook. The flight recorder has an `onUndoFailed`, and the telemetry example marks the run's span when an undo fails. One you add runs before `onStep` for each Command. If several layers have one, they run in the order the layers were installed.
 
 **Knowing which request a step belongs to.** `onRun` gets the run's context, but `onStep` does not, so a hook that logs each step per request finds the request the way the rest of your logging does. An `AsyncLocalStorage` scope entered around `runEffect` reaches every hook the run calls, and the flight recorder uses one to give each run its own recorder:
 
@@ -75,8 +75,28 @@ removeStepLog();
 - `step.attempts` is the attempt at each `Retry` around the step, outermost first. `0` is a first try, so `step.attempts.at(-1) > 0` means a retry. A step no `Retry` wraps has `[]`, and so does a step in an `onExhausted` fallback.
 - `step.branches` is the branch at each `Parallel` around the step, outermost first.
 - `step.meta` is the Command's `meta`. A Command built as `Command(cmdCharge, { external: true })` can be picked out by `step.meta?.external`, without matching its name.
+- `step.undo` is `true` for a step run as part of an undo, and absent for every other step.
 
 A hook that calls another hook itself passes `path` and `step` on.
+
+**Letting an undo through a veto.** `onBeforeCommand` gets the same `step` as its third argument, so a kill switch that refuses payments can still let a refund through. Without that check, a veto that failed the run would also refuse every undo the failure set off:
+
+```js
+// Installed while payments are halted: refuses each Command marked as a payment, but never an undo, which puts money back.
+const haltPayments = (command, context, step) => {
+    if (command.meta?.payment && !step.undo) throw Object.assign(new Error('Payments are halted.'), { code: 'HALTED' });
+};
+
+const removeHalt = configureEffect({ onBeforeCommand: haltPayments });
+const refund = Command(() => Promise.resolve({ refunded: true }), { name: 'cmdRefundCard', payment: true });
+assert.equal(haltPayments(refund, {}, { attempts: [], branches: [], meta: refund.meta, undo: true }), undefined);
+assert.throws(() => haltPayments(refund, {}, { attempts: [], branches: [], meta: refund.meta }), { code: 'HALTED' });
+removeHalt();
+```
+
+A hook that calls another `onBeforeCommand` passes `step` on, as one that wraps `onStep` does.
+
+**Hearing about a failed undo.** `onUndoFailed(failure, context)` is called once for each undo that ends in a `Failure`, with `{ name, path, error }`, and the run's context. It has no default, so outside the flight recorder nothing reports a failed undo until you add one. A failed undo is not in the run's result, so wire this hook once, at startup, to whatever reaches a person; [Undoing work when a flow fails](failures.md#undoing-work-when-a-flow-fails) shows one. Every layer's `onUndoFailed` is called, earliest first, and a throw from one rejects the run.
 
 A Command that `onBeforeCommand` vetoes never reaches `onStep`, so log a veto where you make it. The run's `Failure` holds what the hook threw. Throw an error with a `code`, as in `Object.assign(new Error('Missing permission.'), { code: 'FORBIDDEN' })`, so the code that calls `runEffect` can answer it, with a 403 say, without matching the message.
 

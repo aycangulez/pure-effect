@@ -41,6 +41,7 @@ const TASKS = /** @type {[string, string[]][]} */ ([
     ['Retry a flaky call, or only some of its errors', ['Retrying Transient Failures', 'Which Errors Are Data']],
     ['Wait as long as a server asks before trying again', ['Waiting as long as the server asks']],
     ['Run steps at the same time, with a limit', ['Running Effects in Parallel']],
+    ['Undo earlier steps when a later one fails', ['Undoing work when a flow fails']],
     ['Undo what succeeded when a branch fails', ['Undoing what succeeded when a branch fails']],
     ['Loop over a list', ['Writing Loops']],
     ["End a flow early with a result that isn't an error", ['Ending a flow early without an error']],
