@@ -1318,6 +1318,24 @@ describe('Undo: replay', function () {
         assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0p1/0u/1' });
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
+    it('should cut a step in a branch that a Parallel inside an undo cancelled', async () => {
+        const t = track();
+        const late = effectPipe(
+            () => afterCancel(t.log, 'y'),
+            () => t.ok('z')
+        );
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => Parallel([t.refuses('x'), late(null)])),
+            () => t.refuses('b')
+        );
+        const { result, trace } = await recordEffect(flow(null));
+        assert.deepEqual(t.log, ['a', 'b', 'x', 'y'], 'production never reached z');
+        t.log.length = 0;
+        const replay = await replayEffect(flow(null), trace);
+        assert.deepEqual(replay.result, result);
+        assert.deepEqual(replay.unreached, []);
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
     it('should start no undo in a replay for an Undo a cancellation skipped in production', async () => {
         const t = track();
         /** @type {any[]} */ const called = [];
