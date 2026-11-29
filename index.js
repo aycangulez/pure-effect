@@ -2218,8 +2218,13 @@ const settleBranches = async (runtime, effects, limit, signal, branchPath, cance
     if (reproduced?.threw) thrownScopes.add(scope.signal);
     // Every refusal needs this scope aborted or thrown and comes before the Parallel settles, so a run that refused
     // any recorded a cancelled decision, and a replay that reproduces one follows its list in place of the signal.
+    // Inside a scope a replay follows, a decision that is no cancellation refused nothing, so its list is empty.
+    const underReplay = signal !== undefined && runtime.deferrals.get(signal)?.recorded !== undefined;
     /** @type {Deferral} */
-    const deferral = { live: new Set(), recorded: reproduced && new Set(reproduced.deferred ?? []) };
+    const deferral = {
+        live: new Set(),
+        recorded: reproduced ? new Set(reproduced.deferred ?? []) : underReplay ? new Set() : undefined
+    };
     runtime.deferrals.set(scope.signal, deferral);
     /** @type {(SuccessState | FailureState | IoFaultState)[]} */
     const results = new Array(effects.length);
@@ -3289,7 +3294,8 @@ const firstStepIn = (entries, at, kind) => {
 /**
  * Whether a step lies in a branch a recorded decision cancelled: any branch but the trigger, or every branch of a
  * Parallel cancelled from outside. Production stopped there, so the step throws a cut, which `runCommand` or
- * `runParallel` catches to stop the branch.
+ * `runParallel` catches to stop the branch. An undo inside that branch is no cut: production runs an undo it starts
+ * with no signal, and starts none it refused, so its steps are answered or missing like any other.
  * @param {PathIndex} recorded
  * @param {string | undefined} stepPath
  * @returns {boolean}
@@ -3299,7 +3305,8 @@ const stoppedInProduction = (recorded, stepPath) =>
     recorded.cancellations.some((e) => {
         const at = /** @type {string} */ (e.path);
         const branch = stepPath.startsWith(at) ? /^(\d+)\//.exec(stepPath.slice(at.length)) : null;
-        return branch !== null && (e.result.branch === null || Number(branch[1]) !== e.result.branch);
+        if (branch === null || insideUndo(stepPath.slice(at.length))) return false;
+        return e.result.branch === null || Number(branch[1]) !== e.result.branch;
     });
 
 /**

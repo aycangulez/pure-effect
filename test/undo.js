@@ -1127,6 +1127,53 @@ describe('Undo: replay', function () {
         assert.deepEqual(replayed.log, live.log, 'the undo that ran is answered, and none starts after it');
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
+    it('should replay the undos a nested Parallel ran before a throw outside it rejected the run', async () => {
+        const t = track();
+        const retried = gate();
+        const slow = Command(
+            async () => {
+                await retried.opened;
+                // A turn of the event loop, so the inner Parallel settles before this branch throws.
+                await new Promise((resolve) => setImmediate(resolve));
+                t.log.push('slow');
+                return 'slow';
+            },
+            () => {
+                throw new Error('bug in a step');
+            },
+            { name: 'slow' }
+        );
+        let tries = 0;
+        const flaky = Command(
+            async () => {
+                t.log.push('flaky');
+                if (tries++ === 0) throw new Error('flaky');
+                retried.open();
+                return 'flaky';
+            },
+            { name: 'flaky' }
+        );
+        const attempt = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => flaky
+        );
+        const flow = () => Parallel([slow, Parallel([Retry(attempt(null), { delay: 0 })])]);
+        const rec = recorder();
+        const live = watch();
+        await assert.rejects(runEffect(flow(), {}, { onStep: rec.onStep }), /bug in a step/);
+        live.remove();
+        const trace = rec.toTrace();
+        assert.deepEqual(t.log, ['a', 'flaky', 'ua', 'a', 'flaky', 'slow']);
+        assert.ok(live.log.includes('0p1/0p0/0r0/0u/0'), 'the first attempt was undone');
+        assert.equal(decisionAt(trace, '0p').threw, true);
+        assert.equal(decisionAt(trace, '0p1/0p').cancelled, false, 'the inner Parallel settled before the throw');
+        t.log.length = 0;
+        const replayed = watch();
+        await assert.rejects(replayEffect(flow(), trace, { hooks: true }), /bug in a step/);
+        replayed.remove();
+        assert.deepEqual(replayed.log, live.log, 'the replay asks for the undo production ran');
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
 
     /**
      * Branch 1 fails, and its rollback starts an undo with undos of its own, whose last step lets branch 0 fail and
@@ -1235,6 +1282,27 @@ describe('Undo: replay', function () {
         // The replay asks for b2, which production never reached, and the cut stops the branch there.
         assert.deepEqual(replayed.log, ['0p', '0p0/0', '0p1/0d/0', '0p1/0d/1', 'settled', '0p1/0u/0']);
         assert.deepEqual(seen, [undefined, undefined]);
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+    it('should stop a replay whose undo from a cancelled branch gained a step', async () => {
+        const t = track();
+        const recorded = () => t.ok('ub');
+        const changed = effectPipe(
+            () => t.ok('ub'),
+            () => t.ok('ub2')
+        );
+        const flow = (/** @type {() => any} */ undo) =>
+            Parallel([t.refuses('a'), Undo(afterCancel(t.log, 'b'), () => undo())]);
+        const { result, trace } = await recordEffect(flow(recorded));
+        assert.deepEqual(result, Failure('a refused'));
+        assert.deepEqual(t.log, ['a', 'b', 'ub'], "the cancelled branch's undo ran in the run's rollback");
+        t.log.length = 0;
+        const replay = await replayEffect(
+            flow(() => changed(null)),
+            trace
+        );
+        const error = errorOf(replay.result);
+        assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0p1/0u/1' });
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
     it('should start no undo in a replay for an Undo a cancellation skipped in production', async () => {
