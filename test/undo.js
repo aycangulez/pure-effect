@@ -378,6 +378,19 @@ describe('Undo: reporting a failed undo', function () {
         assert.equal(reports.length, 1);
         assert.equal(reports[0][0].name, 'u2');
     });
+    it('should name the Command that failed, not one the rollback inside the undo ran', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => Undo(t.refuses('refund'), () => t.ok('fileTask'))),
+            () => t.refuses('b')
+        );
+        const { reports } = await reported(flow(null));
+        assert.deepEqual(t.log, ['a', 'b', 'refund', 'fileTask']);
+        assert.deepEqual(
+            reports.map((r) => r[0]),
+            [{ name: 'refund', path: '0u/', error: 'refund refused' }]
+        );
+    });
     it("should report 'undo' for an undo that is a pure Failure", async () => {
         const t = track();
         const flow = effectPipe(
