@@ -312,7 +312,7 @@ A flow that is not made of Effects is a bug, so it throws an `EffectTypeError` t
 
 ```
 Step 'validateRegistration' returned a plain object. Return Success, Failure, Command, Ask,
-Retry, or Parallel: a plain value has to be wrapped, as in Success(value).
+Retry, Parallel, or Undo: a plain value has to be wrapped, as in Success(value).
 ```
 
 A mistake after the first Command makes `runEffect` reject. That covers a missing `return`, a `next` that returns a plain value, a step or `next` written as `async` (do the awaited work in a Command instead), and `runEffect(flow)` where `runEffect(flow(input))` was meant. The building blocks check their arguments where they are built, before their own I/O runs. Each of these throws an `EffectTypeError` there:

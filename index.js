@@ -569,7 +569,7 @@ const malformed = (message, value) => {
  */
 const effectTypeError = (value, source) =>
     malformed(
-        `${source} returned ${describeValue(value)}. Return Success, Failure, Command, Ask, Retry, or Parallel: ` +
+        `${source} returned ${describeValue(value)}. Return Success, Failure, Command, Ask, Retry, Parallel, or Undo: ` +
             (value instanceof Promise
                 ? 'a step cannot be async, so do the awaited work in a Command and continue in its next.'
                 : 'a plain value has to be wrapped, as in Success(value).'),
@@ -594,7 +594,7 @@ const nextOf = (node) =>
 const isOutcome = (value) => ['Success', 'Failure'].includes(value?.type);
 
 /**
- * A Command, Ask, Retry, or Parallel: a flow the interpreter still has work to do on.
+ * A Command, Ask, Retry, Parallel, or Undo: a flow the interpreter still has work to do on.
  * @param {any} value
  * @returns {value is CommandState | AskState | RetryState | ParallelState | UndoState}
  */
@@ -703,7 +703,7 @@ const flowInputs = new WeakMap();
  * so one that changes its input leaves a trace holding the changed input.
  *
  * @param {...(input: any) => Effect} fns - Functions that each return an Effect: Success, Failure, Command, Ask,
- *        Retry, or Parallel.
+ *        Retry, Parallel, or Undo.
  * @returns {(start: any) => Effect} A function that accepts an initial input and returns the final Effect tree.
  */
 const effectPipe = (...fns) => {
