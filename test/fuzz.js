@@ -39,17 +39,18 @@ import {
  * @typedef {CmdSpec | { kind: 'ok', id: number } | { kind: 'fail', id: number } | { kind: 'ask', id: number }
  *   | { kind: 'seq', id: number, children: Spec[], useGen: boolean, ending: 'vals' | 'returnLast' | 'retFail',
  *       body: 'rethrow' | 'swallow' | 'cleanup', cleanup?: CmdSpec }
- *   | { kind: 'retry', id: number, child: Spec, retries: number, fallback: Spec | null }
- *   | { kind: 'par', id: number, children: Spec[], settled: boolean, limit: number | undefined }
+ *   | { kind: 'retry', id: number, child: Spec, retries: number, fallback: Spec | null, marked?: true }
+ *   | { kind: 'par', id: number, children: Spec[], settled: boolean, limit: number | undefined, marked?: true }
  *   | { kind: 'undo', id: number, child: Spec, outcomes: ('ok' | 'throw' | 'fail')[] }} Spec
  */
 
 /**
  * What an undo-mode run's onStep and Commands saw, in order: a Command step, with the start token and whether the
  * step it undoes succeeded for an undo's Command; an undo starting; a Parallel's scope aborting, and its step
- * returning; and a Command whose `next` is about to throw.
- * @typedef {{ at: 'cmd', name: string, path: string, token: number | undefined, succeeded: boolean }
- *   | { at: 'start', token: number } | { at: 'abort', scope: string } | { at: 'settled', scope: string }
+ * returning, with whether it is settled; and a Command whose `next` is about to throw.
+ * @typedef {{ at: 'cmd', name: string, path: string, token: number | undefined, succeeded: boolean, failed: boolean }
+ *   | { at: 'start', token: number } | { at: 'abort', scope: string }
+ *   | { at: 'settled', scope: string, isSettled: boolean }
  *   | { at: 'throw', path: string }} TrailEvent
  */
 
@@ -142,7 +143,7 @@ const randomSpec = (rand, mode) => {
         /** @type {Spec} */
         const pipeline = { kind: 'seq', id: nextId++, children, useGen: false, ending: 'vals', body: 'rethrow' };
         const fallback = rand() < 0.4 ? node(depth + 1, inPar) : null;
-        return { kind: 'retry', id, child: pipeline, retries: int(1, 3), fallback };
+        return { kind: 'retry', id, child: pipeline, retries: int(1, 3), fallback, marked: true };
     };
     /** @returns {Spec} */
     const node = (/** @type {number} */ depth, inPar = false) => {
@@ -182,10 +183,12 @@ const randomSpec = (rand, mode) => {
         if (r < 0.7) {
             const child = node(depth + 1, inPar);
             const fallback = rand() < 0.4 ? node(depth + 1, inPar) : null;
-            return { kind: 'retry', id, child, retries: int(1, 3), fallback };
+            return { kind: 'retry', id, child, retries: int(1, 3), fallback, ...(mode.undo && { marked: true }) };
         }
         const children = Array.from({ length: int(1, 4) }, () => node(depth + 1, true));
-        return { kind: 'par', id, children, settled: rand() < 0.35, limit: rand() < 0.35 ? int(1, 3) : undefined };
+        const settled = rand() < 0.35;
+        const limit = rand() < 0.35 ? int(1, 3) : undefined;
+        return { kind: 'par', id, children, settled, limit, ...(mode.undo && settled && { marked: true }) };
     };
     const flow = node(0);
     if (!(mode.harness && mode.unsafe)) return flow;
@@ -349,6 +352,28 @@ const fallbackOf = (spec, build, log) => {
 };
 
 /**
+ * A step followed, once it has succeeded, by a Command that only marks it. In undo mode each Retry attempt and each
+ * settled Parallel's branch ends with one, so the undo laws can tell one that succeeded and handed its undos on from
+ * one that failed and ran them, even when what follows it runs no Command.
+ * @param {Effect<any, any, any>} effect
+ * @param {number} id - The Retry's or Parallel's spec id
+ * @param {RunLog} log
+ * @returns {Effect<any, any, any>}
+ */
+const marked = (effect, id, log) =>
+    effectPipe(
+        () => effect,
+        (/** @type {any} */ value) =>
+            Command(
+                () => {
+                    log.calls.push(`m${id}`);
+                },
+                () => Success(value),
+                { name: `m${id}` }
+            )
+    )(undefined);
+
+/**
  * @param {Extract<Spec, { kind: 'retry' }>} spec
  * @param {(spec: Spec, log: RunLog) => Effect<any, any, any>} build
  * @param {RunLog} log
@@ -357,7 +382,7 @@ const fallbackOf = (spec, build, log) => {
 const retryOf = (spec, build, log) =>
     // Typed loosely, since the fallback is optional and Retry's overloads tell a fallback from none by its presence.
     Retry(
-        build(spec.child, log),
+        spec.marked ? marked(build(spec.child, log), spec.id, log) : build(spec.child, log),
         /** @type {any} */ ({ retries: spec.retries, delay: 0, onExhausted: fallbackOf(spec, build, log) })
     );
 
@@ -370,7 +395,7 @@ const retryOf = (spec, build, log) =>
 const parallelOf = (spec, build, log) =>
     // Typed loosely, since Parallel's overloads tell settled from not by a literal true or false.
     Parallel(
-        spec.children.map((child) => build(child, log)),
+        spec.children.map((child) => (spec.marked ? marked(build(child, log), spec.id, log) : build(child, log))),
         parallelNext(spec),
         /** @type {any} */ ({ settled: spec.settled, limit: spec.limit })
     );
@@ -382,14 +407,14 @@ const parallelNext = (spec) => (/** @type {any[]} */ xs) =>
 /**
  * An Undo around a built child, whose undo is a Command that logs itself, then succeeds, throws or returns a Failure
  * as its outcomes say. Its meta carries a token for the start the undo function logged, and whether the step it
- * undoes succeeded, which the undo laws read through onStep.
+ * undoes succeeded or failed (neither, when a cancellation stopped it), which the undo laws read through onStep.
  * @param {Extract<Spec, { kind: 'undo' }>} spec
  * @param {(spec: Spec, log: RunLog) => Effect<any, any, any>} build
  * @param {RunLog} log
  * @returns {Effect<any, any, any>}
  */
 const undoOf = (spec, build, log) =>
-    Undo(build(spec.child, log), (/** @type {any} */ value) => {
+    Undo(build(spec.child, log), (/** @type {any} */ value, /** @type {any} */ failure) => {
         const token = log.tokens++;
         log.trail.push({ at: 'start', token });
         return Command(
@@ -404,7 +429,7 @@ const undoOf = (spec, build, log) =>
             },
             (/** @type {string} */ outcome) =>
                 outcome === 'fail' ? Failure(`UF${spec.id}`) : Success(`undone${spec.id}`),
-            { name: `u${spec.id}`, token, succeeded: value !== undefined }
+            { name: `u${spec.id}`, token, succeeded: value !== undefined, failed: failure !== undefined }
         );
     });
 
@@ -628,19 +653,18 @@ const ruleBreakers = (spec, ids = new Map()) => {
  */
 const watchSteps = (log) => async (name, type, op, path, step) => {
     if (type === 'Parallel') {
-        try {
-            return await op();
-        } finally {
-            log.trail.push({ at: 'settled', scope: path });
-        }
+        const decision = /** @type {{ settled?: boolean }} */ (await op());
+        log.trail.push({ at: 'settled', scope: path, isSettled: decision.settled === true });
+        return decision;
     }
-    const { token, succeeded } = step.meta ?? {};
+    const { token, succeeded, failed } = step.meta ?? {};
     log.trail.push({
         at: 'cmd',
         name,
         path,
         token: /** @type {number | undefined} */ (token),
-        succeeded: succeeded === true
+        succeeded: succeeded === true,
+        failed: failed === true
     });
     log.current = path;
     const result = await op();
@@ -649,9 +673,31 @@ const watchSteps = (log) => async (name, type, op, path, step) => {
 };
 
 /**
+ * Compares two Undo paths in the order a run's list holds them, segment by segment: by step, then by attempt or branch,
+ * a fallback after every attempt.
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
+const comparePaths = (a, b) => {
+    const key = (/** @type {string} */ segment) => {
+        const [, n, sub] = /^(\d+)[rpdu]?(\d+|f)?$/.exec(segment) ?? [];
+        return [Number(n), sub === undefined ? -1 : sub === 'f' ? Infinity : Number(sub)];
+    };
+    const as = a.split('/');
+    const bs = b.split('/');
+    for (let i = 0; i < Math.min(as.length, bs.length); i++) {
+        const [x, y] = [key(as[i]), key(bs[i])];
+        if (x[0] !== y[0]) return x[0] - y[0];
+        if (x[1] !== y[1]) return x[1] - y[1];
+    }
+    return as.length - bs.length;
+};
+
+/**
  * Holds one run to the undo laws (the Undo design's Tests section), read from its trail. An Undo is named by its
  * step's path, as `0p1/2`: its step's Commands run under `0p1/2d/` and its undo's under `0p1/2u/`. The run's own Undos
- * are the ones it holds directly, with no prefix.
+ * are the ones on its list, which only the run undoes (see `onRunList`).
  * @param {RunLog} log
  * @param {{ ok?: any, err?: any }} outcome
  * @param {string} label
@@ -668,7 +714,7 @@ const checkUndoLaws = (log, outcome, label, problems) => {
     });
     /** Every Undo whose step started: one with a Command under its `d/`, or one that was undone. */
     const started = new Set();
-    /** @type {{ at: string, index: number, succeeded: boolean }[]} Each undo that ran, by when it started. */
+    /** @type {{ at: string, index: number, succeeded: boolean, failed: boolean }[]} Each undo that ran, by start. */
     const undone = [];
     for (const event of trail) {
         if (event.at !== 'cmd') continue;
@@ -683,11 +729,42 @@ const checkUndoLaws = (log, outcome, label, problems) => {
             problems.push(`${label}: an undo's Command at ${event.path} had no start`);
             continue;
         }
-        undone.push({ at: event.path.slice(0, -'u/0'.length), index, succeeded: event.succeeded });
+        undone.push({
+            at: event.path.slice(0, -'u/0'.length),
+            index,
+            succeeded: event.succeeded,
+            failed: event.failed
+        });
     }
     undone.sort((a, b) => a.index - b.index);
     for (const { at } of undone) started.add(at);
-    const own = undone.filter(({ at }) => !at.includes('/'));
+    /** The attempts and settled branches that succeeded, by prefix, as `0r1/`: their marker Command ran. */
+    const succeededPrefixes = new Set(
+        trail.flatMap((e) =>
+            e.at === 'cmd' && /^m\d+$/.test(e.name) ? [e.path.slice(0, e.path.lastIndexOf('/') + 1)] : []
+        )
+    );
+    const settledScopes = new Set(trail.flatMap((e) => (e.at === 'settled' && e.isSettled ? [e.scope] : [])));
+    /**
+     * Whether an undone Undo was on the run's list, so that only the run could undo it. Its step did not fail, which
+     * would have undone it at once, and every boundary around it handed its undos on: it is inside no Undo's step or
+     * undo, each Retry attempt around it succeeded, and so did each branch of a settled Parallel around it. A fallback
+     * and a branch of any other Parallel hand theirs on whatever happens.
+     */
+    const onRunList = (/** @type {{ at: string, failed: boolean }} */ u) => {
+        if (u.failed) return false;
+        const segments = u.at.split('/').slice(0, -1);
+        return segments.every((segment, k) => {
+            const prefix = `${segments.slice(0, k + 1).join('/')}/`;
+            if (/^\d+[du]$/.test(segment)) return false;
+            if (/^\d+r\d+$/.test(segment)) return succeededPrefixes.has(prefix);
+            if (/^\d+p\d+$/.test(segment) && settledScopes.has(prefix.replace(/\d+\/$/, ''))) {
+                return succeededPrefixes.has(prefix);
+            }
+            return true;
+        });
+    };
+    const own = undone.filter(onRunList);
     const ownList = own.map(({ at }) => at).join(', ');
     /** Whether the Undo at `inner` is inside the step of the one at `outer`. */
     const insideStep = (/** @type {string} */ inner, /** @type {string} */ outer) => inner.startsWith(`${outer}d/`);
@@ -746,10 +823,10 @@ const checkUndoLaws = (log, outcome, label, problems) => {
             }
         }
     });
-    // 5. The run's own undos ran latest first.
-    const order = own.map(({ at }) => Number(at));
-    if (order.some((n, i) => i > 0 && n >= order[i - 1])) {
-        broke(5, `the run's own undos ran in the order ${order.join(', ')}, not latest first`);
+    // 5. The run's own undos ran latest first. The run's list is in path order: by step, then by attempt or branch,
+    // with a fallback after its attempts, since each boundary hands its list on in that order.
+    if (own.some((u, i) => i > 0 && comparePaths(u.at, own[i - 1].at) >= 0)) {
+        broke(5, `the run's own undos ran in the order ${ownList}, not latest first`);
     }
     // 6. An Undo whose step succeeded and one inside it are never both undone, unless a Retry attempt or Parallel
     // branch between them undid the inner one on its own.
