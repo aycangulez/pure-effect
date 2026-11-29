@@ -471,7 +471,7 @@ Options, each optional:
 - `recordOutcome` (default `true`): stores how each run ended in its trace, as `recordEffect`'s does, so a replay can say whether it ends the same way; `false` leaves it out.
 - `version`: a commit or build id attached to each trace, so `timeTravel` warns when it replays a trace against another build.
 - `onSinkError`: receives an error thrown by `keep` or `sink`. Defaults to `console.error`.
-- `onUndoFailed(failures, flowName)`: receives a run's failed undos, as `{ name, path, error }`, once for each run that had any, whether its trace is kept or not. Defaults to `console.error`. A throw from it goes to `onSinkError`.
+- `onUndoFailed(failures, flowName)`: receives a run's failed undos, as `{ name, path, error }`, once for each run that had any, whether its trace is kept or not. Defaults to `console.error`, which prints the errors as the trace keeps them, after `redact`, rather than the live ones this hook receives. A throw from it goes to `onSinkError`.
 - `onWarning`: receives a warning, once per flow, about a kept trace that will not replay as recorded. Defaults to `console.warn`.
 
 What the flight recorder does with each run:

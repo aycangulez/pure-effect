@@ -34,8 +34,9 @@ import { configureEffect, recorder, Failure } from './index.js';
  * @property {((error: unknown, flowName?: string) => void) | undefined} [onSinkError] - Receives an error thrown by `keep` or
  *           `sink`. Defaults to `console.error`.
  * @property {((failures: UndoFailure[], flowName: string) => Promise<void> | void) | undefined} [onUndoFailed] - Receives the
- *           run's failed undos, once per run that had any, kept or not. Defaults to `console.error`. A throw from it
- *           goes to `onSinkError`.
+ *           run's failed undos with their live errors, once per run that had any, kept or not. Defaults to
+ *           `console.error`, which prints the errors as the trace keeps them, after `redact`. A throw from it goes to
+ *           `onSinkError`.
  * @property {((message: string, flowName?: string) => void) | undefined} [onWarning] - Receives a warning, once per flow, about a
  *           kept trace that will not replay as recorded: it has no input, `maxEntries` cut it short, some of its values
  *           could not be recorded, its outcome could not be recorded, or some of its steps are named 'anonymous'.
@@ -178,11 +179,7 @@ export function recordingHooks(options = {}) {
         keep = (result, entries, flowName, undoFailed) =>
             result.type === 'Failure' || entries.some((entry) => entry.threw === true) || undoFailed.length > 0,
         onSinkError = (error, flowName) => console.error(`Recording failed for '${flowName || 'flow'}':`, error),
-        onUndoFailed = (failures, flowName) =>
-            console.error(
-                `Undo failed in '${flowName || 'flow'}': ` + failures.map((failure) => failure.path).join(', '),
-                ...failures.map((failure) => failure.error)
-            ),
+        onUndoFailed,
         onWarning = (message) => console.warn(message)
     } = options;
     if (sample !== undefined && options.keep !== undefined) {
@@ -219,18 +216,18 @@ export function recordingHooks(options = {}) {
             }
             // A run whose own code threw is kept as a Failure: it is the one most worth replaying.
             const result = 'result' in outcome ? outcome.result : Failure(outcome.error);
+            // The outcome is packed with the entries, once the run has ended.
+            const tail = rec.toTrace(recordOutcome ? { outcome: result } : {});
             // Recording never decides the outcome: a keep or sink that throws is reported, not returned.
             // A throw from the report, like one from `keep`, goes to `onSinkError`, and neither stops the other.
             if (failed.length > 0) {
                 try {
-                    await onUndoFailed([...failed], flowName ?? '');
+                    await reportUndoFailed([...failed], tail.undoFailed ?? [], flowName ?? '');
                 } catch (error) {
                     reportSinkError(error, flowName);
                 }
             }
             try {
-                // The outcome is packed with the entries, once the run has ended.
-                const tail = rec.toTrace(recordOutcome ? { outcome: result } : {});
                 const { dropped = 0, trace } = tail;
                 const threw = 'error' in outcome || trace.some((entry) => entry.threw === true);
                 const kind =
@@ -320,6 +317,21 @@ export function recordingHooks(options = {}) {
                     'const cmdLoadOrder = () => ..., or with meta.name.'
             );
         }
+    };
+
+    /**
+     * Hands a run's failed undos to the `onUndoFailed` given. By default it prints the copies the trace keeps, passed
+     * through `redact`, since a live error can hold what `redact` keeps out of stored traces.
+     * @param {UndoFailure[]} failures - As the core reported them
+     * @param {NonNullable<TraceLog['undoFailed']>} copies - As the trace keeps them
+     * @param {string} flowName
+     */
+    const reportUndoFailed = async (failures, copies, flowName) => {
+        if (onUndoFailed) return await onUndoFailed(failures, flowName);
+        console.error(
+            `Undo failed in '${flowName || 'flow'}': ` + copies.map((copy) => copy.path).join(', '),
+            ...copies.map((copy) => ('error' in copy ? copy.error : copy))
+        );
     };
 
     /** A reporter that throws does not change the run either. */

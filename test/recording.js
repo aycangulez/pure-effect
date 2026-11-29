@@ -2766,6 +2766,49 @@ describe('pure-effect/flight-recorder', function () {
             assert.equal(logged[1][0], "Undo failed in 'flow': 0r0/0u/");
         });
 
+        it('should report by default the copies redact returned, never the live errors', async function () {
+            const errorLog = console.error;
+            /** @type {any[][]} */
+            const logged = [];
+            console.error = (/** @type {any[]} */ ...args) => void logged.push(args);
+            try {
+                const off = enableRecording({
+                    keep: () => false,
+                    onWarning: () => {},
+                    redact: (value, name, kind) => (kind === 'error' && name === 'ua' ? { message: 'hidden' } : value)
+                });
+                await runEffect(undoFailsThenSucceeds());
+                off();
+            } finally {
+                console.error = errorLog;
+            }
+            assert.equal(logged.length, 1);
+            assert.deepEqual(logged[0].slice(1), [{ __error: true, message: 'hidden' }]);
+        });
+
+        it('should report by default a failed undo whose error redact refused, marked unrecorded', async function () {
+            const errorLog = console.error;
+            /** @type {any[][]} */
+            const logged = [];
+            console.error = (/** @type {any[]} */ ...args) => void logged.push(args);
+            try {
+                const off = enableRecording({
+                    keep: () => false,
+                    onWarning: () => {},
+                    redact: (value, name, kind) => {
+                        if (kind === 'error' && name === 'ua') throw new Error('redact');
+                        return value;
+                    }
+                });
+                await runEffect(undoFailsThenSucceeds());
+                off();
+            } finally {
+                console.error = errorLog;
+            }
+            assert.equal(logged.length, 1);
+            assert.deepEqual(logged[0].slice(1), [{ name: 'ua', path: '0r0/0u/', unrecorded: 'redact' }]);
+        });
+
         it('should leave undoFailed out of a stored trace with none', async function () {
             /** @type {any[]} */
             const written = [];

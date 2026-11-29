@@ -72,8 +72,9 @@ export type RecordingOptions = {
     onSinkError?: ((error: unknown, flowName?: string) => void) | undefined;
     /**
      * - Receives the
-     * run's failed undos, once per run that had any, kept or not. Defaults to `console.error`. A throw from it
-     * goes to `onSinkError`.
+     * run's failed undos with their live errors, once per run that had any, kept or not. Defaults to
+     * `console.error`, which prints the errors as the trace keeps them, after `redact`. A throw from it goes to
+     * `onSinkError`.
      */
     onUndoFailed?: ((failures: UndoFailure[], flowName: string) => Promise<void> | void) | undefined;
     /**
