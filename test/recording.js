@@ -2714,5 +2714,91 @@ describe('pure-effect/flight-recorder', function () {
             off();
             assert.equal(written[0].undoFailed[0].error.message, 'hidden');
         });
+
+        it('should keep a run that succeeded with an undo that failed and nothing thrown, by default', async function () {
+            // The settled branch's step returns a Failure, and its undo returns one too, so no entry is `threw`.
+            const flow = Parallel(
+                [
+                    Undo(
+                        Command(
+                            async () => 'a',
+                            () => Failure('a refused'),
+                            { name: 'a' }
+                        ),
+                        () => Failure('cannot undo a')
+                    ),
+                    Command(async () => 'b', { name: 'b' })
+                ],
+                { settled: true }
+            );
+            for (const extra of [{}, { sample: {} }]) {
+                /** @type {any[]} */
+                const written = [];
+                const off = enableRecording({ ...quiet, ...extra, sink: (t) => void written.push(t) });
+                const result = await runEffect(flow);
+                off();
+                assert.equal(result.type, 'Success');
+                assert.equal(written.length, 1, `kept with ${JSON.stringify(extra)}`);
+                assert.equal(
+                    written[0].trace.some((/** @type {any} */ e) => e.threw === true),
+                    false
+                );
+                assert.equal(written[0].undoFailed[0].name, 'undo');
+            }
+        });
+
+        it('should report failed undos to console.error by default, naming the flow and each path', async function () {
+            const errorLog = console.error;
+            /** @type {any[][]} */
+            const logged = [];
+            console.error = (/** @type {any[]} */ ...args) => void logged.push(args);
+            try {
+                const off = enableRecording({ keep: () => false, onWarning: () => {} });
+                await runEffect(undoFailsThenSucceeds(), undefined, { flowName: 'attempt' });
+                await runEffect(undoFailsThenSucceeds());
+                off();
+            } finally {
+                console.error = errorLog;
+            }
+            assert.equal(logged.length, 2);
+            assert.equal(logged[0][0], "Undo failed in 'attempt': 0r0/0u/");
+            assert.equal(logged[0][1].message, 'ua');
+            assert.equal(logged[1][0], "Undo failed in 'flow': 0r0/0u/");
+        });
+
+        it('should leave undoFailed out of a stored trace with none', async function () {
+            /** @type {any[]} */
+            const written = [];
+            const off = enableRecording({ ...quiet, keep: () => true, sink: (t) => void written.push(t) });
+            await runEffect(Command(async () => 1, { name: 'plain' }));
+            off();
+            assert.equal(written.length, 1);
+            assert.equal('undoFailed' in written[0], false);
+        });
+
+        it('should leave a run alone when its onUndoFailed is called outside a recorded run', async function () {
+            // Installed without its onRun, the hook finds no run to keep the failure for.
+            const { onUndoFailed } = recordingHooks(quiet);
+            configureEffect({ onUndoFailed });
+            const flow = effectPipe(
+                () =>
+                    Undo(
+                        Command(async () => 'a', { name: 'a' }),
+                        () =>
+                            Command(
+                                async () => 'ua',
+                                () => Failure('ua failed'),
+                                { name: 'ua' }
+                            )
+                    ),
+                () =>
+                    Command(
+                        async () => 'b',
+                        () => Failure('b refused'),
+                        { name: 'b' }
+                    )
+            );
+            assert.deepEqual(await runEffect(flow(null)), Failure('b refused'));
+        });
     });
 });

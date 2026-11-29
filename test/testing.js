@@ -209,6 +209,19 @@ describe('pure-effect/testing', function () {
             assert.deepEqual(answer.asked(), expected, 'each call returns a fresh copy');
         });
 
+        it("should leave a Parallel's own step out of asked(), which lists Commands only", async function () {
+            const answer = answers({
+                cmdLoadZones: { result: ['north'] },
+                cmdFetchForecast: { result: [1, 2] },
+                cmdStoreForecast: { result: undefined }
+            });
+            await replayEffect(forecastFlow(undefined), answer);
+            assert.deepEqual(
+                answer.asked().map((asked) => asked.name),
+                ['cmdLoadZones', 'cmdFetchForecast', 'cmdStoreForecast']
+            );
+        });
+
         it('should answer a generator flow, whose for loop leaves branches empty', async function () {
             const each = effectGen(function* (/** @type {string[]} */ names) {
                 /** @type {string[]} */
