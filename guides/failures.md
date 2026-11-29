@@ -394,7 +394,7 @@ Exact rules: [`Undo`](../REFERENCE.md#undoeffect-undo).
 
 ### A recovery job for runs that rejected
 
-A run that rejects undoes nothing: a bug in a step or in an undo leaves every undo unrun, as a crash does. So an application with undos needs a recovery job. The code that calls `runEffect` records the item as started, and marks it when the run ends. An item still started later was left by a run that rejected, crashed, or had an undo fail. The job finds it, runs the same undo steps, and marks it. Every undo is safe when there is nothing to undo, so the job need not know how far the run got.
+A run that rejects undoes nothing more: a bug in a step or in an undo stops the rollback where it is, as a crash does. So an application with undos needs a recovery job. The code that calls `runEffect` records the item as started, and marks it when the run ends. An item still started later was left by a run that rejected, crashed, or had an undo fail. The job finds it, runs the same undo steps, and marks it. Every undo is safe when there is nothing to undo, so the job need not know how far the run got.
 
 The flow and the job take their services, so a test can run them against fakes, as [Passing Runtime Context](../README.md#passing-runtime-context) shows:
 
@@ -408,7 +408,7 @@ const makeBookings = ({ airline, payments, trips }) => {
         const cmdRefundCard = () => payments.refund(bookingId);
         return Command(cmdRefundCard, () => Success(bookingId));
     };
-    // The undo steps, latest first, as a failed run would run them.
+    // The undo steps, latest first. The job stops at the first that fails and keeps the booking for its next pass.
     const undoBooking = (bookingId) => effectPipe(refundCard, releaseSeat)(bookingId);
 
     const holdSeat = (booking) => {

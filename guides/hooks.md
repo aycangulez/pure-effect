@@ -34,7 +34,7 @@ runEffect(flow(input))
 ├─ telemetry.onRun returns
 ```
 
-Neither the telemetry example nor the flight recorder has an `onBeforeCommand` hook. The flight recorder has an `onUndoFailed`, and the telemetry example marks the run's span when an undo fails. One you add runs before `onStep` for each Command. If several layers have one, they run in the order the layers were installed.
+Neither the telemetry example nor the flight recorder has an `onBeforeCommand` hook. One you add runs before `onStep` for each Command. If several layers have one, they run in the order the layers were installed. The flight recorder has an `onUndoFailed`, and the telemetry example marks the run's span when an undo fails.
 
 **Knowing which request a step belongs to.** `onRun` gets the run's context, but `onStep` does not, so a hook that logs each step per request finds the request the way the rest of your logging does. An `AsyncLocalStorage` scope entered around `runEffect` reaches every hook the run calls, and the flight recorder uses one to give each run its own recorder:
 
