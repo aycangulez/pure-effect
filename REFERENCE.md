@@ -153,7 +153,7 @@ Returns `{ type: 'Undo', effect, undo, next }`: a step, and the step that undoes
 - `undo(value, failure)`: returns the Effect that undoes `effect`. `value` is what `effect` succeeded with, and `undefined` when it did not succeed, so undo by an ID the flow had before the step rather than by `value`'s fields.
 - `failure`: the `Failure` the step ended in, as a run's result would hold it, or `undefined` when the step succeeded or never finished, as when its branch was cancelled. After a `Retry` gave up, its error is `{ retryExhausted, lastError, retries }`; after an `onExhausted` returned a `Failure`, it is that `Failure`'s error.
 - An `undo` that is not a function throws an `EffectTypeError` where the `Undo` is built. A throw from it, or an answer that is not an Effect, rejects the run at once, and the undos not yet run are left.
-- In TypeScript, `failure` is typed `FailureState<E | Error> | undefined`, with `E` the step's declared errors, and an `Undo` adds no error to the flow's union.
+- In TypeScript, `failure` is typed `FailureState<E | Error> | undefined`, with `E` the step's declared errors, and an `Undo` adds no error to the flow's union. It does add the context its undo reads, so `runEffect` requires that too, as it does for a `Retry`'s `onExhausted`.
 
 #### When undos run
 
