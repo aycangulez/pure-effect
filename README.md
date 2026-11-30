@@ -578,8 +578,16 @@ Two rules decide when an undo runs:
 - **A bug sets off nothing.** A run that rejects because of a bug undoes nothing, and neither does a crash. A recovery job undoes those, with the same steps.
 
 ```js
-import { Undo } from 'pure-effect';
+import { Undo, configureEffect } from 'pure-effect';
 import { answers } from 'pure-effect/testing';
+
+// Once, at startup. A failed undo leaves something in place, such as a held seat, and it is not in the run's
+// result, so send it to whatever reaches a person.
+configureEffect({
+    onUndoFailed: async (failure, context) => {
+        await pager.alert(`Undo ${failure.name} failed for booking ${context.bookingId}.`);
+    }
+});
 
 // The airline releases a hold by booking ID, and releasing one it never made changes nothing.
 const releaseSeat = (bookingId) => {
@@ -623,7 +631,7 @@ Four things to get right:
 - **Make the undo safe when there is nothing to undo.** The undo also runs when its own step fails, since a call that timed out may have gone through. So release by ID, and refund by ID. The undo gets the step's `Failure` as its second argument, so it can skip a refund after a refusal that left nothing behind.
 - **Choose one `Undo` per step, or one around a unit.** One per step suits undos that do not depend on each other, such as releasing a seat and refunding a charge. When they do depend on each other, wrap the whole unit in one `Undo`, and make its undo a pipeline, which stops at its first `Failure`. Putting stock back into the source only once it has come out of the destination is such a unit.
 - **Keep a step after the point of no return from failing.** Publishing an event once a booking is saved is such a step. If it fails the run, the booking is undone. Give it an `onExhausted` that returns a `Success`.
-- **Report a failed undo.** A failed undo is not in the run's result. Wire `onUndoFailed` once, at startup, to something that reaches a person.
+- **Report a failed undo to a person.** A failed undo is not in the run's result. Wire `onUndoFailed` once, at startup, to something that reaches a person, as the example does. A flag or a table nobody reads tells nobody.
 
 [Undoing work when a flow fails](guides/failures.md#undoing-work-when-a-flow-fails) has the rest, including a recovery job. Exact rules: [`Undo`](REFERENCE.md#undoeffect-undo).
 

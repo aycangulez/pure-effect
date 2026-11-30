@@ -924,10 +924,11 @@ describe('Documented sharp edges', function () {
         assert.equal(refunds, 0);
     });
 
-    it("should leave a run a bug rejected, or one whose undo failed, to the guide's recovery job, which undoes it", async function () {
+    it("should leave a run a bug rejected, or one whose undo failed, to the guide's recovery job, which keeps a saved booking", async function () {
         // Pinned deliberately: a run that rejects undoes nothing, as a crash does not, and a run whose undo failed
         // left something in place. The failures guide teaches a recovery job for all three; this runs that job's code,
-        // taken from the guide, against a run its bug rejected and one whose refund failed.
+        // taken from the guide, against a run its bug rejected after the save, one a crash stopped before it, and one
+        // whose refund failed. A job that undid every started booking would refund the saved one.
         const guide = readFileSync('guides/failures.md', 'utf8');
         const heading = '### A recovery job for runs that rejected';
         const start = guide.indexOf(`\n${heading}\n`);
@@ -943,6 +944,8 @@ describe('Documented sharp edges', function () {
         const held = new Set();
         /** @type {Set<string>} */
         const charged = new Set();
+        /** @type {Set<string>} */
+        const saved = new Set();
         /** @type {Map<string, string>} */
         const status = new Map();
         let failNextRefund = false;
@@ -976,6 +979,8 @@ describe('Documented sharp edges', function () {
             },
             trips: {
                 start: async (/** @type {string} */ id) => status.set(id, 'started'),
+                save: async (/** @type {string} */ id) => saved.add(id),
+                isSaved: async (/** @type {string} */ id) => saved.has(id),
                 finish: async (/** @type {string} */ id, /** @type {string} */ to) => status.set(id, to),
                 findStarted: async () => [...status].filter(([, to]) => to === 'started').map(([id]) => id)
             }
@@ -1000,8 +1005,17 @@ describe('Documented sharp edges', function () {
         );
         assert.deepEqual(alerts, [['bk_timeout', 'cmdRefundCard']]);
 
+        // A crash after the charge and before the save leaves the seat held, the card charged and the booking started.
+        status.set('bk_crash', 'started');
+        held.add('bk_crash');
+        charged.add('bk_crash');
+
         await recoverBookings();
-        assert.deepEqual([held.has('bk_bug'), charged.has('bk_bug'), status.get('bk_bug')], [false, false, 'undone']);
+        assert.deepEqual([held.has('bk_bug'), charged.has('bk_bug'), status.get('bk_bug')], [true, true, 'booked']);
+        assert.deepEqual(
+            [held.has('bk_crash'), charged.has('bk_crash'), status.get('bk_crash')],
+            [false, false, 'undone']
+        );
         assert.deepEqual(
             [held.has('bk_timeout'), charged.has('bk_timeout'), status.get('bk_timeout')],
             [false, false, 'undone']
