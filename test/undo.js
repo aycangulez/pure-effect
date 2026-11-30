@@ -1459,6 +1459,80 @@ describe('Undo: replay', function () {
         const flow = changedInsideAThrow(t, (undone, changed) => Parallel([Parallel([undone]), changed]));
         await replaysTheChange(t, flow, '0p0/0p1/0');
     });
+    /**
+     * A Parallel that settled with no cancellation, inside a branch whose `next` throws once it has. Its Undo's step
+     * runs ten Commands, long enough for `k` to finish first, and a changed `k` fails where it succeeded, so a value
+     * change cancels the Undo's step. `after` is the step that follows the cancelled branch's Command.
+     */
+    const changedValueInsideAThrow = (
+        /** @type {ReturnType<typeof track>} */ t,
+        /** @type {(w: string) => any} */ after
+    ) => {
+        const unit = /** @type {any} */ (effectPipe)(...Array.from({ length: 10 }, (_, i) => () => t.ok(`c${i}`)));
+        const bug = Command(
+            async () => (t.log.push('z'), 'z'),
+            () => {
+                throw new Error('bug in a step');
+            },
+            { name: 'z' }
+        );
+        return (/** @type {boolean} */ changed) =>
+            Parallel([
+                effectPipe(
+                    () =>
+                        Parallel([
+                            Undo(unit(null), () => t.ok('ub')),
+                            effectPipe(
+                                () => t.ok('k'),
+                                (k) => (changed ? Failure('k refused') : Success(k))
+                            )(null)
+                        ]),
+                    () => bug
+                )(null),
+                effectPipe(() => afterCancel(t.log, 'w'), after)(null)
+            ]);
+    };
+
+    it('should start no undo after a changed value cancels a Parallel under a recorded throw', async () => {
+        const t = track();
+        const flow = changedValueInsideAThrow(t, () => {
+            throw new Error('second bug');
+        });
+        const rec = recorder();
+        await assert.rejects(runEffect(flow(false), {}, { onStep: rec.onStep }), /bug in a step/);
+        const trace = rec.toTrace();
+        t.log.length = 0;
+        await assert.rejects(runEffect(flow(true)), /second bug/);
+        assert.ok(!t.log.includes('ub'), 'the changed flow run live leaves ub unrun');
+        for (const onMissing of /** @type {const} */ (['throw', 'execute'])) {
+            t.log.length = 0;
+            await assert.rejects(replayEffect(flow(true), trace, { onMissing }), /second bug/, `under '${onMissing}'`);
+            assert.deepEqual(t.log, [], `a replay under onMissing: '${onMissing}' runs no Command`);
+        }
+    });
+    it("should run an undo a changed value hands on where the changed flow runs it, at the run's end", async () => {
+        const t = track();
+        const flow = changedValueInsideAThrow(t, (w) => Success(w));
+        const rec = recorder();
+        await assert.rejects(runEffect(flow(false), {}, { onStep: rec.onStep }), /bug in a step/);
+        const trace = rec.toTrace();
+        const live = watch();
+        const changed = await runEffect(flow(true));
+        live.remove();
+        assert.deepEqual(changed, Failure('k refused'));
+        assert.equal(live.log.at(-1), '0p0/0p0/0u/0', 'the changed flow runs ub once both Parallels settle');
+        t.log.length = 0;
+        const stopped = await replayEffect(flow(true), trace);
+        const error = errorOf(stopped.result);
+        assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0p0/0p0/0u/0' });
+        assert.deepEqual(t.log, [], 'the default replay runs nothing');
+        const replayed = watch();
+        const executed = await replayEffect(flow(true), trace, { onMissing: 'execute', hooks: true });
+        replayed.remove();
+        assert.deepEqual(executed.result, changed);
+        assert.deepEqual(replayed.log, live.log, 'the replay runs ub where the changed flow does');
+        assert.deepEqual(t.log, ['ub'], 'only the missing undo step runs, once');
+    });
     it('should cut the steps of an undo a cancelled branch never registered in production', async () => {
         const t = track();
         // Production's cancellation skips the Undo after b, so ub never runs; the replay meets that Undo and

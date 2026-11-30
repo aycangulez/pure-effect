@@ -1494,17 +1494,17 @@ const replayCutError = (path) =>
 const thrownScopes = new WeakSet();
 
 /**
- * The scopes in `thrownScopes` that a throw in this execution marked, rather than a recorded throw a replay
- * reproduces, and the scopes linked under them. A replay's recorded set never lets an undo start under one, since
- * production never met that throw.
+ * Cancellation scopes a branch of this execution aborted, by a throw or a failure, rather than a recorded
+ * cancellation a replay reproduces, and the scopes linked under them. A replay's recorded set never lets an undo
+ * start under one, since production never met that cancellation.
  * @type {WeakSet<AbortSignal>}
  */
-const thrownHere = new WeakSet();
+const cancelledHere = new WeakSet();
 
 /**
  * The undos a Parallel's branches were not allowed to start, by path, since a cancelled branch starts none. `live`
  * collects them as the run goes; `recorded` is a replay's set from its trace, which decides in its place unless the
- * replay's own throw marked the scope.
+ * replay's own throw or abort marked the scope.
  * @typedef {{ live: Set<string>, recorded: ReadonlySet<string> | undefined }} Deferral
  */
 
@@ -1517,7 +1517,7 @@ const linkedScope = (signal) => {
     const scope = new AbortController();
     const inheritThrow = () => {
         if (signal && thrownScopes.has(signal)) thrownScopes.add(scope.signal);
-        if (signal && thrownHere.has(signal)) thrownHere.add(scope.signal);
+        if (signal && cancelledHere.has(signal)) cancelledHere.add(scope.signal);
     };
     inheritThrow();
     const relay = () => {
@@ -1800,8 +1800,8 @@ const ownRun = (eff) => {
 /**
  * Whether a boundary under `signal` may start the undo at `entryPath`. A cancelled branch starts none, and neither
  * does one whose scope a throw marked, since the run is about to reject; the Parallel's `Deferral` notes each one
- * refused. A replay's recorded set decides in place of the signal, unless a throw of the replay's own marked the scope
- * (`thrownHere`). Scopes are linked, so the innermost Parallel around the boundary holds the deferral, which
+ * refused. A replay's recorded set decides in place of the signal, unless a throw or an abort of the replay's own
+ * marked the scope (`cancelledHere`). Scopes are linked, so the innermost Parallel around the boundary holds the deferral, which
  * `settleBranches` registers.
  *
  * @param {Runtime} runtime
@@ -1812,7 +1812,7 @@ const ownRun = (eff) => {
 const mayStartUndo = (runtime, signal, entryPath) => {
     if (!signal) return true;
     const deferral = runtime.deferrals.get(signal);
-    if (deferral?.recorded && !thrownHere.has(signal)) return !deferral.recorded.has(entryPath);
+    if (deferral?.recorded && !cancelledHere.has(signal)) return !deferral.recorded.has(entryPath);
     if (!signal.aborted && !thrownScopes.has(signal)) return true;
     deferral?.live.add(entryPath);
     return false;
@@ -2256,10 +2256,8 @@ const settleBranches = async (runtime, effects, limit, signal, branchPath, cance
         // Read-then-abort is atomic here, so exactly one branch is the trigger.
         if (cancelsOthers(thrown[i] !== undefined, results[i])) {
             if (!scope.signal.aborted) triggered[i] = true;
-            if (thrown[i] !== undefined) {
-                thrownScopes.add(scope.signal);
-                thrownHere.add(scope.signal);
-            }
+            cancelledHere.add(scope.signal);
+            if (thrown[i] !== undefined) thrownScopes.add(scope.signal);
             scope.abort();
         }
     };
