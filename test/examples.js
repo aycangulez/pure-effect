@@ -409,6 +409,25 @@ describe('examples/opentelemetry-example.js and a failed undo', function () {
         assert.ok(spans.slice(1).every((s) => !('pure_effect.undo_failed' in s.attributes)));
     });
 
+    it('should open no span for an undo decision', async function () {
+        const { spans, tracer } = contextTracer();
+        configureEffect(telemetryHooks({ tracer }));
+        const result = await runEffect(
+            effectPipe(
+                () => Undo(named('a'), () => named('ua')),
+                () => Parallel([named('c'), named('d')]),
+                () => refusing('b')
+            )(null),
+            {},
+            { flowName: 'booking' }
+        );
+        assert.deepEqual(result, Failure('b refused'));
+        assert.deepEqual(
+            spans.slice(1).map((s) => s.name),
+            ['a', 'Parallel', 'c', 'd', 'b', 'ua']
+        );
+    });
+
     it("should mark the run's span when the failed undo's step came before a Parallel", async function () {
         const { spans, tracer } = contextTracer();
         configureEffect(telemetryHooks({ tracer }));

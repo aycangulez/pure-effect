@@ -2853,24 +2853,41 @@ describe('pure-effect/flight-recorder: undo decisions', function () {
     beforeEach(() => configureEffect());
     afterEach(() => configureEffect());
 
-    it('should keep the decisions of a run that rolls back in the kept trace', async function () {
+    it("should keep a run's undo decisions in its trace", async function () {
         /** @type {any[]} */
         const written = [];
         enableRecording({ keep: () => true, sink: (/** @type {any} */ t) => void written.push(t) });
-        const ok = (/** @type {string} */ name) => Command(async () => name, undefined, { name });
+        let io = 0;
+        const ok = (/** @type {string} */ name) =>
+            Command(
+                async () => {
+                    io++;
+                    return name;
+                },
+                undefined,
+                { name }
+            );
         const flow = effectPipe(
             () => Undo(ok('a'), () => ok('ua')),
             () =>
                 Command(
-                    async () => 'b',
+                    async () => {
+                        io++;
+                        return 'b';
+                    },
                     () => Failure('b refused'),
                     { name: 'b' }
                 )
         );
-        await runEffect(flow(null));
+        const outcome = await runEffect(flow(null));
         assert.deepEqual(
             written[0].trace.filter((/** @type {any} */ e) => e.command === 'Undo'),
             [{ command: 'Undo', path: '0s0', result: 'started' }]
         );
+        io = 0;
+        const { result, unreached } = await replayEffect(flow(null), JSON.parse(JSON.stringify(written[0])));
+        assert.deepEqual(result, outcome);
+        assert.deepEqual(unreached, []);
+        assert.equal(io, 0);
     });
 });
