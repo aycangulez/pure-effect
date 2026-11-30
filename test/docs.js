@@ -1002,9 +1002,10 @@ describe('Documented sharp edges', function () {
         failNextRefund = true;
         const timedOut = await book({ id: 'bk_timeout', flight: 'TK1', total: 500, passenger: 'Ada' });
         assert.equal(/** @type {any} */ (timedOut).error.code, 'ETIMEDOUT');
+        // The undo steps are one pipeline, so the failed refund stops it before the release: the seat stays held too.
         assert.deepEqual(
             [held.has('bk_timeout'), charged.has('bk_timeout'), status.get('bk_timeout')],
-            [false, true, 'started']
+            [true, true, 'started']
         );
         assert.deepEqual(alerts, [['bk_timeout', 'cmdRefundCard']]);
         // The guide's own per-call hook pages a person, so a copy of it reaches one without a startup hook.

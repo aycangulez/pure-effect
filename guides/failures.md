@@ -447,19 +447,24 @@ Exact rules: [`Undo`](../REFERENCE.md#undoeffect-undo).
 
 ### A recovery job for runs that rejected
 
-A run that rejects undoes nothing more: a bug in a step or in an undo stops the rollback where it is, as a crash does. So an application with undos needs a recovery job. It works like this:
+A run that rejects undoes nothing more: a bug in a step or in an undo stops the rollback where it is, as a crash does. So an application with undos needs a recovery job. The template below has every part one needs; copy it whole and rename:
 
-1. The code that calls `runEffect` records the item as started.
-2. When the run ends, it marks the item finished, unless an undo failed.
-3. An item still started later was left by a run that rejected, crashed, or had an undo fail. The job finds it.
-4. The job checks the item's own state first. An item that got past its point of no return, such as a saved booking, is finished as it is, never undone. Any other item gets the same undo steps, and is marked.
+1. **A status row per item.** The code that calls `runEffect` records the item as started, and marks it finished when the run ends, unless an undo failed.
+2. **A point of no return the job can read.** The flow records the booking as saved, as the last step of its final unit.
+3. **One copy of the undo steps.** The unit's undo and the job both run `undoBooking`, so the two cannot drift apart.
+4. **A lease.** The job takes only items started longer ago than a run can take, so it never undoes one still running.
+5. **A state check before undoing.** A saved booking is finished as booked, never undone. Any other booking gets the undo steps.
+6. **A person told.** A failed undo in a run, and an undo the job could not finish, each page a person.
+7. **A schedule.** Something must run the job: a cron job, or a timer started with the application. A job nobody runs recovers nothing.
 
 Every undo is safe when there is nothing to undo, so the job need not know how far a run got before its point of no return. It must know whether the run got past it: a bug or a crash after the save leaves the booking started too, and undoing it would refund a saved booking.
+
+The undo steps are one pipeline, which stops at its first `Failure`. So a failed refund leaves the seat held until the job's next pass. That is safe, since both steps can run again. Where an undo must run whatever the others did, give each step an `Undo` of its own, and have the job run the same steps.
 
 The flow and the job take their services, so a test can run them against fakes, as [Passing Runtime Context](../README.md#passing-runtime-context) shows:
 
 ```js
-const makeBookings = ({ airline, payments, trips, pager }) => {
+const makeBookings = ({ airline, payments, trips, pager, leaseMs = 10 * 60 * 1000 }) => {
     const releaseSeat = (bookingId) => {
         const cmdReleaseSeat = () => airline.release(bookingId);
         return Command(cmdReleaseSeat, () => Success(bookingId));
@@ -468,30 +473,25 @@ const makeBookings = ({ airline, payments, trips, pager }) => {
         const cmdRefundCard = () => payments.refund(bookingId);
         return Command(cmdRefundCard, () => Success(bookingId));
     };
-    // The undo steps, latest first. The job stops at the first that fails and keeps the booking for its next pass.
+    // The undo steps, latest first, written once: the flow's unit and the recovery job both run them.
     const undoBooking = (bookingId) => effectPipe(refundCard, releaseSeat)(bookingId);
 
     const holdSeat = (booking) => {
         const cmdHoldSeat = () => airline.hold(booking.id, booking.flight);
-        return Undo(
-            Command(cmdHoldSeat, () => Success(booking)),
-            () => releaseSeat(booking.id)
-        );
+        return Command(cmdHoldSeat, () => Success(booking));
     };
     const chargeCard = (booking) => {
         const cmdChargeCard = () => payments.charge(booking.id, booking.total);
-        return Undo(
-            Command(cmdChargeCard, () => Success(booking)),
-            () => refundCard(booking.id)
-        );
+        return Command(cmdChargeCard, () => Success(booking));
     };
     // The point of no return. The trips store records the booking as saved, which the job reads.
     const saveBooking = (booking) => {
         const cmdSaveBooking = () => trips.save(booking.id);
         return Command(cmdSaveBooking, () => Success(booking));
     };
-    // Final once saved, so nothing after it can undo the trip.
-    const reserve = (booking) => Final(effectPipe(holdSeat, chargeCard, saveBooking)(booking));
+    // One unit with the job's undo, made final once saved, so nothing after it can undo the trip.
+    const reserve = (booking) =>
+        Final(Undo(effectPipe(holdSeat, chargeCard, saveBooking)(booking), () => undoBooking(booking.id)));
     // A bug: a booking with no passenger name throws here, after the booking is saved.
     const confirm = (booking) =>
         Success({ bookingId: booking.id, greeting: `Have a good trip, ${booking.passenger.trim()}!` });
@@ -516,16 +516,18 @@ const makeBookings = ({ airline, payments, trips, pager }) => {
         return result;
     };
 
-    // Runs on a schedule. A saved booking got past its point of no return, so it is finished as booked, never
-    // undone. An undo that fails leaves the booking started, so the next pass tries again.
-    const recoverBookings = async () => {
-        for (const bookingId of await trips.findStarted()) {
+    // Run it on a schedule. It takes only bookings started more than a lease ago, so never one still running. A
+    // saved booking got past its point of no return, so it is finished as booked. An undo it cannot finish pages a
+    // person and leaves the booking started for the next pass. `now` is a parameter so a test can move the clock.
+    const recoverBookings = async (now = Date.now()) => {
+        for (const bookingId of await trips.findStarted(now - leaseMs)) {
             if (await trips.isSaved(bookingId)) {
                 await trips.finish(bookingId, 'booked');
                 continue;
             }
             const result = await runEffect(undoBooking(bookingId), { bookingId });
             if (result.type === 'Success') await trips.finish(bookingId, 'undone');
+            else await pager.alert(`Recovery could not undo booking ${bookingId}; the next pass tries again.`);
         }
     };
 
@@ -533,16 +535,29 @@ const makeBookings = ({ airline, payments, trips, pager }) => {
 };
 ```
 
-A test runs a booking the bug rejects after the save, and one whose refund fails, then the job:
+A test runs each case the job exists for: a run a bug rejected after the save, a failed undo, a run still in progress, and a pass of the job that fails and is tried again:
 
 ```js
-// In-memory services, so the test sees what each call did.
+// In-memory services and a clock, so the test sees what each call did, and when.
 const held = new Set();
 const charged = new Set();
 const saved = new Set();
 const status = new Map();
+const startedAt = new Map();
 const pages = [];
-let failNextRefund = false;
+let clock = 0;
+let refundsToFail = 0;
+const trips = {
+    start: async (id) => {
+        status.set(id, 'started');
+        startedAt.set(id, clock);
+    },
+    save: async (id) => saved.add(id),
+    isSaved: async (id) => saved.has(id),
+    finish: async (id, to) => status.set(id, to),
+    findStarted: async (before) =>
+        [...status].filter(([id, to]) => to === 'started' && startedAt.get(id) <= before).map(([id]) => id)
+};
 const { book, recoverBookings } = makeBookings({
     airline: { hold: async (id) => held.add(id), release: async (id) => held.delete(id) },
     payments: {
@@ -552,43 +567,49 @@ const { book, recoverBookings } = makeBookings({
             if (id === 'bk_2') throw Object.assign(new Error('Gateway timeout.'), { code: 'ETIMEDOUT' });
         },
         refund: async (id) => {
-            if (failNextRefund) {
-                failNextRefund = false;
+            if (refundsToFail > 0) {
+                refundsToFail -= 1;
                 throw new Error('Gateway unavailable.');
             }
             charged.delete(id);
         }
     },
-    trips: {
-        start: async (id) => status.set(id, 'started'),
-        save: async (id) => saved.add(id),
-        isSaved: async (id) => saved.has(id),
-        finish: async (id, to) => status.set(id, to),
-        findStarted: async () => [...status].filter(([, to]) => to === 'started').map(([id]) => id)
-    },
-    pager: { alert: async (message) => pages.push(message) }
+    trips,
+    pager: { alert: async (message) => pages.push(message) },
+    leaseMs: 60_000
 });
 
 // The bug rejects the run after the booking is saved, and the rejected run undoes nothing.
 await assert.rejects(book({ id: 'bk_1', flight: 'TK1', total: 500 }), TypeError);
 assert.deepEqual([held.has('bk_1'), charged.has('bk_1'), status.get('bk_1')], [true, true, 'started']);
 
-// The charge times out, so the run fails and its undos run, but the refund fails: the card is still charged, the
-// seat is released, the booking stays started, and a person is paged.
-failNextRefund = true;
+// The charge times out, so the run fails and runs the undo steps, but the refund fails and the pipeline stops: the
+// card is still charged, the seat still held, the booking stays started, and a person is paged.
+refundsToFail = 1;
 const timedOut = await book({ id: 'bk_2', flight: 'TK1', total: 500, passenger: 'Ada' });
 assert.equal(timedOut.error.code, 'ETIMEDOUT');
-assert.deepEqual([held.has('bk_2'), charged.has('bk_2'), status.get('bk_2')], [false, true, 'started']);
+assert.deepEqual([held.has('bk_2'), charged.has('bk_2'), status.get('bk_2')], [true, true, 'started']);
 assert.deepEqual(pages, ['Undo cmdRefundCard failed for booking bk_2.']);
 
-// The job finds both bookings. bk_1 was saved, so it is finished as booked, with its seat and charge kept. bk_2 was
-// not, so its card is refunded and it is marked undone.
-await recoverBookings();
+// bk_3 starts later and is still running when the job passes.
+clock = 100_000;
+await trips.start('bk_3');
+
+// The first pass, at 120 s with a 60 s lease, takes bk_1 and bk_2 but not bk_3. bk_1 was saved, so it is finished
+// as booked, with its seat and charge kept. bk_2's refund fails again, so it stays started and a person is paged.
+refundsToFail = 1;
+await recoverBookings(120_000);
 assert.deepEqual([held.has('bk_1'), charged.has('bk_1'), status.get('bk_1')], [true, true, 'booked']);
+assert.deepEqual([held.has('bk_2'), charged.has('bk_2'), status.get('bk_2')], [true, true, 'started']);
+assert.equal(pages[1], 'Recovery could not undo booking bk_2; the next pass tries again.');
+
+// The next pass refunds bk_2 and releases its seat, and still leaves bk_3 alone.
+await recoverBookings(130_000);
 assert.deepEqual([held.has('bk_2'), charged.has('bk_2'), status.get('bk_2')], [false, false, 'undone']);
+assert.equal(status.get('bk_3'), 'started');
 ```
 
-In production, have `findStarted` return only bookings started longer ago than a run can take, so the job never undoes one still running. The same job undoes a booking a crash left started.
+The same job undoes a booking a crash left started.
 
 The per-call `onUndoFailed` in `book` does two things: it keeps the booking started for the job, and it pages a person. Keep both. A flag only the job reads tells nobody, and a booking that keeps failing its undo needs a person.
 
