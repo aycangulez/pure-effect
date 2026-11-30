@@ -1435,11 +1435,21 @@ export type UndoFailure = { name: string; path: string; error: unknown };
 export type UndoFailureListener =
     ((failure: UndoFailure, context?: any) => Promise<void>) | ((failure: UndoFailure, context?: any) => void);
 
+/** A decision to start or refuse an undo: the decision's path, `<n>s<depth>`, and whether the undo started. */
+export type UndoStart = { path: string; started: boolean };
+
+/**
+ * Called with each decision to start or refuse an undo, before a started undo begins. It must be synchronous: what it
+ * returns is ignored, a returned promise rejects the run, and so does a throw.
+ */
+export type UndoStartListener = (start: UndoStart, context?: any) => void;
+
 export interface EffectConfiguration {
     onStep?: StepRunner | undefined;
     onRun?: RunWrapper | undefined;
     onBeforeCommand?: CommandInterceptor | undefined;
     onUndoFailed?: UndoFailureListener | undefined;
+    onUndoStart?: UndoStartListener | undefined;
 }
 
 /** Adds a layer of hooks and returns a function that removes it. With no arguments, removes every layer. */

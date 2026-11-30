@@ -1124,6 +1124,146 @@ describe('Undo: Parallel', function () {
     });
 });
 
+describe('Undo: start decisions', function () {
+    beforeEach(() => configureEffect());
+
+    /** An `onUndoStart` listener that keeps each decision it hears, in order. */
+    const heard = () => {
+        /** @type {{ path: string, started: boolean }[]} */
+        const starts = [];
+        const onUndoStart = (/** @type {{ path: string, started: boolean }} */ start) => void starts.push(start);
+        return { starts, onUndoStart };
+    };
+
+    /** A unit whose undo logs its call, then a step that fails, so the run's rollback decides about the undo. */
+    const failsAfterUnit = (/** @type {ReturnType<typeof track>} */ t) =>
+        effectPipe(
+            () => Undo(t.ok('a'), () => (t.log.push('undo called'), t.ok('ua'))),
+            () => t.refuses('b')
+        );
+
+    it('should report each decision to onUndoStart, latest first, with its path', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => Undo(t.ok('b'), () => t.ok('ub')),
+            () => t.refuses('c')
+        );
+        const { starts, onUndoStart } = heard();
+        const result = await runEffect(
+            flow(null),
+            {},
+            { onUndoStart: (start) => (onUndoStart(start), void t.log.push(`decided ${start.path}`)) }
+        );
+        assert.deepEqual(result, Failure('c refused'));
+        assert.deepEqual(starts, [
+            { path: '1s0', started: true },
+            { path: '0s0', started: true }
+        ]);
+        assert.deepEqual(t.log, ['a', 'b', 'c', 'decided 1s0', 'ub', 'decided 0s0', 'ua'], 'each before its undo');
+    });
+    it('should report a refused undo once per boundary that decides it', async () => {
+        const t = track();
+        // a cancels branch 1, whose Undo's step then fails: the step's boundary refuses the undo, and the run's starts it.
+        const flow = Parallel([t.refuses('a'), Undo(afterCancel(t.log, 'b', true), () => t.ok('ub'))]);
+        const { starts, onUndoStart } = heard();
+        const result = await runEffect(flow, {}, { onUndoStart });
+        assert.deepEqual(result, Failure('a refused'));
+        // A decision's depth is the number of segments in the path of the boundary that made it.
+        const depth = (/** @type {string} */ boundary) => boundary.split('/').length - 1;
+        assert.deepEqual(starts, [
+            { path: `0p1/0s${depth('0p1/0d/')}`, started: false },
+            { path: '0p1/0s0', started: true }
+        ]);
+        assert.deepEqual(t.log, ['a', 'b', 'ub']);
+    });
+    it('should start no undo after its branch was cancelled, whatever an onStep hook awaits', async () => {
+        const t = track();
+        /** @type {string[]} */
+        const events = [];
+        const release = gate();
+        // Branches share their Parallel's scope, so a hears branch 1's cancellation.
+        const a = Command(
+            async (/** @type {AbortSignal | undefined} */ signal) => {
+                signal?.addEventListener('abort', () => events.push('cancelled'), { once: true });
+                await release.opened;
+                return 'a';
+            },
+            () => Failure('a refused'),
+            { name: 'a' }
+        );
+        const flow = Parallel([a, Undo(t.refuses('b'), () => (events.push('undo called'), t.ok('ub')))]);
+        // A watching hook that, after each step of branch 1 past its forward step, lets a fail while it waits, as a
+        // slow exporter could.
+        configureEffect({
+            onStep: async (name, type, op, path) => {
+                const result = await op();
+                if (path?.startsWith('0p1/') && path !== '0p1/0d/0') {
+                    release.open();
+                    await new Promise((resolve) => setTimeout(resolve, 5));
+                }
+                return result;
+            }
+        });
+        const result = await runEffect(flow);
+        assert.deepEqual(result, Failure('a refused'), 'a fails while the hook waits, and cancels branch 1');
+        assert.deepEqual(events, ['undo called', 'cancelled'], 'the undo was called before the branch was cancelled');
+    });
+    it("should call every layer's onUndoStart, earliest first", async () => {
+        const t = track();
+        /** @type {any[]} */
+        const order = [];
+        configureEffect({ onUndoStart: (start, context) => void order.push(['layer 1', start.path, context]) });
+        configureEffect({ onUndoStart: (start, context) => void order.push(['layer 2', start.path, context]) });
+        const context = { tenant: 't1' };
+        await runEffect(failsAfterUnit(t)(null), context, {
+            onUndoStart: (start, context) => void order.push(['per-call', start.path, context])
+        });
+        assert.deepEqual(order, [
+            ['layer 1', '0s0', context],
+            ['layer 2', '0s0', context],
+            ['per-call', '0s0', context]
+        ]);
+        assert.deepEqual(t.log, ['a', 'b', 'undo called', 'ua']);
+    });
+    it('should reject the run when an onUndoStart listener returns a promise', async () => {
+        const t = track();
+        await assert.rejects(
+            runEffect(failsAfterUnit(t)(null), {}, { onUndoStart: async () => {} }),
+            (/** @type {any} */ e) => e instanceof TypeError && /onUndoStart.*must be synchronous/.test(e.message)
+        );
+        assert.deepEqual(t.log, ['a', 'b'], 'the undo did not start');
+    });
+    it('should reject the run when an onUndoStart listener throws, with the undo unstarted', async () => {
+        const t = track();
+        await assert.rejects(
+            runEffect(
+                failsAfterUnit(t)(null),
+                {},
+                {
+                    onUndoStart: () => {
+                        throw new Error('listener bug');
+                    }
+                }
+            ),
+            /listener bug/
+        );
+        assert.deepEqual(t.log, ['a', 'b'], 'the undo did not start');
+    });
+    it('should refuse an onUndoStart that is not a function', async () => {
+        const t = track();
+        assert.throws(() => configureEffect(/** @type {any} */ ({ onUndoStart: 42 })), {
+            name: 'TypeError',
+            message: "configureEffect's onUndoStart must be a function, got the number 42."
+        });
+        await assert.rejects(runEffect(failsAfterUnit(t)(null), {}, /** @type {any} */ ({ onUndoStart: 'log' })), {
+            name: 'TypeError',
+            message: 'callConfig.onUndoStart must be a function, got the string "log".'
+        });
+        assert.deepEqual(t.log, [], 'nothing ran under a refused configuration');
+    });
+});
+
 describe('Undo: replay', function () {
     beforeEach(() => configureEffect());
 

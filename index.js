@@ -12,8 +12,8 @@
 // 4. Running flows: the helpers `Retry`, `Parallel`, `Undo` and Commands run on; `interpret`, which builds a run's
 //    `Runtime`, then `stopAt`, which tells a waiting generator flow its step stopped, `ownRun`, which builds a
 //    generator flow again for each execution after its first, `mayStartUndo`, which says whether a branch may start an
-//    undo, `rollback`, which runs a boundary's undos, `execute` and a function for each kind of node, which each take
-//    it; and `runEffect`.
+//    undo, `decideStart`, which decides it and tells `onUndoStart`, `rollback`, which runs a boundary's undos, `execute`
+//    and a function for each kind of node, which each take it; and `runEffect`.
 // 5. Recording and replay: the trace format and replay errors, copying values, errors and outcomes into a trace,
 //    `recorder` and `recordEffect`, then `fromTrace`, `replayEffect` and `timeTravel`, each followed by the
 //    functions it hands its parts to.
@@ -1264,8 +1264,15 @@ const defaultCommandInterceptor = async (command, context, step) => {};
  * @typedef {(failure: { name: string, path: string, error: unknown }, context?: any) => Promise<void> | void} UndoFailureListener
  */
 
+/**
+ * Hears each decision to start or refuse an undo, as it is made and before a started undo begins. It only observes:
+ * it is not awaited and what it returns is ignored, so it cannot delay or change a start. `path` is the decision's.
+ * @typedef {{ path: string, started: boolean }} UndoStart
+ * @typedef {(start: UndoStart, context?: any) => void} UndoStartListener
+ */
+
 /** The hooks a configuration can set. */
-const hookNames = ['onStep', 'onRun', 'onBeforeCommand', 'onUndoFailed'];
+const hookNames = ['onStep', 'onRun', 'onBeforeCommand', 'onUndoFailed', 'onUndoStart'];
 
 /**
  * Describes what was passed where a configuration belongs. A function there is usually one that builds hooks, as
@@ -1304,6 +1311,8 @@ const checkConfiguration = (config, source, prefix, known) => {
  * @property {CommandInterceptor} [onBeforeCommand] - Runs before each Command; a throw vetoes it.
  * @property {UndoFailureListener} [onUndoFailed] - Called once for each undo that ends in a Failure, before the next
  *           undo starts. A throw rejects the run.
+ * @property {UndoStartListener} [onUndoStart] - Called with each decision to start or refuse an undo, before a started
+ *           undo begins. It must be synchronous, and a throw rejects the run.
  */
 
 /**
@@ -1369,8 +1378,8 @@ const configureEffect = (...configs) => {
 
 /**
  * Merges configurations into one, the first given outermost. `onStep` and `onRun` nest around `op`, and
- * `onBeforeCommand` interceptors run in order, the first to throw vetoing the Command, and `onUndoFailed` listeners
- * run in order, each awaited. A hook no configuration
+ * `onBeforeCommand` interceptors run in order, the first to throw vetoing the Command, `onUndoFailed` listeners
+ * run in order, each awaited, and `onUndoStart` listeners run in order, none awaited. A hook no configuration
  * defines is left unset.
  *
  * @param {...(EffectConfiguration | undefined)} configs - Configurations to merge, outermost first
@@ -1412,6 +1421,22 @@ const chainHooks = (...configs) => {
             for (const listen of listeners) await listen(failure, context);
         };
     }
+    const startListeners = /** @type {UndoStartListener[]} */ (present('onUndoStart'));
+    if (startListeners.length) {
+        merged.onUndoStart = (start, context) => {
+            for (const listen of startListeners) {
+                const returned = /** @type {unknown} */ (listen(start, context));
+                // Nothing awaits it, so an async listener's error would be lost as an unhandled rejection.
+                if (isThenable(returned)) {
+                    if (returned instanceof Promise) returned.catch(() => {});
+                    throw new TypeError(
+                        `An onUndoStart listener returned ${describeArgument(returned)}. It must be synchronous, ` +
+                            'since nothing awaits it.'
+                    );
+                }
+            }
+        };
+    }
     return merged;
 };
 
@@ -1433,7 +1458,7 @@ const cancelledBranch = () =>
  * branch threw, which marked the scope, so a replay stops no generator flow there, as production did not once the
  * throw came. `deferred` lists the undos its branches were not allowed to start, by path, since a replay reproduces a
  * cancellation without aborting the scope, and an undo handed on runs later at the same path, so the trace cannot show
- * where it ran. An entry handed on behind a refused one is not listed, since nothing asked about it.
+ * where it ran.
  * @typedef {{ cancelled: false, branches: number, settled?: boolean }
  *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true, deferred?: string[] }
  * } ParallelDecision
@@ -1692,6 +1717,7 @@ const callAfter = (fn, ms) => {
  *   onStep: StepRunner,
  *   onBeforeCommand: CommandInterceptor,
  *   onUndoFailed: UndoFailureListener | undefined,
+ *   onUndoStart: UndoStartListener | undefined,
  *   undoSteps: Map<string, UndoSteps>,
  *   deferrals: WeakMap<AbortSignal, Deferral>
  * }} Runtime
@@ -1744,6 +1770,7 @@ const interpret = async (
         onStep: resolved.onStep || defaultStepRunner,
         onBeforeCommand: resolved.onBeforeCommand || defaultCommandInterceptor,
         onUndoFailed: resolved.onUndoFailed,
+        onUndoStart: resolved.onUndoStart,
         undoSteps: new Map(),
         deferrals: new WeakMap()
     };
@@ -1754,7 +1781,7 @@ const interpret = async (
         /** @type {UndoEntry[]} */
         const undos = [];
         const result = await execute(runtime, effect, undefined, '', undos);
-        if (result.type !== 'Success') await rollback(runtime, undos, undefined, undefined);
+        if (result.type !== 'Success') await rollback(runtime, undos, undefined, undefined, '');
         // An I/O fault becomes a plain Failure here, where every outcome leaves.
         return asOutcome(result);
     });
@@ -1849,22 +1876,49 @@ const mayStartUndo = (runtime, signal, entryPath) => {
 };
 
 /**
+ * Decides whether the boundary at `boundary` starts the undo of `entry`, and tells `onUndoStart`. The caller starts a
+ * started undo in the same synchronous moment, so no cancellation lands between the decision and the start. A refused
+ * undo is decided again by each boundary around it, so the decision's path is the Undo's step path with `s` and the
+ * deciding boundary's depth, the number of segments in its path: `0p1/0s2` is decided at `0p1/0d/`.
+ *
+ * @param {Runtime} runtime
+ * @param {AbortSignal | undefined} signal
+ * @param {UndoEntry} entry
+ * @param {string} boundary - The path prefix of the boundary that decides
+ * @returns {boolean} Whether the undo starts
+ */
+const decideStart = (runtime, signal, entry, boundary) => {
+    const path = `${entry.path.slice(0, -'u/'.length)}s${boundary.split('/').length - 1}`;
+    const started = mayStartUndo(runtime, signal, entry.path);
+    runtime.onUndoStart?.({ path, started }, runtime.context);
+    return started;
+};
+
+/**
  * Runs a boundary's undos, latest first, one at a time. Each undo is a boundary of its own: if it fails, the undos
  * inside it run, and the others still run. A throw from an undo's own code, or an undo that returns no Effect, is a
- * bug, so it rejects the run at once and leaves the undos not yet run. An undo `mayStartUndo` refuses goes to
+ * bug, so it rejects the run at once and leaves the undos not yet run. An undo `decideStart` refuses goes to
  * `handOn` unrun, placed so the boundary that runs it there keeps the order it would have run in here.
  *
  * @param {Runtime} runtime
  * @param {UndoEntry[]} list - Emptied as it runs
  * @param {AbortSignal | undefined} signal
  * @param {UndoEntry[] | undefined} handOn - Where an entry this boundary may not start goes
+ * @param {string} boundary - This boundary's path prefix, whose depth each decision's path carries
+ * @param {FailureState} [failure] - An Undo's failed step, rolled back here: `list[0]` is its own entry, handed the
+ *        failure only if the first undo starts, so a unit handed on unstarted goes with its `failure` unset
  * @returns {Promise<void>}
  */
-const rollback = async (runtime, list, signal, handOn) => {
+const rollback = async (runtime, list, signal, handOn, boundary, failure) => {
     // `handOn` runs latest first, so each refused entry goes in below the ones refused before it.
     const at = handOn?.length ?? 0;
+    const unit = failure && list[0];
+    let first = true;
     for (let entry = list.pop(); entry; entry = list.pop()) {
-        if (!mayStartUndo(runtime, signal, entry.path)) {
+        const started = decideStart(runtime, signal, entry, boundary);
+        if (unit && first && started) unit.failure = failure;
+        first = false;
+        if (!started) {
             handOn?.splice(at, 0, entry);
             continue;
         }
@@ -1884,7 +1938,7 @@ const rollback = async (runtime, list, signal, handOn) => {
         if (done.type !== 'Success') {
             /** @type {UndoEntry[]} */
             const refused = [];
-            await rollback(runtime, nested, signal, refused);
+            await rollback(runtime, nested, signal, refused, entry.path);
             handOn?.splice(at, 0, ...refused);
             await runtime.onUndoFailed?.(
                 { name: name ?? 'undo', path: entry.path, error: /** @type {FailureState} */ (asOutcome(done)).error },
@@ -1941,22 +1995,15 @@ const execute = async (runtime, eff, signal, path = '', undos = []) => {
                 eff = eff.next(done.value);
                 continue;
             }
-            // It asks about the entry `rollback` would start with, which then asks again at once and gets the same
-            // answer, so no path is allowed here and refused later, which a replay's recorded list could not tell apart.
-            const first = (own.at(-1) ?? entry).path;
+            const failure = /** @type {FailureState} */ (asOutcome(done));
             // A step a replay cut short never ran in production. Unless production refused its undo here, its
             // cancellation skipped this Undo before it started, so it registers nothing.
-            const cut = cutErrors.has(/** @type {FailureState} */ (asOutcome(done)).error);
-            if (cut && !(signal && runtime.deferrals.get(signal)?.recorded?.has(first)))
+            const first = (own.at(-1) ?? entry).path;
+            if (cutErrors.has(failure.error) && !(signal && runtime.deferrals.get(signal)?.recorded?.has(first)))
                 return stopAt(eff, done, signal);
-            // A cancelled branch starts no undo, so the unit goes to `undos` unrun, its `failure` left unset.
-            if (!mayStartUndo(runtime, signal, first)) {
-                undos.push(entry, ...own);
-                return stopAt(eff, done, signal);
-            }
-            // A step that threw is undone too, since the call may have gone through.
-            entry.failure = /** @type {FailureState} */ (asOutcome(done));
-            await rollback(runtime, [entry, ...own], signal, undos);
+            // A step that threw is undone too, since the call may have gone through. A cancelled branch starts no
+            // undo, so a unit whose first undo is refused goes to `undos` unrun, its `failure` left unset.
+            await rollback(runtime, [entry, ...own], signal, undos, `${stepPath}d/`, failure);
             return stopAt(eff, done, signal);
         }
         const outcome =
@@ -2061,11 +2108,11 @@ const runRetry = async (runtime, retry, signal, stepPath, undos) => {
             return result;
         }
         if (result.type !== 'IoFault') {
-            await rollback(runtime, own, signal, undos);
+            await rollback(runtime, own, signal, undos, `${stepPath}r${attempt}/`);
             return result;
         }
         lastError = result.error;
-        await rollback(runtime, own, signal, undos);
+        await rollback(runtime, own, signal, undos, `${stepPath}r${attempt}/`);
         made = attempt;
         // A cancelled branch makes no further attempt, so `retryIf` is not asked about one.
         if (attempt < retries && !signal?.aborted && !retriesAfter(retryIf, lastError, attempt + 1)) break;
@@ -2134,8 +2181,9 @@ const runParallel = async (runtime, parallel, signal, stepPath, undos) => {
     const { results, decision, thrown } = branchRun;
     // Before the rethrow, which then rejects the run, so nothing handed on runs.
     for (const [i, own] of branchUndos.entries()) {
-        if (settled && !thrown && results[i].type !== 'Success') await rollback(runtime, own, signal, undos);
-        else undos.push(...own);
+        if (settled && !thrown && results[i].type !== 'Success') {
+            await rollback(runtime, own, signal, undos, `${branchPath}${i}/`);
+        } else undos.push(...own);
     }
     // Rethrown only now, after the step has returned its decision, so the decision is recorded.
     if (thrown) throw thrown.error;

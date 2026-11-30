@@ -676,7 +676,7 @@ describe('Retry options and the removed global retry', function () {
         assert.throws(() => configureEffect(/** @type {any} */ ({ retry: { retries: 5 } })), {
             name: 'TypeError',
             message:
-                "configureEffect has no option named 'retry'; its options are onStep, onRun, onBeforeCommand and onUndoFailed."
+                "configureEffect has no option named 'retry'; its options are onStep, onRun, onBeforeCommand, onUndoFailed and onUndoStart."
         });
     });
 
@@ -684,7 +684,7 @@ describe('Retry options and the removed global retry', function () {
         await assert.rejects(() => runEffect(Success(1), undefined, /** @type {any} */ ({ retry: { retries: 5 } })), {
             name: 'TypeError',
             message:
-                "runEffect's callConfig has no option named 'retry'; its options are onStep, onRun, onBeforeCommand, onUndoFailed, inherit and flowName."
+                "runEffect's callConfig has no option named 'retry'; its options are onStep, onRun, onBeforeCommand, onUndoFailed, onUndoStart, inherit and flowName."
         });
     });
 
@@ -693,7 +693,7 @@ describe('Retry options and the removed global retry', function () {
         const hook = async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => op();
         assert.throws(
             () => configureEffect(/** @type {any} */ ({ onstep: hook })),
-            /configureEffect has no option named 'onstep'; its options are onStep, onRun, onBeforeCommand and onUndoFailed\./
+            /configureEffect has no option named 'onstep'; its options are onStep, onRun, onBeforeCommand, onUndoFailed and onUndoStart\./
         );
     });
 
@@ -720,7 +720,7 @@ describe('Retry options and the removed global retry', function () {
         );
         await assert.rejects(
             () => runEffect(flow, {}, /** @type {any} */ ({ onstep: () => {} })),
-            /runEffect's callConfig has no option named 'onstep'; its options are onStep, onRun, onBeforeCommand, onUndoFailed, inherit and flowName\./
+            /runEffect's callConfig has no option named 'onstep'; its options are onStep, onRun, onBeforeCommand, onUndoFailed, onUndoStart, inherit and flowName\./
         );
         assert.equal(calls, 0, 'nothing ran under a refused configuration');
         assert.deepEqual(await runEffect(flow), Success(1), 'and nothing was installed');

@@ -29,6 +29,8 @@ import type {
     ParallelState,
     UndoState,
     UndoFailureListener,
+    UndoStart,
+    UndoStartListener,
     EffectValue,
     EffectError,
     ParallelOutcomes,
@@ -1425,3 +1427,19 @@ configureEffect({ onUndoFailed: undefined });
 // A failed undo is kept in the trace as data
 expectType<string | undefined>(rec.toTrace().undoFailed?.[0]?.name);
 expectType<UndoFailureListener>(rec.onUndoFailed);
+
+// onUndoStart hears each decision as a path and whether the undo started, and undefined is accepted under
+// exactOptionalPropertyTypes.
+configureEffect({
+    onUndoStart: (start) => {
+        expectType<UndoStart>(start);
+        expectType<string>(start.path);
+        expectType<boolean>(start.started);
+    }
+});
+runEffect(Success(1), undefined, { onUndoStart: (start, context) => void [start.path, context] });
+configureEffect({ onUndoStart: undefined });
+runEffect(Success(1), undefined, { onUndoStart: undefined });
+expectAssignable<UndoStartListener>((start: UndoStart) => void start.started);
+// @ts-expect-error a decision's path is a string, not the undo's step number
+const numberedStart: UndoStart = { path: 0, started: true };
