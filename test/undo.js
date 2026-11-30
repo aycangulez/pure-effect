@@ -1360,7 +1360,7 @@ describe('Undo: replay', function () {
         assert.deepEqual(seen, [undefined, undefined], 'the undo again gets no failure');
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
-    it('should read a recorded deferred list that holds anything but paths as no list', async () => {
+    it('should follow the recorded decisions whatever a recorded deferred list holds', async () => {
         const t = track();
         /** @type {any[]} */ const seen = [];
         const flow = () =>
@@ -1373,7 +1373,7 @@ describe('Undo: replay', function () {
         const replay = await replayEffect(flow(), trace);
         assert.deepEqual(replay.result, result);
         assert.deepEqual(replay.unreached, []);
-        assert.deepEqual(seen, [Failure('b refused')], 'the undo starts in the branch, handed its failure');
+        assert.deepEqual(seen, [undefined], "the undo starts in the run's rollback, as the decisions recorded");
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
     it('should replay a rollback a throw stopped partway', async () => {
@@ -1414,7 +1414,10 @@ describe('Undo: replay', function () {
         // `recordEffect` keeps no trace of a run that rejects, so this records as the recording wiring does.
         const rec = recorder();
         const live = watch();
-        await assert.rejects(runEffect(flow(null), {}, { onStep: rec.onStep }), /bug in a step/);
+        await assert.rejects(
+            runEffect(flow(null), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            /bug in a step/
+        );
         live.remove();
         const trace = rec.toTrace();
         assert.deepEqual(t.log, ['r', 'b1', 'b2', 'ub1 start', 'a', 'ub1']);
@@ -1467,7 +1470,10 @@ describe('Undo: replay', function () {
         const flow = () => Parallel([slow, Parallel([Retry(attempt(null), { delay: 0 })])]);
         const rec = recorder();
         const live = watch();
-        await assert.rejects(runEffect(flow(), {}, { onStep: rec.onStep }), /bug in a step/);
+        await assert.rejects(
+            runEffect(flow(), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            /bug in a step/
+        );
         live.remove();
         const trace = rec.toTrace();
         assert.deepEqual(t.log, ['a', 'flaky', 'ua', 'a', 'flaky', 'slow']);
@@ -1555,7 +1561,10 @@ describe('Undo: replay', function () {
         });
         const rec = recorder();
         const live = watch();
-        await assert.rejects(runEffect(flow(), {}, { onStep: rec.onStep }), /bug in an undo/);
+        await assert.rejects(
+            runEffect(flow(), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            /bug in an undo/
+        );
         live.remove();
         const trace = rec.toTrace();
         assert.deepEqual(t.log, ['b0', 'b1', 'b2', 'e1', 'e2', 'e3 start', 'a', 'e3']);
@@ -1726,7 +1735,10 @@ describe('Undo: replay', function () {
         /** @type {string} */ path
     ) => {
         const rec = recorder();
-        await assert.rejects(runEffect(flow('x'), {}, { onStep: rec.onStep }), /bug in a step/);
+        await assert.rejects(
+            runEffect(flow('x'), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            /bug in a step/
+        );
         const trace = rec.toTrace();
         assert.ok(!t.log.includes('ub'), 'production never ran ub');
         for (const onMissing of /** @type {const} */ (['throw', 'execute'])) {
@@ -1793,7 +1805,10 @@ describe('Undo: replay', function () {
             throw new Error('second bug');
         });
         const rec = recorder();
-        await assert.rejects(runEffect(flow(false), {}, { onStep: rec.onStep }), /bug in a step/);
+        await assert.rejects(
+            runEffect(flow(false), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            /bug in a step/
+        );
         const trace = rec.toTrace();
         t.log.length = 0;
         await assert.rejects(runEffect(flow(true)), /second bug/);
@@ -1808,7 +1823,10 @@ describe('Undo: replay', function () {
         const t = track();
         const flow = changedValueInsideAThrow(t, (w) => Success(w));
         const rec = recorder();
-        await assert.rejects(runEffect(flow(false), {}, { onStep: rec.onStep }), /bug in a step/);
+        await assert.rejects(
+            runEffect(flow(false), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            /bug in a step/
+        );
         const trace = rec.toTrace();
         const live = watch();
         const changed = await runEffect(flow(true));
@@ -1818,7 +1836,7 @@ describe('Undo: replay', function () {
         t.log.length = 0;
         const stopped = await replayEffect(flow(true), trace);
         const error = errorOf(stopped.result);
-        assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0p0/0p0/0u/0' });
+        assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0p0/0p0/0s0' });
         assert.deepEqual(t.log, [], 'the default replay runs nothing');
         const replayed = watch();
         const executed = await replayEffect(flow(true), trace, { onMissing: 'execute', hooks: true });
@@ -1971,6 +1989,366 @@ describe('Undo: replay', function () {
         ]);
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
+    it('should count undo decisions apart from recorded steps in timeTravel', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.refuses('c')
+        );
+        const { trace } = await recordEffect(flow(null));
+        t.log.length = 0;
+        /** @type {string[]} */
+        const lines = [];
+        await timeTravel(flow, trace, { log: (line) => void lines.push(line) });
+        assert.equal(lines[0], "Replaying 'flow': 3 recorded steps and 1 undo decision");
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+
+    /** Records `flow` with a recorder wired by hand, as for a run that rejects, which `recordEffect` keeps no trace of. */
+    const recordByHand = async (/** @type {any} */ flow, /** @type {RegExp} */ rejection) => {
+        const rec = recorder();
+        const wiring = { onStep: rec.onStep, onUndoFailed: rec.onUndoFailed, onUndoStart: rec.onUndoStart };
+        await assert.rejects(runEffect(flow, {}, wiring), rejection);
+        return rec.toTrace();
+    };
+
+    /** The undo Commands a trace recorded, as `name@path`. */
+    const undoStepsOf = (/** @type {any} */ trace) =>
+        trace.trace
+            .filter((/** @type {any} */ e) => /\du\/\d+$/.test(e.path))
+            .map((/** @type {any} */ e) => `${e.command}@${e.path}`);
+
+    /** Installs a layer that notes each undo Command a replay under `hooks: true` asks for, cut or not. */
+    const watchUndoSteps = () => {
+        /** @type {string[]} */
+        const asked = [];
+        const remove = configureEffect({
+            onStep: async (name, type, op, path) => {
+                if (type === 'Command' && /u\/\d+$/.test(path)) asked.push(`${name}@${path}`);
+                return await op();
+            }
+        });
+        return { asked, remove };
+    };
+
+    /** Installs a layer that hears each decision to start or refuse an undo. */
+    const hearDecisions = () => {
+        /** @type {{ path: string, started: boolean }[]} */
+        const heard = [];
+        const remove = configureEffect({ onUndoStart: (start) => void heard.push(start) });
+        return { heard, remove };
+    };
+
+    it("should start an undo where the trace says it started, though the replay's scope says otherwise", async () => {
+        const t = track();
+        // Branch 1's rollback starts ub, and only then does branch 0 throw, which marks the Parallel's scope. A replay
+        // marks that scope from the start, since the recorded decision says a branch threw.
+        const flow = () => {
+            const undone = gate();
+            const z = Command(
+                async () => {
+                    await undone.opened;
+                    t.log.push('z');
+                    return 'z';
+                },
+                () => {
+                    throw new Error('bug in a step');
+                },
+                { name: 'z' }
+            );
+            const ub = Command(async () => (t.log.push('ub'), undone.open(), 'ub'), { name: 'ub' });
+            return Parallel([z, Undo(t.refuses('b'), () => ub)]);
+        };
+        const live = watch();
+        const trace = await recordByHand(flow(), /bug in a step/);
+        live.remove();
+        assert.deepEqual(t.log, ['b', 'ub', 'z']);
+        assert.equal(decisionAt(trace, '0p').threw, true);
+        assert.equal(decisionAt(trace, '0p1/0s2'), 'started', 'the branch started ub before the throw');
+        t.log.length = 0;
+        const replayed = watch();
+        await assert.rejects(replayEffect(flow(), trace, { hooks: true }), /bug in a step/);
+        replayed.remove();
+        assert.deepEqual(replayed.log, live.log, 'the replay starts ub in the branch, as the run did');
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+    it("should replay seed 70097's shape with the same undo steps", async () => {
+        // Fuzz seed 70097, cut down to its shape: a Retry attempt in a cancelled branch holds an Undo over a pure step,
+        // and a Command beside it. The run undoes attempt 0, and the branch is cancelled before attempt 1. A replay
+        // cancels nothing, so it makes attempt 1, whose Undo registers with no step to answer, and is cut at the
+        // Command; the trace holds no decision for that undo, so the replay starts none.
+        const t = track();
+        const flow = () => {
+            const failNow = gate();
+            /** @type {AbortSignal | undefined} */
+            let scope;
+            const a = Command(
+                async () => {
+                    await failNow.opened;
+                    t.log.push('a');
+                    return 'a';
+                },
+                () => Failure('a refused'),
+                { name: 'a' }
+            );
+            const c = Command(
+                async (/** @type {AbortSignal | undefined} */ signal) => {
+                    scope = signal;
+                    t.log.push('c');
+                    throw new Error('c');
+                },
+                { name: 'c' }
+            );
+            const u = Command(
+                async () => {
+                    t.log.push('u start');
+                    failNow.open();
+                    await cancelled(scope);
+                    t.log.push('u');
+                    return 'u';
+                },
+                { name: 'u' }
+            );
+            const attempt = effectPipe(
+                () => Undo(Success('x'), () => u),
+                () => c
+            );
+            return Parallel([a, Retry(attempt(null), { retries: 1, delay: 0 })]);
+        };
+        const { result, trace } = await recordEffect(flow());
+        assert.deepEqual(result, Failure('a refused'));
+        assert.deepEqual(t.log, ['c', 'u start', 'a', 'u'], 'the branch is cancelled before attempt 1');
+        assert.deepEqual(undoStepsOf(trace), ['u@0p1/0r0/0u/0']);
+        t.log.length = 0;
+        const watched = watchUndoSteps();
+        const replay = await replayEffect(flow(), trace, { hooks: true });
+        watched.remove();
+        assert.deepEqual(replay.result, result);
+        assert.deepEqual(watched.asked, undoStepsOf(trace), 'the replay asks for the undo steps the run ran');
+        assert.deepEqual(replay.unreached, []);
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+    it('should refuse a trace recorded without onUndoStart', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.refuses('c')
+        );
+        const rec = recorder();
+        await runEffect(flow(null), {}, { onStep: rec.onStep, onUndoFailed: rec.onUndoFailed });
+        const trace = rec.toTrace();
+        assert.deepEqual(undoStepsOf(trace), ['ua@0u/0'], 'the trace holds the undo step and no decision');
+        for (const onMissing of /** @type {const} */ (['throw', 'execute'])) {
+            t.log.length = 0;
+            await assert.rejects(
+                replayEffect(flow(null), trace, { onMissing }),
+                (/** @type {any} */ e) => e.name === 'ReplayError' && e.path === '0u/' && /onUndoStart/.test(e.message)
+            );
+            assert.deepEqual(t.log, [], `a replay under onMissing: '${onMissing}' runs no Command`);
+        }
+    });
+    it('should start no undo where a decision the trace lacks would refuse live', async () => {
+        const t = track();
+        /** @type {any[]} */ const seen = [];
+        const flow = () =>
+            Parallel([t.refuses('a'), Undo(afterCancel(t.log, 'b', true), (v, f) => (seen.push(f), t.ok('ub')))]);
+        const { result, trace } = await recordEffect(flow());
+        assert.equal(decisionAt(trace, '0p1/0s2'), 'refused');
+        // Without the Parallel's decision the replay cancels branch 1 by timing, as the run did, so the branch's own
+        // decision, which the trace no longer holds either, refuses live.
+        const pruned = { ...trace, trace: trace.trace.filter((e) => e.path !== '0p' && e.path !== '0p1/0s2') };
+        seen.length = 0;
+        t.log.length = 0;
+        const heard = hearDecisions();
+        const replay = await replayEffect(flow(), pruned, { hooks: true });
+        heard.remove();
+        assert.deepEqual(replay.result, result);
+        assert.deepEqual(replay.unreached, []);
+        assert.deepEqual(heard.heard, [
+            { path: '0p1/0s2', started: false },
+            { path: '0p1/0s0', started: true }
+        ]);
+        assert.deepEqual(seen, [undefined], "ub starts only in the run's rollback, as recorded");
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+
+    /** A rollback's trace with its decision and the undo's step taken out, as though the run had never undone it. */
+    const undecided = async (/** @type {ReturnType<typeof track>} */ t) => {
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.refuses('c')
+        );
+        const { result, trace } = await recordEffect(flow(null));
+        const pruned = { ...trace, trace: trace.trace.filter((e) => e.path !== '0s0' && e.path !== '0u/0') };
+        t.log.length = 0;
+        return { flow, result, pruned };
+    };
+
+    it('should stop at a ReplayError where a decision the trace lacks would start live', async () => {
+        const t = track();
+        const { flow, pruned } = await undecided(t);
+        const replay = await replayEffect(flow(null), pruned);
+        const error = errorOf(replay.result);
+        assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0s0' });
+        assert.match(error.message, /start the undo at path '0u\/'/);
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+    it("should decide live under onMissing: 'execute'", async () => {
+        const t = track();
+        const { flow, result, pruned } = await undecided(t);
+        const replay = await replayEffect(flow(null), pruned, { onMissing: 'execute' });
+        assert.deepEqual(replay.result, result);
+        assert.deepEqual(replay.unreached, []);
+        assert.deepEqual(t.log, ['ua'], 'the undo starts, as a live run would, and only its step runs');
+    });
+    it("should refuse a recorded decision that is neither 'started' nor 'refused'", async () => {
+        const t = track();
+        const flow = () => Parallel([t.refuses('a'), Undo(afterCancel(t.log, 'b', true), () => t.ok('ub'))]);
+        const { trace } = await recordEffect(flow());
+        for (const answer of [42, 'start', null]) {
+            const changed = {
+                ...trace,
+                trace: trace.trace.map((e) => (e.path === '0p1/0s2' ? { ...e, result: answer } : e))
+            };
+            t.log.length = 0;
+            const replay = await replayEffect(flow(), changed);
+            const error = errorOf(replay.result);
+            assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0p1/0s2' });
+            assert.deepEqual(t.log, [], 'a replay runs no Command');
+        }
+    });
+    it('should follow both recorded decisions for one undo refused in a branch and started outside it', async () => {
+        const t = track();
+        /** @type {any[]} */ const seen = [];
+        const flow = () =>
+            Parallel([t.refuses('a'), Undo(afterCancel(t.log, 'b', true), (v, f) => (seen.push(f), t.ok('ub')))]);
+        const { result, trace } = await recordEffect(flow());
+        assert.equal(decisionAt(trace, '0p1/0s2'), 'refused');
+        assert.equal(decisionAt(trace, '0p1/0s0'), 'started');
+        seen.length = 0;
+        t.log.length = 0;
+        const heard = hearDecisions();
+        const replay = await replayEffect(flow(), trace, { hooks: true });
+        heard.remove();
+        assert.deepEqual(replay.result, result);
+        assert.deepEqual(replay.unreached, []);
+        assert.deepEqual(heard.heard, [
+            { path: '0p1/0s2', started: false },
+            { path: '0p1/0s0', started: true }
+        ]);
+        assert.deepEqual(seen, [undefined], "ub starts in the run's rollback, with no failure");
+        // Each decision is followed as recorded: one that says the branch started ub starts it there, with the step's
+        // failure, and leaves the run's decision unasked.
+        const startedInBranch = {
+            ...trace,
+            trace: trace.trace.map((e) => (e.path === '0p1/0s2' ? { ...e, result: 'started' } : e))
+        };
+        seen.length = 0;
+        const moved = await replayEffect(flow(), startedInBranch);
+        assert.deepEqual(seen, [Failure('b refused')]);
+        assert.deepEqual(
+            moved.unreached?.map((e) => e.path),
+            ['0p1/0s0']
+        );
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+    it('edge 2, fixed: a Resolver that answers the outer decision but not the inner one still refuses the undo', async () => {
+        const t = track();
+        // Live, a fails and cancels branch 1, so the inner Parallel's branch refuses uy, which runs in the run's
+        // rollback once the outer Parallel has settled.
+        const flow = () =>
+            Parallel([t.refuses('a'), Parallel([Undo(afterCancel(t.log, 'y', true), () => t.ok('uy'))])]);
+        const live = watch();
+        const { result, trace } = await recordEffect(flow());
+        live.remove();
+        assert.deepEqual(result, Failure('a refused'));
+        assert.deepEqual(t.log, ['a', 'y', 'uy']);
+        assert.ok(live.log.indexOf('0p1/0p0/0u/0') > live.log.indexOf('settled'), "uy runs in the run's rollback");
+        // Hand-written: it answers every step by path from the trace except the inner Parallel's decision.
+        const byPath = new Map(trace.trace.map((e) => [e.path, e]));
+        /** @type {import('../index.js').Resolver} */
+        const resolver = (step) => {
+            const entry = step.path === '0p1/0p' ? undefined : byPath.get(step.path);
+            return entry && { result: entry.result };
+        };
+        t.log.length = 0;
+        const replayed = watch();
+        const replay = await replayEffect(flow(), resolver, { hooks: true });
+        replayed.remove();
+        assert.deepEqual(replay.result, result);
+        assert.deepEqual(replayed.log, live.log, 'uy runs after the outer Parallel settles, as in production');
+        // One that answers no undo decision stops, rather than starting uy where production refused it.
+        const noDecisions = (/** @type {any} */ step) => (step.type === 'UndoStart' ? undefined : resolver(step));
+        const stopped = await replayEffect(flow(), noDecisions);
+        const error = errorOf(stopped.result);
+        assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0p1/0p0/0s3' });
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+    it('edge 1, fixed: a replay that runs past a cancellation inside an Undo starts the undos production started', async () => {
+        const t = track();
+        // Production's cancellation lands at the Ask after b, so the inner Undo is never registered. The replay goes
+        // on past the Ask, registers the inner Undo, and is cut at c, which production never reached.
+        const unit = effectPipe(
+            () => afterCancel(t.log, 'b'),
+            (b) => Ask((/** @type {any} */ ctx) => Success(`${b}${ctx.tag}`)),
+            () => Undo(Success('x'), () => t.ok('uInner')),
+            () => t.ok('c')
+        );
+        const flow = () => Parallel([t.refuses('a'), Undo(unit(null), () => t.ok('ub'))]);
+        const { result, trace } = await recordEffect(flow(), { context: { tag: 'T' } });
+        assert.deepEqual(result, Failure('a refused'));
+        assert.deepEqual(t.log, ['a', 'b', 'ub'], 'production runs ub and never registers uInner');
+        t.log.length = 0;
+        const watched = watchUndoSteps();
+        const replay = await replayEffect(flow(), trace, { hooks: true });
+        watched.remove();
+        assert.deepEqual(replay.result, result);
+        assert.deepEqual(replay.unreached, [], 'every recorded step and decision is asked for');
+        assert.deepEqual(
+            watched.asked,
+            undoStepsOf(trace),
+            'the replay asks for exactly the undo steps production ran'
+        );
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+    it('edge 1, reported: a replay whose Undo step finishes where production was cancelled leaves a decision unreached', async () => {
+        const t = track();
+        // Production's cancellation lands at the Ask after b: the unit's step fails, and its inner undo ub1 runs in
+        // the run's rollback. The replay finishes the step, so the unit succeeds and drops ub1.
+        const unit = effectPipe(
+            () => Undo(afterCancel(t.log, 'b'), () => t.ok('ub1')),
+            (b) => Ask(() => Success(b))
+        );
+        const flow = () => Parallel([t.refuses('a'), Undo(unit(null), () => t.ok('ub'))]);
+        const { result, trace } = await recordEffect(flow());
+        assert.deepEqual(t.log, ['a', 'b', 'ub1', 'ub']);
+        t.log.length = 0;
+        const replay = await replayEffect(flow(), trace);
+        assert.deepEqual(replay.result, result);
+        const unreached = replay.unreached?.map((e) => `${e.command}@${e.path}`) ?? [];
+        assert.ok(unreached.includes('Undo@0p1/0d/0s2'), `a decision is reported unreached: ${unreached.join(', ')}`);
+        assert.ok(unreached.includes('ub1@0p1/0d/0u/0'), 'and so is the undo production ran');
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+    it("should answer 'started' outside a Parallel from a trace with no paths", async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.refuses('c')
+        );
+        const { result, trace } = await recordEffect(flow(null));
+        // A trace with no paths predates recorded decisions, so it holds none.
+        const unpathed = trace.trace.filter((e) => e.command !== 'Undo').map(({ path, ...entry }) => entry);
+        assert.deepEqual(
+            unpathed.map((e) => e.command),
+            ['a', 'c', 'ua']
+        );
+        t.log.length = 0;
+        const replay = await replayEffect(flow(null), { ...trace, trace: unpathed });
+        assert.deepEqual(replay.result, result);
+        assert.deepEqual(replay.unreached, []);
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
 });
 
 describe('Undo: failed undos in a trace', function () {
@@ -2021,12 +2399,20 @@ describe('Undo: failed undos in a trace', function () {
     });
     it("should keep a bare recorder's failed undos when its onUndoFailed is installed", async () => {
         const rec = recorder();
-        await runEffect(failingUndo()(null), undefined, { onStep: rec.onStep, onUndoFailed: rec.onUndoFailed });
+        await runEffect(failingUndo()(null), undefined, {
+            onStep: rec.onStep,
+            onUndoFailed: rec.onUndoFailed,
+            onUndoStart: rec.onUndoStart
+        });
         assert.equal(rec.toTrace().undoFailed?.[0]?.name, 'ua');
     });
     it('should hand each toTrace call its own list of failed undos', async () => {
         const rec = recorder();
-        await runEffect(failingUndo()(null), undefined, { onStep: rec.onStep, onUndoFailed: rec.onUndoFailed });
+        await runEffect(failingUndo()(null), undefined, {
+            onStep: rec.onStep,
+            onUndoFailed: rec.onUndoFailed,
+            onUndoStart: rec.onUndoStart
+        });
         const first = rec.toTrace();
         first.undoFailed?.splice(0);
         assert.equal(rec.toTrace().undoFailed?.length, 1);

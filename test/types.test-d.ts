@@ -1101,7 +1101,7 @@ recordEffect(typedFlow, { version: 'v1' });
 const resolver: Resolver = (step) => {
     expectType<ReplayStep>(step);
     expectType<string>(step.name);
-    expectType<'Command' | 'Parallel'>(step.type);
+    expectType<'Command' | 'Parallel' | 'UndoStart'>(step.type);
     expectType<string>(step.path);
     expectType<readonly number[]>(step.branches);
     return step.index === 0 ? { result: 1 } : undefined;

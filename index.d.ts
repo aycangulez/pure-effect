@@ -1482,10 +1482,13 @@ export declare function runEffect<T, E = unknown, Ctx = unknown>(
 export type ReplayStep = {
     /** Position in completion order, which varies with a `Parallel`; prefer `path`. */
     index: number;
-    /** `meta.name`, `cmd.name`, or 'anonymous'; 'Parallel' for a `Parallel`'s step. */
+    /** `meta.name`, `cmd.name`, or 'anonymous'; 'Parallel' for a `Parallel`'s step, 'Undo' for an undo's start. */
     name: string;
-    /** `'Command'`, or `'Parallel'` for a `Parallel`'s decision. */
-    type: 'Command' | 'Parallel';
+    /**
+     * `'Command'`, `'Parallel'` for a `Parallel`'s decision, or `'UndoStart'` for whether an undo started, answered
+     * `{ result: 'started' }` or `{ result: 'refused' }`.
+     */
+    type: 'Command' | 'Parallel' | 'UndoStart';
     /** The step's position in the flow, the same in every run; a Resolver should key off it. */
     path: string;
     /** The branch taken at each `Parallel` on the path, outermost first: `[2]` is the third effect given to one `Parallel`. */

@@ -122,7 +122,7 @@ describe('Replay', function () {
         assert.deepEqual(withContext.result, Success({ plan: 'pro', requestId: 'r1' }));
 
         const rec = recorder();
-        await runEffect(flow('in'), { requestId: 'r1' }, { onStep: rec.onStep });
+        await runEffect(flow('in'), { requestId: 'r1' }, { onStep: rec.onStep, onUndoStart: rec.onUndoStart });
         const { result: fromTrace } = await replayEffect(flow('in'), rec.toTrace({ initialInput: 'in' }));
         assert.match(
             /** @type {any} */ (errorOf(fromTrace)).message,
@@ -807,6 +807,37 @@ describe('Replay', function () {
                 /Time paradox at path '0': flow has an Undo there, trace recorded 'cmdA'$/
             );
             assert.equal(calls, 0, 'a reshaped flow runs nothing live');
+        });
+
+        it("should stop at a TimeParadox where only an undo's recorded decision shows the Undo", async function () {
+            let calls = 0;
+            const counted = (/** @type {string} */ name) => Command(() => (calls++, name), undefined, { name });
+            const refused = Command(
+                () => (calls++, 'cmdB'),
+                () => Failure('refused'),
+                { name: 'cmdB' }
+            );
+            // The Undo's step and its undo are pure, so the trace holds only cmdB and the decision at '0s0'.
+            const { trace } = await recordEffect(
+                flowOf(
+                    () => Undo(Success('held'), () => Success(null)),
+                    () => refused
+                )('in')
+            );
+            assert.deepEqual(
+                trace.trace.map((e) => e.path),
+                ['1', '0s0']
+            );
+            const replaced = flowOf(
+                () => counted('cmdA'),
+                () => refused
+            );
+            for (const onMissing of /** @type {const} */ (['throw', 'execute'])) {
+                calls = 0;
+                const { result } = await replayEffect(replaced('in'), trace, { onMissing });
+                assert.deepEqual(paradox(result), { name: 'TimeParadox', path: '0', expected: 'Undo', actual: 'cmdA' });
+                assert.equal(calls, 0, `a reshaped flow runs nothing live under onMissing: '${onMissing}'`);
+            }
         });
 
         it('should name the first undo step in a reshaped-flow message', async function () {
@@ -2718,7 +2749,10 @@ describe('Replaying a cancelled Parallel', function () {
         const rec = recorder();
         /** @type {any} */
         let crash;
-        await assert.rejects(runEffect(flow(), {}, { onStep: rec.onStep }), (e) => ((crash = e), true));
+        await assert.rejects(
+            runEffect(flow(), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            (e) => ((crash = e), true)
+        );
         return { crash, trace: rec.toTrace() };
     };
 
@@ -3063,6 +3097,39 @@ describe('The steps a Resolver is asked about', function () {
                 ['Command', '0p1/0p1/0r0/0', [1, 1]]
             ]
         );
+    });
+
+    it("should ask about an undo's start as a step of type 'UndoStart' named 'Undo', which index does not count", async function () {
+        const leaf = (/** @type {string} */ name) => Command(() => name, { name });
+        const flow = effectPipe(
+            () => Undo(leaf('cmdA'), () => leaf('cmdUndoA')),
+            () =>
+                Command(
+                    () => 'b',
+                    () => Failure('refused'),
+                    { name: 'cmdB' }
+                )
+        );
+        /** @type {any[]} */
+        const asked = [];
+        /** @type {(string | undefined)[]} */
+        const resolved = [];
+        const { result } = await replayEffect(
+            flow(null),
+            (s) => {
+                asked.push({ ...s, branches: [...s.branches] });
+                return s.type === 'UndoStart' ? { result: 'started' } : { result: s.name };
+            },
+            { onResolved: (s) => void resolved.push(s.path) }
+        );
+        assert.deepEqual(result, Failure('refused'));
+        assert.deepEqual(asked, [
+            { index: 0, name: 'cmdA', type: 'Command', path: '0d/0', branches: [] },
+            { index: 1, name: 'cmdB', type: 'Command', path: '1', branches: [] },
+            { index: 2, name: 'Undo', type: 'UndoStart', path: '0s0', branches: [] },
+            { index: 2, name: 'cmdUndoA', type: 'Command', path: '0u/0', branches: [] }
+        ]);
+        assert.deepEqual(resolved, ['0d/0', '1', '0u/0'], 'onResolved sees Commands only');
     });
 
     it('should read positions and branch numbers of more than one digit', async function () {

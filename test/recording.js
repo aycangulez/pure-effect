@@ -322,7 +322,7 @@ describe('Recording', function () {
                 (/** @type {any} */ v) => Success(v)
             ),
             {},
-            { onStep: rec.onStep }
+            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
         );
         assert.equal(result.type, 'Success', "a redaction bug is not the flow's problem");
         assert.equal(valueOf(result), 'ok');
@@ -949,7 +949,7 @@ describe('Recording', function () {
     it('should cap a runaway trace and report how many steps were dropped', async function () {
         const { flow } = makeFlow();
         const rec = recorder({ maxEntries: 1 });
-        await runEffect(flow({ id: 'x' }), {}, { onStep: rec.onStep });
+        await runEffect(flow({ id: 'x' }), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart });
         const trace = rec.toTrace({ initialInput: { id: 'x' } });
         assert.equal(trace.trace.length, 1);
         assert.equal(trace.dropped, 1);
@@ -960,8 +960,8 @@ describe('Recording', function () {
         const first = recorder();
         const second = recorder();
         await Promise.all([
-            runEffect(flow({ id: 'a' }), {}, { onStep: first.onStep }),
-            runEffect(flow({ id: 'b' }), {}, { onStep: second.onStep })
+            runEffect(flow({ id: 'a' }), {}, { onStep: first.onStep, onUndoStart: first.onUndoStart }),
+            runEffect(flow({ id: 'b' }), {}, { onStep: second.onStep, onUndoStart: second.onUndoStart })
         ]);
         assert.equal(first.entries.length, 2);
         assert.equal(second.entries.length, 2);
@@ -1110,7 +1110,10 @@ describe('Recording how a run ended', function () {
 
     it("should record the outcome a recorder's toTrace is given", async function () {
         const rec = recorder();
-        const result = await runEffect(flow({ id: 1 }), undefined, { onStep: rec.onStep });
+        const result = await runEffect(flow({ id: 1 }), undefined, {
+            onStep: rec.onStep,
+            onUndoStart: rec.onUndoStart
+        });
         assert.deepEqual(rec.toTrace({ outcome: result }).outcome, { type: 'Success', value: valueOf(result) });
         assert.equal('outcome' in rec.toTrace(), false);
     });
@@ -1156,7 +1159,7 @@ describe('Recorded values are snapshots', function () {
                 (/** @type {any} */ r) => Success(r)
             ),
             {},
-            { onStep: rec.onStep }
+            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
         );
         row.tags.push('b');
         row.id = 99;
@@ -1187,7 +1190,7 @@ describe('Recorded values are snapshots', function () {
                 (/** @type {any} */ r) => Success(r)
             ),
             {},
-            { onStep: rec.onStep }
+            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
         );
         assert.equal(result.type, 'Success', 'an uncloneable result must not fail the run');
         row.ok = false;
@@ -1268,7 +1271,7 @@ describe('Recorded values are snapshots', function () {
                 (/** @type {any} */ r) => Success(r.response.status)
             ),
             {},
-            { onStep: rec.onStep }
+            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
         );
         assert.deepEqual(rec.entries[0].result, {
             method: 'POST',
@@ -1546,7 +1549,7 @@ describe('Recorded step timings', function () {
     it('should record how long each Command took', async function () {
         const rec = recorder();
         const started = performance.now();
-        await runEffect(slow(15), {}, { onStep: rec.onStep });
+        await runEffect(slow(15), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart });
         const wall = performance.now() - started;
         assert.equal(rec.entries.length, 1);
         const { durationMs } = rec.entries[0];
@@ -1574,7 +1577,7 @@ describe('Recorded step timings', function () {
                 (/** @type {any} */ v) => Success(v)
             ),
             {},
-            { onStep: rec.onStep }
+            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
         );
         const wall = performance.now() - started;
         assert.equal(result.type, 'Failure');
@@ -1613,7 +1616,7 @@ describe('Recorded step timings', function () {
                 (/** @type {any} */ v) => Success(v)
             ),
             {},
-            { onStep: rec.onStep }
+            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
         );
         assert.equal(result.type, 'Success');
         assert.equal(valueOf(result), 'ok');

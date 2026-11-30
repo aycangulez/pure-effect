@@ -959,7 +959,10 @@ const fuzz = async ({
             const trace = recorder();
             const recordedLog = newLog();
             const recordedRun = await settle(() =>
-                runEffect(buildGen(spec, recordedLog), context, { onStep: trace.onStep })
+                runEffect(buildGen(spec, recordedLog), context, {
+                    onStep: trace.onStep,
+                    onUndoStart: trace.onUndoStart
+                })
             );
             const recordedBug = /^Hv/.test(recordedRun.err?.message ?? '');
             if (recordedBug && !caughtIn(recordedLog, 'cleanup')) {

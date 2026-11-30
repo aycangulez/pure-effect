@@ -56,9 +56,11 @@ export function assertReproduced<T, E>(replay: Replay<T, E>): Replay<T, E>['resu
 /**
  * Builds a Resolver for `replayEffect` from a table keyed by Command name. A Command the table does not name gets
  * `undefined`, which ends the replay with a `ReplayError`. A Parallel asks about its decision under the name
- * 'Parallel', which a table leaves out, so its branches run as written. The table is copied, so a list used up in one
- * test is whole in the next, and an entry of any other shape throws a `TypeError` here rather than surfacing later
- * as a confusing replay.
+ * 'Parallel', which a table leaves out, so its branches run as written. A boundary asks whether it starts an undo under
+ * the name 'Undo': outside every Parallel nothing is cancelled, so a table that does not name 'Undo' starts it, and
+ * inside one there is no default, since a cancelled branch may have refused it. The table is copied, so a list used
+ * up in one test is whole in the next, and an entry of any other shape throws a `TypeError` here rather than
+ * surfacing later as a confusing replay.
  * @param {Readonly<Record<string, Answer>>} table
  * @returns {AnswerResolver}
  */

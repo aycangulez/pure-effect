@@ -82,7 +82,7 @@ describe('configureEffect merging', function () {
             return await op();
         };
         const rec = recorder();
-        configureEffect({ onStep: telemetry }, { onStep: rec.onStep });
+        configureEffect({ onStep: telemetry }, { onStep: rec.onStep, onUndoStart: rec.onUndoStart });
         const result = await runEffect(work('ok'));
         assert.equal(valueOf(result), 'ok');
         assert.deepEqual(spans, ['cmdWork']);
@@ -106,7 +106,11 @@ describe('configureEffect merging', function () {
                 }
             };
         const rec = recorder();
-        configureEffect({ onStep: watcher('a') }, { onStep: rec.onStep }, { onStep: watcher('b') });
+        configureEffect(
+            { onStep: watcher('a') },
+            { onStep: rec.onStep, onUndoStart: rec.onUndoStart },
+            { onStep: watcher('b') }
+        );
         const result = await runEffect(
             Command(
                 function cmdBoom() {

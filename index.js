@@ -12,8 +12,8 @@
 // 4. Running flows: the helpers `Retry`, `Parallel`, `Undo` and Commands run on; `interpret`, which builds a run's
 //    `Runtime`, then `stopAt`, which tells a waiting generator flow its step stopped, `ownRun`, which builds a
 //    generator flow again for each execution after its first, `mayStartUndo`, which says whether a branch may start an
-//    undo, `decideStart`, which decides it and tells `onUndoStart`, `rollback`, which runs a boundary's undos, `execute`
-//    and a function for each kind of node, which each take it; and `runEffect`.
+//    undo, `decideStart`, which decides it, from the record in a replay, and tells `onUndoStart`, `rollback`, which
+//    runs a boundary's undos, `execute` and a function for each kind of node, which each take it; and `runEffect`.
 // 5. Recording and replay: the trace format and replay errors, copying values, errors and outcomes into a trace,
 //    `recorder` and `recordEffect`, then `fromTrace`, `replayEffect` and `timeTravel`, each followed by the
 //    functions it hands its parts to.
@@ -1708,7 +1708,8 @@ const callAfter = (fn, ms) => {
  * What every part of the interpreter needs from one run: the context `Ask` reads, whether retries wait, and the two
  * hooks a step calls, resolved from the installed wiring and the call's own configuration. `noContext` and `unnamed` are
  * set only by `replayEffect`: they build the fault an `Ask` raises in a replay with no context, and the one a Command
- * with no name raises in any replay. `deferrals` holds each Parallel's `Deferral`, keyed on its scope's signal.
+ * with no name raises in any replay. `undoDecision`, set only by `replayEffect` too, answers each decision to start an
+ * undo from the record. `deferrals` holds each Parallel's `Deferral`, keyed on its scope's signal.
  * @typedef {{
  *   context: any,
  *   fastRetry: boolean,
@@ -1718,6 +1719,7 @@ const callAfter = (fn, ms) => {
  *   onBeforeCommand: CommandInterceptor,
  *   onUndoFailed: UndoFailureListener | undefined,
  *   onUndoStart: UndoStartListener | undefined,
+ *   undoDecision: UndoDecision | undefined,
  *   undoSteps: Map<string, UndoSteps>,
  *   deferrals: WeakMap<AbortSignal, Deferral>
  * }} Runtime
@@ -1725,7 +1727,7 @@ const callAfter = (fn, ms) => {
 
 /**
  * The interpreter, which `runEffect` and `replayEffect` share, so a replay cannot drift from a run. Only a replay
- * sets `fastRetry`, which waits no time between retry attempts, `noContext` and `unnamed`.
+ * sets `fastRetry`, which waits no time between retry attempts, `noContext`, `unnamed` and `undoDecision`.
  *
  * @param {Effect} effect
  * @param {any} [context]
@@ -1733,6 +1735,7 @@ const callAfter = (fn, ms) => {
  * @param {boolean} [fastRetry]
  * @param {() => Error} [noContext]
  * @param {(path: string) => Error} [unnamed]
+ * @param {UndoDecision} [undoDecision]
  * @returns {Promise<SuccessState | FailureState>}
  */
 const interpret = async (
@@ -1741,7 +1744,8 @@ const interpret = async (
     callConfig = {},
     fastRetry = false,
     noContext = undefined,
-    unnamed = undefined
+    unnamed = undefined,
+    undoDecision = undefined
 ) => {
     if (!isOptionsObject(callConfig)) {
         throw new TypeError(`runEffect's callConfig must be an object, got ${describeConfiguration(callConfig)}.`);
@@ -1771,6 +1775,7 @@ const interpret = async (
         onBeforeCommand: resolved.onBeforeCommand || defaultCommandInterceptor,
         onUndoFailed: resolved.onUndoFailed,
         onUndoStart: resolved.onUndoStart,
+        undoDecision,
         undoSteps: new Map(),
         deferrals: new WeakMap()
     };
@@ -1876,10 +1881,17 @@ const mayStartUndo = (runtime, signal, entryPath) => {
 };
 
 /**
- * Decides whether the boundary at `boundary` starts the undo of `entry`, and tells `onUndoStart`. The caller starts a
- * started undo in the same synchronous moment, so no cancellation lands between the decision and the start. A refused
- * undo is decided again by each boundary around it, so the decision's path is the Undo's step path with `s` and the
- * deciding boundary's depth, the number of segments in its path: `0p1/0s2` is decided at `0p1/0d/`.
+ * How a replay decides whether a boundary starts an undo, from its record, given the decision's step, to which it
+ * gives its `index`, and the live decision. Synchronous, so nothing runs between the decision and the start.
+ * @typedef {(step: Omit<ReplayStep, 'index'>, live: boolean) => boolean} UndoDecision
+ */
+
+/**
+ * Decides whether the boundary at `boundary` starts the undo of `entry`, and tells `onUndoStart`: live, from the scope,
+ * and in a replay from the record (`undoDecision`). The caller starts a started undo in the same synchronous moment, so
+ * no cancellation lands between the decision and the start. A refused undo is decided again by each boundary around
+ * it, so the decision's path is the Undo's step path with `s` and the deciding boundary's depth, the number of segments
+ * in its path: `0p1/0s2` is decided at `0p1/0d/`.
  *
  * @param {Runtime} runtime
  * @param {AbortSignal | undefined} signal
@@ -1889,7 +1901,10 @@ const mayStartUndo = (runtime, signal, entryPath) => {
  */
 const decideStart = (runtime, signal, entry, boundary) => {
     const path = `${entry.path.slice(0, -'u/'.length)}s${boundary.split('/').length - 1}`;
-    const started = mayStartUndo(runtime, signal, entry.path);
+    const live = mayStartUndo(runtime, signal, entry.path);
+    const started = runtime.undoDecision
+        ? runtime.undoDecision({ name: 'Undo', type: 'UndoStart', path, branches: branchesOf(path) }, live)
+        : live;
     runtime.onUndoStart?.({ path, started }, runtime.context);
     return started;
 };
@@ -1996,11 +2011,6 @@ const execute = async (runtime, eff, signal, path = '', undos = []) => {
                 continue;
             }
             const failure = /** @type {FailureState} */ (asOutcome(done));
-            // A step a replay cut short never ran in production. Unless production refused its undo here, its
-            // cancellation skipped this Undo before it started, so it registers nothing.
-            const first = (own.at(-1) ?? entry).path;
-            if (cutErrors.has(failure.error) && !(signal && runtime.deferrals.get(signal)?.recorded?.has(first)))
-                return stopAt(eff, done, signal);
             // A step that threw is undone too, since the call may have gone through. A cancelled branch starts no
             // undo, so a unit whose first undo is refused goes to `undos` unrun, its `failure` left unset.
             await rollback(runtime, [entry, ...own], signal, undos, `${stepPath}d/`, failure);
@@ -2517,9 +2527,17 @@ const runEffect = (effect, context, callConfig) => interpret(effect, context, ca
  * The step a replay is asking about. `path` is its position in the Effect tree, stable across runs; `index` is its
  * position in completion order, which is not stable for a flow with a `Parallel`. A step whose `type` is 'Parallel'
  * asks for the recorded decision and does not advance `index`; an answer that holds no decision replays that
- * Parallel by timing. `branches` is the branch taken at each Parallel along `path`, outermost first, so a Resolver
- * can answer each branch without reading the path's format.
- * @typedef {{ index: number, name: string, type: 'Command' | 'Parallel', path?: string, branches: number[] }} ReplayStep
+ * Parallel by timing. A step whose `type` is 'UndoStart', named 'Undo', asks whether a boundary started an undo, which
+ * `{ result: 'started' }` or `{ result: 'refused' }` answers; it does not advance `index` either. `branches` is the
+ * branch taken at each Parallel along `path`, outermost first, so a Resolver can answer each branch without reading
+ * the path's format.
+ * @typedef {{
+ *   index: number,
+ *   name: string,
+ *   type: 'Command' | 'Parallel' | 'UndoStart',
+ *   path?: string,
+ *   branches: number[]
+ * }} ReplayStep
  */
 
 /**
@@ -3104,8 +3122,8 @@ const isInsideParallel = (path) => typeof path === 'string' && /p\d+\//.test(pat
 
 /**
  * The positions a path passes through, each with the kind of node there. `0p1/2r0/1` passes a Parallel at `0` and a
- * Retry at `0p1/2`, and ends at a Command at `0p1/2r0/1`. A path not in the recorder's format gives none, so a
- * hand-built trace is never judged by its shape.
+ * Retry at `0p1/2`, and ends at a Command at `0p1/2r0/1`; an undo's start decision, `0p1/2s1`, ends at an Undo. A path
+ * not in the recorder's format gives none, so a hand-built trace is never judged by its shape.
  * @param {string} path
  * @returns {[string, NodeKind][]}
  */
@@ -3114,7 +3132,7 @@ const nodesAlong = (path) => {
     const nodes = [];
     let prefix = '';
     for (const segment of path.split('/')) {
-        const match = /^(\d+)(?:(p)\d*|(r)(?:\d+|f)|([du]))?$/.exec(segment);
+        const match = /^(\d+)(?:(p)\d*|(r)(?:\d+|f)|([du]|s\d+))?$/.exec(segment);
         if (!match) return [];
         const [, step, parallel, retry, undo] = match;
         nodes.push([prefix + step, parallel ? 'Parallel' : retry ? 'Retry' : undo ? 'Undo' : 'Command']);
@@ -3193,6 +3211,22 @@ const isDecisionEntry = (entry) =>
     entry.command === 'Parallel' && typeof entry.path === 'string' && entry.path.endsWith('p');
 
 /**
+ * Whether an entry is a boundary's recorded decision to start or refuse an undo. Its path ends in `s` and a depth, so a
+ * Command named 'Undo' is never mistaken for one.
+ * @param {TraceEntry} entry
+ * @returns {boolean}
+ */
+const isUndoStartEntry = (entry) =>
+    entry.command === 'Undo' && typeof entry.path === 'string' && /\ds\d+$/.test(entry.path);
+
+/**
+ * The path of the undo a decision's path is about: `0p1/0s2` decides the undo at `0p1/0u/`.
+ * @param {string} path
+ * @returns {string}
+ */
+const undoOfDecision = (path) => path.replace(/s\d+$/, 'u/');
+
+/**
  * Builds a Resolver for the reference trace format; `replayEffect` is its only caller. A trace whose entries all
  * carry a `path` is matched by path, and one without in order. A step the trace lacks resolves to `undefined`, as
  * from a Resolver, and `missing` describes it for the error.
@@ -3211,9 +3245,34 @@ const fromTrace = (traceLog, options = {}) => {
         if (onEntry) onEntry(entry);
         return recordedOutcome(entry, step);
     };
-    return entries.length > 0 && entries.every(hasPath)
-        ? resolveByPath(indexByPath(entries), answerFrom)
-        : resolveInOrder(entries, answerFrom);
+    if (entries.length === 0 || !entries.every(hasPath)) return resolveInOrder(entries, answerFrom);
+    throwIfUndoUndecided(entries);
+    return resolveByPath(indexByPath(entries), answerFrom);
+};
+
+/**
+ * Refuses a trace that holds a step of an undo and no decision to start it. A recorded run starts no undo without
+ * deciding to, so the trace was recorded by a recorder wired without its `onUndoStart`, and a replay would otherwise
+ * decide that undo live, which can refuse one the run started.
+ * @param {TraceEntry[]} entries - Every one with a path
+ */
+const throwIfUndoUndecided = (entries) => {
+    const decided = new Set(
+        entries.filter(isUndoStartEntry).map((e) => undoOfDecision(/** @type {string} */ (e.path)))
+    );
+    for (const { path } of entries) {
+        let prefix = '';
+        for (const segment of /** @type {string} */ (path).split('/').slice(0, -1)) {
+            prefix += `${segment}/`;
+            if (!/^\d+u$/.test(segment) || decided.has(prefix)) continue;
+            throw replayError(
+                `Trace holds steps of the undo at path '${prefix}' and no decision to start it, so it was recorded ` +
+                    "without the recorder's onUndoStart. Where you wire a recorder by hand, install its onUndoStart " +
+                    'beside onStep and onUndoFailed, as recordEffect does, and record the flow again.',
+                { path: prefix }
+            );
+        }
+    }
 };
 
 /**
@@ -3432,16 +3491,18 @@ const throwIfAttemptUnrecorded = (recorded, step) => {
  */
 const firstStepIn = (entries, at, kind) => {
     const opens = kind === 'Undo' ? [`${at}d/`, `${at}u/`] : [`${at}${kind === 'Retry' ? 'r' : 'p'}`];
-    const inside = entries.find((e) => opens.some((o) => e.path?.startsWith(o)) && !isDecisionEntry(e));
+    const inside = entries.find(
+        (e) => opens.some((o) => e.path?.startsWith(o)) && !isDecisionEntry(e) && !isUndoStartEntry(e)
+    );
     return inside ? `, with '${inside.command}' at path '${inside.path}'` : '';
 };
 
 /**
  * Whether a step lies in a branch a recorded decision cancelled: any branch but the trigger, or every branch of a
  * Parallel cancelled from outside. Production stopped there, so the step throws a cut, which `runCommand` or
- * `runParallel` catches to stop the branch. An undo inside that branch that production started, which the trace
- * shows as a recorded step under its `<n>u/` segment, is no cut: production runs a started undo to its end with no
- * signal, so its steps are answered or missing like any other. An undo with no recorded step stays a cut.
+ * `runParallel` catches to stop the branch, and a replay's undo decision reads as a refusal. A step inside an undo in
+ * that branch, under a `<n>u/` segment, is no cut: a replay starts an undo only where the record says production did,
+ * and production runs a started undo to its end with no signal, so its steps are answered or missing like any other.
  * @param {PathIndex} recorded
  * @param {string | undefined} stepPath
  * @returns {boolean}
@@ -3450,11 +3511,9 @@ const stoppedInProduction = (recorded, stepPath) =>
     typeof stepPath === 'string' &&
     recorded.cancellations.some((e) => {
         const at = /** @type {string} */ (e.path);
-        const branch = stepPath.startsWith(at) ? /^(\d+)\//.exec(stepPath.slice(at.length)) : null;
-        if (branch === null) return false;
-        const undoAt = /^(?:.*?\/)?\d+u\//.exec(stepPath.slice(at.length));
-        const started = undoAt !== null && recorded.entries.some((r) => r.path?.startsWith(at + undoAt[0]));
-        if (started) return false;
+        const rest = stepPath.startsWith(at) ? stepPath.slice(at.length) : '';
+        const branch = /^(\d+)\//.exec(rest);
+        if (branch === null || /(^|\/)\d+u\//.test(rest)) return false;
         return e.result.branch === null || Number(branch[1]) !== e.result.branch;
     });
 
@@ -3476,6 +3535,9 @@ const resolveInOrder = (entries, answerFrom) => {
                 { command: step.name, path: step.path }
             );
         }
+        // It predates undo decisions too, and outside every Parallel nothing is cancelled, so every boundary starts
+        // its undos.
+        if (step.type === 'UndoStart') return { result: 'started' };
         const entry = entries[step.index];
         if (!entry) return undefined;
         if (entry.command !== step.name) throw timeParadox(step, entry.command);
@@ -3658,7 +3720,8 @@ const replayEffect = async (effect, traceOrResolver, options = {}) => {
             { onStep: hook.onStep, inherit: hooks, flowName },
             fastRetry,
             noContext,
-            unnamed
+            unnamed,
+            hook.undoDecision
         );
     } catch (e) {
         if (hook.failure) throw hook.failure.error;
@@ -3766,16 +3829,16 @@ const droppedEntriesOf = (traceLog, onMissing) => {
 };
 
 /**
- * The `onStep` a replay runs the flow under, and the first error a Resolver or `onResolved` raised, or a Resolver's
- * answer that is not an outcome. The replay rejects with that error rather than letting it count as the Command
- * failing.
- * @typedef {{ onStep: StepRunner, failure: { error: unknown } | undefined }} ReplayHook
+ * The `onStep` a replay runs the flow under, the `undoDecision` it hands `interpret`, and the first error a Resolver or
+ * `onResolved` raised, or a Resolver's answer that is not an outcome. The replay rejects with that error rather than
+ * letting it count as the Command failing.
+ * @typedef {{ onStep: StepRunner, undoDecision: UndoDecision, failure: { error: unknown } | undefined }} ReplayHook
  */
 
 /**
  * Builds the `onStep` that answers each step of a replay from `resolve`: the recorded outcome in place of a Command,
  * the recorded decision for a Parallel, and for a step with no record, a refusal or, under `onMissing: 'execute'`, the
- * real Command.
+ * real Command. Its `undoDecision` answers each decision to start an undo the same way, outside `onStep`.
  * @param {{
  *   resolve: Resolver,
  *   missing: ((step: ReplayStep) => string) | undefined,
@@ -3840,9 +3903,61 @@ const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries })
         return outcome.result;
     };
 
+    /**
+     * Answers a boundary's decision to start an undo from `resolve`, synchronously. A cut is a refusal, since
+     * production never decided there. A decision with no record is a missing step where the live decision would start
+     * the undo, since a replay starts one only where the run did; a live refusal stands, since it starts nothing and
+     * the next boundary decides again.
+     * @type {UndoDecision}
+     */
+    const undoDecision = (asked, live) => {
+        /** @type {ReplayStep} */
+        const step = { index, ...asked };
+        let outcome;
+        try {
+            outcome = answer(step);
+        } catch (error) {
+            if (hasMark(error, replayCut)) return false;
+            throw error;
+        }
+        if (outcome === undefined) {
+            if (!live || onMissing === 'execute') return live;
+            throw undecidedError(step, missing, droppedEntries);
+        }
+        const decision = 'result' in outcome ? outcome.result : undefined;
+        if (decision === 'started' || decision === 'refused') return decision === 'started';
+        throw replayError(
+            `The decision to start the undo at path '${undoOfDecision(String(step.path))}' must be answered ` +
+                `{ result: 'started' } or { result: 'refused' }, and the replay was given ${describeValue(outcome)}.`,
+            { command: step.name, index: step.index, path: step.path }
+        );
+    };
+
     /** @type {ReplayHook} */
-    const hook = { onStep, failure: undefined };
+    const hook = { onStep, undoDecision, failure: undefined };
     return hook;
+};
+
+/**
+ * The error for a decision to start an undo that a replay has no record of, where a live run would start it.
+ * @param {ReplayStep} step
+ * @param {((step: ReplayStep) => string) | undefined} describe - `fromTrace`'s `missing`; a Resolver has none
+ * @param {number} droppedEntries - How many entries the trace dropped under `maxEntries`
+ * @returns {Error}
+ */
+const undecidedError = (step, describe, droppedEntries) => {
+    const what = describe ? describe(step) : `The Resolver has no answer for 'Undo' at path '${step.path}'`;
+    const why =
+        droppedEntries > 0
+            ? `The trace dropped ${droppedEntries} entries under maxEntries, so the recorded run may have made this ` +
+              'decision and the recorder not kept it; record the flow with a higher maxEntries to replay past it.'
+            : "Answer it with { result: 'started' } or { result: 'refused' }, or pass onMissing: 'execute' to decide " +
+              'it as a live run would.';
+    return replayError(
+        `${what}, the decision to start the undo at path '${undoOfDecision(String(step.path))}', which this replay ` +
+            `would start. A replay starts an undo only where the recorded run started it. ${why}`,
+        { command: step.name, index: step.index, path: step.path }
+    );
 };
 
 /**
@@ -3891,9 +4006,14 @@ const timeTravel = async (flowFn, traceLog, options = {}) => {
     }
     for (const warning of traceWarnings(traceLog, trace, version, inputKept)) log(warning);
     const decisions = trace.filter(isDecisionEntry);
-    const steps = counted(trace.length - decisions.length, 'recorded step');
-    const andDecisions = decisions.length ? ` and ${counted(decisions.length, 'Parallel decision')}` : '';
-    log(`Replaying '${flowName || 'flow'}': ${steps}${andDecisions}`);
+    const starts = trace.filter(isUndoStartEntry).length;
+    const counts = [
+        counted(trace.length - decisions.length - starts, 'recorded step'),
+        ...(decisions.length ? [counted(decisions.length, 'Parallel decision')] : []),
+        ...(starts ? [counted(starts, 'undo decision')] : [])
+    ];
+    const listed = counts.length > 1 ? `${counts.slice(0, -1).join(', ')} and ${counts.at(-1)}` : counts[0];
+    log(`Replaying '${flowName || 'flow'}': ${listed}`);
     log(`Initial input: ${formatForLog(initialInput)}`);
     /** @type {NarratedStep[]} */
     const narrated = [];
