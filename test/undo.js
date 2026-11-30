@@ -1394,6 +1394,71 @@ describe('Undo: replay', function () {
             assert.deepEqual(t.log, [], `a replay under onMissing: '${onMissing}' runs no Command`);
         }
     });
+    /**
+     * A recorded throw outside a Parallel that settled with no cancellation. `inner` builds that Parallel around an
+     * Undo whose step runs ten Commands, long enough for the change to throw first, and the Command named `name`, so
+     * renaming it changes the flow.
+     */
+    const changedInsideAThrow = (
+        /** @type {ReturnType<typeof track>} */ t,
+        /** @type {(unit: any, changed: any) => any} */ inner
+    ) => {
+        const unit = /** @type {any} */ (effectPipe)(...Array.from({ length: 10 }, (_, i) => () => t.ok(`c${i}`)));
+        const bug = Command(
+            async () => (t.log.push('z'), 'z'),
+            () => {
+                throw new Error('bug in a step');
+            },
+            { name: 'z' }
+        );
+        return (/** @type {string} */ name) =>
+            Parallel([
+                effectPipe(
+                    () =>
+                        inner(
+                            Undo(unit(null), () => t.ok('ub')),
+                            t.ok(name)
+                        ),
+                    () => bug
+                )(null),
+                afterCancel(t.log, 'w')
+            ]);
+    };
+
+    /** Records `flow('x')`, then replays `flow('y')` under both onMissing modes and checks it names the change. */
+    const replaysTheChange = async (
+        /** @type {ReturnType<typeof track>} */ t,
+        /** @type {(name: string) => any} */ flow,
+        /** @type {string} */ path
+    ) => {
+        const rec = recorder();
+        await assert.rejects(runEffect(flow('x'), {}, { onStep: rec.onStep }), /bug in a step/);
+        const trace = rec.toTrace();
+        assert.ok(!t.log.includes('ub'), 'production never ran ub');
+        for (const onMissing of /** @type {const} */ (['throw', 'execute'])) {
+            t.log.length = 0;
+            const replay = await replayEffect(flow('y'), trace, { onMissing });
+            const error = errorOf(replay.result);
+            assert.deepEqual({ name: error.name, path: error.path }, { name: 'TimeParadox', path });
+            assert.deepEqual(t.log, [], `a replay under onMissing: '${onMissing}' runs no Command`);
+        }
+    };
+
+    it('should start no undo after a changed flow throws inside a Parallel under a recorded throw', async () => {
+        const t = track();
+        const flow = changedInsideAThrow(t, (undone, changed) => Parallel([undone, changed]));
+        await replaysTheChange(t, flow, '0p0/0p1/0');
+    });
+    it('should start no undo after a changed flow throws deeper inside a Parallel under a recorded throw', async () => {
+        const t = track();
+        const flow = changedInsideAThrow(t, (undone, changed) => Parallel([undone, Parallel([changed])]));
+        await replaysTheChange(t, flow, '0p0/0p1/0p0/0');
+    });
+    it("should start no undo in a Parallel linked under the scope a changed flow's throw marks", async () => {
+        const t = track();
+        const flow = changedInsideAThrow(t, (undone, changed) => Parallel([Parallel([undone]), changed]));
+        await replaysTheChange(t, flow, '0p0/0p1/0');
+    });
     it('should cut the steps of an undo a cancelled branch never registered in production', async () => {
         const t = track();
         // Production's cancellation skips the Undo after b, so ub never runs; the replay meets that Undo and
