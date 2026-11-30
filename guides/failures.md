@@ -440,7 +440,7 @@ Exact rules: [`Undo`](../REFERENCE.md#undoeffect-undo).
 
 A run that rejects undoes nothing more: a bug in a step or in an undo stops the rollback where it is, as a crash does. So an application with undos needs a recovery job. The template below has every part one needs; copy it whole and rename:
 
-1. **A status row per item.** The code that calls `runEffect` records the item as started, and marks it finished when the run ends, unless an undo failed.
+1. **A status row per item.** The code that calls `runEffect` records the item as started, and marks it finished when the run ends, unless an undo failed. A run that got past its point of no return is finished as booked, even if a later step failed.
 2. **A point of no return the job can read.** The flow records the booking as saved, as the last step of its final unit.
 3. **One copy of the undo steps.** The unit's undo and the job both run `undoBooking`, so the two cannot drift apart.
 4. **A lease.** The job takes only items started longer ago than a run can take, so it never undoes one still running.
@@ -455,7 +455,7 @@ The undo steps are one pipeline, which stops at its first `Failure`. So a failed
 The flow and the job take their services, so a test can run them against fakes, as [Passing Runtime Context](../README.md#passing-runtime-context) shows:
 
 ```js
-const makeBookings = ({ airline, payments, trips, pager, leaseMs = 10 * 60 * 1000 }) => {
+const makeBookings = ({ airline, payments, trips, mailer, pager, leaseMs = 10 * 60 * 1000 }) => {
     const releaseSeat = (bookingId) => {
         const cmdReleaseSeat = () => airline.release(bookingId);
         return Command(cmdReleaseSeat, () => Success(bookingId));
@@ -483,10 +483,15 @@ const makeBookings = ({ airline, payments, trips, pager, leaseMs = 10 * 60 * 100
     // One unit with the job's undo, made final once saved, so nothing after it can undo the trip.
     const reserve = (booking) =>
         Final(Undo(effectPipe(holdSeat, chargeCard, saveBooking)(booking), () => undoBooking(booking.id)));
+    // After the point of no return: a mail server that is down fails the run, and the trip stays booked.
+    const sendItinerary = (booking) => {
+        const cmdSendItinerary = () => mailer.send(booking.id);
+        return Command(cmdSendItinerary, () => Success(booking));
+    };
     // A bug: a booking with no passenger name throws here, after the booking is saved.
     const confirm = (booking) =>
         Success({ bookingId: booking.id, greeting: `Have a good trip, ${booking.passenger.trim()}!` });
-    const bookTrip = (booking) => effectPipe(reserve, confirm)(booking);
+    const bookTrip = (booking) => effectPipe(reserve, sendItinerary, confirm)(booking);
 
     // Marks the booking started before the run, and finished only once nothing is left to undo. A run that rejects,
     // or one in which an undo failed, leaves it started for the job, and a failed undo pages a person too.
@@ -503,7 +508,10 @@ const makeBookings = ({ airline, payments, trips, pager, leaseMs = 10 * 60 * 100
                 }
             }
         );
-        if (!undoFailed) await trips.finish(booking.id, result.type === 'Success' ? 'booked' : 'undone');
+        if (undoFailed) return result;
+        // As the job decides: a run that got past its point of no return is booked, even if a later step failed.
+        const booked = result.type === 'Success' || (await trips.isSaved(booking.id));
+        await trips.finish(booking.id, booked ? 'booked' : 'undone');
         return result;
     };
 
@@ -526,7 +534,7 @@ const makeBookings = ({ airline, payments, trips, pager, leaseMs = 10 * 60 * 100
 };
 ```
 
-A test runs each case the job exists for: a run a bug rejected after the save, a failed undo, a run still in progress, and a pass of the job that fails and is tried again:
+A test runs each case the job exists for: a run a bug rejected after the save, a failed undo, a run still in progress, a pass of the job that fails and is tried again, and a run that fails after the save:
 
 ```js
 // In-memory services and a clock, so the test sees what each call did, and when.
@@ -566,6 +574,12 @@ const { book, recoverBookings } = makeBookings({
         }
     },
     trips,
+    // bk_4's itinerary email fails.
+    mailer: {
+        send: async (id) => {
+            if (id === 'bk_4') throw new Error('Mail server down.');
+        }
+    },
     pager: { alert: async (message) => pages.push(message) },
     leaseMs: 60_000
 });
@@ -598,11 +612,17 @@ assert.equal(pages[1], 'Recovery could not undo booking bk_2; the next pass trie
 await recoverBookings(130_000);
 assert.deepEqual([held.has('bk_2'), charged.has('bk_2'), status.get('bk_2')], [false, false, 'undone']);
 assert.equal(status.get('bk_3'), 'started');
+
+// A step after the save fails, so the run fails. The booking got past its point of no return, so it is finished as
+// booked, with its seat and charge kept.
+const unsent = await book({ id: 'bk_4', flight: 'TK1', total: 500, passenger: 'Ada' });
+assert.equal(unsent.error.message, 'Mail server down.');
+assert.deepEqual([held.has('bk_4'), charged.has('bk_4'), status.get('bk_4')], [true, true, 'booked']);
 ```
 
 The same job undoes a booking a crash left started.
 
-The per-call `onUndoFailed` in `book` does two things: it keeps the booking started for the job, and it pages a person. Keep both. A flag only the job reads tells nobody, and a booking that keeps failing its undo needs a person.
+The per-call `onUndoFailed` in `book` does two things: it keeps the booking started for the job, and it pages a person. Page from one place. A per-call hook runs beside the ones wired at startup, so if a hook wired at startup already pages, as the one in [Undoing work when a flow fails](#undoing-work-when-a-flow-fails) does, keep only the flag here. Never drop both: a flag only the job reads tells nobody, and a booking that keeps failing its undo needs a person.
 
 ## Undoing what succeeded when a branch fails
 

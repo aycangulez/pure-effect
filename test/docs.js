@@ -949,12 +949,13 @@ describe('Documented sharp edges', function () {
         /** @type {Map<string, string>} */
         const status = new Map();
         let failNextRefund = false;
-        // The alert an application wires at startup, which the guide's per-call hook must not replace.
+        // A record an application keeps from a hook wired at startup, which the guide's per-call hook must not replace.
+        // It pages nobody, so the per-call hook's page is the only one, as the guide says to page from one place.
         /** @type {[string, string][]} */
-        const alerts = [];
+        const records = [];
         configureEffect({
             onUndoFailed: (failure, context) => {
-                alerts.push([context.bookingId, failure.name]);
+                records.push([context.bookingId, failure.name]);
             }
         });
         /** @type {string[]} */
@@ -986,6 +987,11 @@ describe('Documented sharp edges', function () {
                 isSaved: async (/** @type {string} */ id) => saved.has(id),
                 finish: async (/** @type {string} */ id, /** @type {string} */ to) => status.set(id, to),
                 findStarted: async () => [...status].filter(([, to]) => to === 'started').map(([id]) => id)
+            },
+            mailer: {
+                send: async (/** @type {string} */ id) => {
+                    if (id === 'bk_unsent') throw new Error('Mail server down.');
+                }
             }
         });
 
@@ -1007,9 +1013,17 @@ describe('Documented sharp edges', function () {
             [held.has('bk_timeout'), charged.has('bk_timeout'), status.get('bk_timeout')],
             [true, true, 'started']
         );
-        assert.deepEqual(alerts, [['bk_timeout', 'cmdRefundCard']]);
+        assert.deepEqual(records, [['bk_timeout', 'cmdRefundCard']]);
         // The guide's own per-call hook pages a person, so a copy of it reaches one without a startup hook.
         assert.deepEqual(pages, ['Undo cmdRefundCard failed for booking bk_timeout.']);
+
+        // A step that fails after the save leaves the booking booked and charged, not undone.
+        const unsent = await book({ id: 'bk_unsent', flight: 'TK1', total: 500, passenger: 'Ada' });
+        assert.equal(/** @type {any} */ (unsent).error.message, 'Mail server down.');
+        assert.deepEqual(
+            [held.has('bk_unsent'), charged.has('bk_unsent'), status.get('bk_unsent')],
+            [true, true, 'booked']
+        );
 
         // A crash after the charge and before the save leaves the seat held, the card charged and the booking started.
         status.set('bk_crash', 'started');
