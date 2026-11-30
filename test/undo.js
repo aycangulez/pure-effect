@@ -1347,8 +1347,7 @@ describe('Undo: replay', function () {
             cancelled: true,
             branch: 0,
             branches: 2,
-            settled: false,
-            deferred: ['0p1/0u/']
+            settled: false
         });
         t.log.length = 0;
         const replayed = watch();
@@ -1358,22 +1357,6 @@ describe('Undo: replay', function () {
         assert.deepEqual(replay.unreached, []);
         assert.deepEqual(replayed.log, live.log);
         assert.deepEqual(seen, [undefined, undefined], 'the undo again gets no failure');
-        assert.deepEqual(t.log, [], 'a replay runs no Command');
-    });
-    it('should follow the recorded decisions whatever a recorded deferred list holds', async () => {
-        const t = track();
-        /** @type {any[]} */ const seen = [];
-        const flow = () =>
-            Parallel([t.refuses('a'), Undo(afterCancel(t.log, 'b', true), (v, f) => (seen.push(f), t.ok('ub')))]);
-        const { result, trace } = await recordEffect(flow());
-        assert.deepEqual(decisionAt(trace, '0p').deferred, ['0p1/0u/']);
-        decisionAt(trace, '0p').deferred.push(42);
-        seen.length = 0;
-        t.log.length = 0;
-        const replay = await replayEffect(flow(), trace);
-        assert.deepEqual(replay.result, result);
-        assert.deepEqual(replay.unreached, []);
-        assert.deepEqual(seen, [undefined], "the undo starts in the run's rollback, as the decisions recorded");
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
     it('should replay a rollback a throw stopped partway', async () => {
@@ -1427,8 +1410,7 @@ describe('Undo: replay', function () {
             branch: 0,
             branches: 2,
             settled: false,
-            threw: true,
-            deferred: ['1p1/0u/']
+            threw: true
         });
         t.log.length = 0;
         const replayed = watch();
@@ -1845,10 +1827,10 @@ describe('Undo: replay', function () {
         assert.deepEqual(replayed.log, live.log, 'the replay runs ub where the changed flow does');
         assert.deepEqual(t.log, ['ub'], 'only the missing undo step runs, once');
     });
-    it('should cut the steps of an undo a cancelled branch never registered in production', async () => {
+    it('should refuse an undo a cancelled branch skipped in production, since its decision is a cut', async () => {
         const t = track();
-        // Production's cancellation skips the Undo after b, so ub never runs; the replay meets that Undo and
-        // registers ub, whose step the trace lacks.
+        // Production's cancellation skips the Undo after b, so ub never runs. The replay meets that Undo and registers
+        // ub, and each decision to start it falls past the cut, which reads as a refusal, so ub's step is never asked.
         const branch = effectPipe(
             () => afterCancel(t.log, 'b'),
             () => Undo(Success('x'), () => t.ok('ub')),
@@ -2191,6 +2173,8 @@ describe('Undo: replay', function () {
         const error = errorOf(replay.result);
         assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0s0' });
         assert.match(error.message, /start the undo at path '0u\/'/);
+        assert.match(error.message, /recorded without the recorder's onUndoStart/);
+        assert.doesNotMatch(error.message, /Answer it with/, 'a trace gets no advice meant for a Resolver');
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
     it("should decide live under onMissing: 'execute'", async () => {
@@ -2282,6 +2266,7 @@ describe('Undo: replay', function () {
         const stopped = await replayEffect(flow(), noDecisions);
         const error = errorOf(stopped.result);
         assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0p1/0p0/0s3' });
+        assert.match(error.message, /Answer it with \{ result: 'started' \} or \{ result: 'refused' \}/);
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
     it('edge 1, fixed: a replay that runs past a cancellation inside an Undo starts the undos production started', async () => {

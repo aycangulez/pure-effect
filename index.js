@@ -1456,11 +1456,9 @@ const cancelledBranch = () =>
  * means an enclosing Parallel did. Timing decides it, so it is recorded as the Parallel's own step for a replay to hand
  * back, and the count and `settled` let a replay see a branch added or removed and the option changed. `threw` says a
  * branch threw, which marked the scope, so a replay stops no generator flow there, as production did not once the
- * throw came. `deferred` lists the undos its branches were not allowed to start, by path, since a replay reproduces a
- * cancellation without aborting the scope, and an undo handed on runs later at the same path, so the trace cannot show
- * where it ran.
+ * throw came.
  * @typedef {{ cancelled: false, branches: number, settled?: boolean }
- *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true, deferred?: string[] }
+ *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true }
  * } ParallelDecision
  */
 
@@ -1498,12 +1496,11 @@ const asDecision = (value, branches) => {
     if (!isObject(value)) return undefined;
     if (value.cancelled === false) return { cancelled: false, branches };
     if (value.cancelled !== true) return undefined;
-    const { branch, deferred } = value;
+    const { branch } = value;
     if (branch !== null && !isBranchIndex(branch, branches)) return undefined;
     /** @type {ParallelDecision} */
     const decision = { cancelled: true, branch, branches };
     if (value.threw === true) decision.threw = true;
-    if (Array.isArray(deferred) && deferred.every(isString)) decision.deferred = [...deferred];
     return decision;
 };
 
@@ -1512,23 +1509,6 @@ const asDecision = (value, branches) => {
  * `resolveByPath` raises it, and `runCommand` and `runParallel` catch it and stop the branch there, as production did.
  */
 const replayCut = Symbol('pure-effect.replayCut');
-
-/**
- * The errors of the Failures a cut stopped a branch with, so an `Undo` whose step a cut stopped can tell that
- * production never ran it.
- * @type {WeakSet<object>}
- */
-const cutErrors = new WeakSet();
-
-/**
- * The Failure a branch stops with when a replay cuts it, as production's cancellation did.
- * @returns {FailureState}
- */
-const cutBranch = () => {
-    const stopped = cancelledBranch();
-    cutErrors.add(stopped.error);
-    return stopped;
-};
 
 /**
  * @param {string} path
@@ -1542,26 +1522,11 @@ const replayCutError = (path) =>
     );
 
 /**
- * Cancellation scopes a branch's throw aborted, and the scopes linked under them. `stopAt` stops no generator flow
- * under one, since the throw rejects the run.
+ * Cancellation scopes a branch's throw aborted, and the scopes linked under them. Under one, `stopAt` stops no
+ * generator flow and `mayStartUndo` starts no undo, since the throw rejects the run.
  * @type {WeakSet<AbortSignal>}
  */
 const thrownScopes = new WeakSet();
-
-/**
- * Cancellation scopes a branch of this execution aborted, by a throw or a failure, rather than a recorded
- * cancellation a replay reproduces, and the scopes linked under them. A replay's recorded set never lets an undo
- * start under one, since production never met that cancellation.
- * @type {WeakSet<AbortSignal>}
- */
-const cancelledHere = new WeakSet();
-
-/**
- * The undos a Parallel's branches were not allowed to start, by path, since a cancelled branch starts none. `live`
- * collects them as the run goes; `recorded` is a replay's set from its trace, which decides in its place unless the
- * replay's own throw or abort marked the scope.
- * @typedef {{ live: Set<string>, recorded: ReadonlySet<string> | undefined }} Deferral
- */
 
 /**
  * A cancellation scope for one Parallel, linked to the enclosing one so cancellation nests.
@@ -1572,7 +1537,6 @@ const linkedScope = (signal) => {
     const scope = new AbortController();
     const inheritThrow = () => {
         if (signal && thrownScopes.has(signal)) thrownScopes.add(scope.signal);
-        if (signal && cancelledHere.has(signal)) cancelledHere.add(scope.signal);
     };
     inheritThrow();
     const relay = () => {
@@ -1709,7 +1673,7 @@ const callAfter = (fn, ms) => {
  * hooks a step calls, resolved from the installed wiring and the call's own configuration. `noContext` and `unnamed` are
  * set only by `replayEffect`: they build the fault an `Ask` raises in a replay with no context, and the one a Command
  * with no name raises in any replay. `undoDecision`, set only by `replayEffect` too, answers each decision to start an
- * undo from the record. `deferrals` holds each Parallel's `Deferral`, keyed on its scope's signal.
+ * undo from the record.
  * @typedef {{
  *   context: any,
  *   fastRetry: boolean,
@@ -1720,8 +1684,7 @@ const callAfter = (fn, ms) => {
  *   onUndoFailed: UndoFailureListener | undefined,
  *   onUndoStart: UndoStartListener | undefined,
  *   undoDecision: UndoDecision | undefined,
- *   undoSteps: Map<string, UndoSteps>,
- *   deferrals: WeakMap<AbortSignal, Deferral>
+ *   undoSteps: Map<string, UndoSteps>
  * }} Runtime
  */
 
@@ -1776,8 +1739,7 @@ const interpret = async (
         onUndoFailed: resolved.onUndoFailed,
         onUndoStart: resolved.onUndoStart,
         undoDecision,
-        undoSteps: new Map(),
-        deferrals: new WeakMap()
+        undoSteps: new Map()
     };
     const onRun = resolved.onRun || defaultRunWrapper;
     const calls = trackCalls(async () => {
@@ -1860,25 +1822,13 @@ const ownRun = (eff) => {
 };
 
 /**
- * Whether a boundary under `signal` may start the undo at `entryPath`. A cancelled branch starts none, and neither
- * does one whose scope a throw marked, since the run is about to reject; the Parallel's `Deferral` notes each one
- * refused. A replay's recorded set decides in place of the signal, unless a throw or an abort of the replay's own
- * marked the scope (`cancelledHere`). Scopes are linked, so the innermost Parallel around the boundary holds the deferral, which
- * `settleBranches` registers.
+ * Whether a boundary under `signal` may start an undo, live. A cancelled branch starts none, and neither does one whose
+ * scope a throw marked, since the run is about to reject.
  *
- * @param {Runtime} runtime
  * @param {AbortSignal | undefined} signal
- * @param {string} entryPath
  * @returns {boolean}
  */
-const mayStartUndo = (runtime, signal, entryPath) => {
-    if (!signal) return true;
-    const deferral = runtime.deferrals.get(signal);
-    if (deferral?.recorded && !cancelledHere.has(signal)) return !deferral.recorded.has(entryPath);
-    if (!signal.aborted && !thrownScopes.has(signal)) return true;
-    deferral?.live.add(entryPath);
-    return false;
-};
+const mayStartUndo = (signal) => !signal || (!signal.aborted && !thrownScopes.has(signal));
 
 /**
  * How a replay decides whether a boundary starts an undo, from its record, given the decision's step, to which it
@@ -1901,7 +1851,7 @@ const mayStartUndo = (runtime, signal, entryPath) => {
  */
 const decideStart = (runtime, signal, entry, boundary) => {
     const path = `${entry.path.slice(0, -'u/'.length)}s${boundary.split('/').length - 1}`;
-    const live = mayStartUndo(runtime, signal, entry.path);
+    const live = mayStartUndo(signal);
     const started = runtime.undoDecision
         ? runtime.undoDecision({ name: 'Undo', type: 'UndoStart', path, branches: branchesOf(path) }, live)
         : live;
@@ -2177,7 +2127,7 @@ const runParallel = async (runtime, parallel, signal, stepPath, undos) => {
         // Parallel, and `stopSkipped` tells the flows built in its branches, as production's cancellation did.
         if (hasMark(e, replayCut)) {
             parallel.effects.forEach((branch) => stopSkipped(branch, cancelledBranch(), signal));
-            return cutBranch();
+            return cancelledBranch();
         }
         throw e;
     }
@@ -2261,7 +2211,7 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
     const reproducing = forced !== undefined && forced.cancelled;
     // Live, a throw cancels the others, and so does a failure unless `settled`. Reproducing, nothing does,
     // since the recording already says where each branch stops.
-    const { results, thrown, trigger, cancelled, deferral } = await settleBranches(
+    const { results, thrown, trigger, cancelled } = await settleBranches(
         runtime,
         effects,
         limit,
@@ -2294,15 +2244,13 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
               : { cancelled: false, branches, settled: isSettled };
     // A throw from any branch marked the scope, whichever branch cancelled the others first.
     if (thrown !== undefined && decision.cancelled) decision.threw = true;
-    // Only a cancelled scope refuses an undo, so only a cancelled decision has any to list.
-    if (decision.cancelled && deferral.live.size > 0) decision.deferred = [...deferral.live];
     return { results, decision, thrown };
 };
 
 /**
  * Runs every branch to completion, at most `limit` at once, under one cancellation scope linked to the
  * enclosing one. The first branch to settle in a way `cancelsOthers` accepts cancels the rest, and is the
- * trigger. The scope's `Deferral` is registered for `mayStartUndo`, and returned.
+ * trigger.
  *
  * @param {Runtime} runtime
  * @param {Effect[]} effects
@@ -2311,29 +2259,18 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
  * @param {string} branchPath
  * @param {(threw: boolean, result: SuccessState | FailureState | IoFaultState) => boolean} cancelsOthers
  * @param {Extract<ParallelDecision, { cancelled: true }> | undefined} reproduced - The recorded cancellation a replay
- *        reproduces: a recorded throw means no generator flow stops, and its `deferred` decides which undos start
+ *        reproduces: a recorded throw means no generator flow stops
  * @param {UndoEntry[][]} branchUndos - Each branch's undo list, in array order
  * @returns {Promise<{
  *   results: (SuccessState | FailureState | IoFaultState)[],
  *   thrown: { error: unknown } | undefined,
  *   trigger: number,
- *   cancelled: boolean,
- *   deferral: Deferral
+ *   cancelled: boolean
  * }>}
  */
 const settleBranches = async (runtime, effects, limit, signal, branchPath, cancelsOthers, reproduced, branchUndos) => {
     const { scope, unlink } = linkedScope(signal);
     if (reproduced?.threw) thrownScopes.add(scope.signal);
-    // Every refusal needs this scope aborted or thrown and comes before the Parallel settles, so a run that refused
-    // any recorded a cancelled decision, and a replay that reproduces one follows its list in place of the signal.
-    // Inside a scope a replay follows, a decision that is no cancellation refused nothing, so its list is empty.
-    const underReplay = signal !== undefined && runtime.deferrals.get(signal)?.recorded !== undefined;
-    /** @type {Deferral} */
-    const deferral = {
-        live: new Set(),
-        recorded: reproduced ? new Set(reproduced.deferred ?? []) : underReplay ? new Set() : undefined
-    };
-    runtime.deferrals.set(scope.signal, deferral);
     /** @type {(SuccessState | FailureState | IoFaultState)[]} */
     const results = new Array(effects.length);
     // Held rather than rethrown, so every branch still settles and no `limit` worker stops early.
@@ -2350,7 +2287,6 @@ const settleBranches = async (runtime, effects, limit, signal, branchPath, cance
         // Read-then-abort is atomic here, so exactly one branch is the trigger.
         if (cancelsOthers(thrown[i] !== undefined, results[i])) {
             if (!scope.signal.aborted) triggered[i] = true;
-            cancelledHere.add(scope.signal);
             if (thrown[i] !== undefined) thrownScopes.add(scope.signal);
             scope.abort();
         }
@@ -2369,8 +2305,7 @@ const settleBranches = async (runtime, effects, limit, signal, branchPath, cance
         // The first by array order, since every branch has settled by now.
         thrown: thrown.find(Boolean),
         trigger: triggered.indexOf(true),
-        cancelled: scope.signal.aborted,
-        deferral
+        cancelled: scope.signal.aborted
     };
 };
 
@@ -2472,7 +2407,7 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
         return Success(returned);
     } catch (e) {
         // A cut from `fromTrace`: production stopped this branch before this step.
-        if (hasMark(e, replayCut)) return cutBranch();
+        if (hasMark(e, replayCut)) return cancelledBranch();
         if (hasMark(e, harnessError)) throw e;
         // After the function succeeded, a throw is a bug in a hook, the lost result above included. From a hook that
         // never called `op` it is a fault, which is how replay reports a recorded error.
@@ -3947,12 +3882,16 @@ const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries })
  */
 const undecidedError = (step, describe, droppedEntries) => {
     const what = describe ? describe(step) : `The Resolver has no answer for 'Undo' at path '${step.path}'`;
-    const why =
-        droppedEntries > 0
-            ? `The trace dropped ${droppedEntries} entries under maxEntries, so the recorded run may have made this ` +
-              'decision and the recorder not kept it; record the flow with a higher maxEntries to replay past it.'
-            : "Answer it with { result: 'started' } or { result: 'refused' }, or pass onMissing: 'execute' to decide " +
-              'it as a live run would.';
+    const why = !describe
+        ? "Answer it with { result: 'started' } or { result: 'refused' }, or pass onMissing: 'execute' to decide it " +
+          'as a live run would.'
+        : droppedEntries > 0
+          ? `The trace dropped ${droppedEntries} entries under maxEntries, so the recorded run may have made this ` +
+            'decision and the recorder not kept it; record the flow with a higher maxEntries to replay past it.'
+          : "The trace holds no decision for it, as when the run was recorded without the recorder's onUndoStart. " +
+            'Where you wire a recorder by hand, install its onUndoStart beside onStep and onUndoFailed, as ' +
+            "recordEffect does, and record the flow again, or pass onMissing: 'execute' to decide it as a live run " +
+            'would.';
     return replayError(
         `${what}, the decision to start the undo at path '${undoOfDecision(String(step.path))}', which this replay ` +
             `would start. A replay starts an undo only where the recorded run started it. ${why}`,
