@@ -209,6 +209,29 @@ describe('pure-effect/testing', function () {
             assert.deepEqual(answer.asked(), expected, 'each call returns a fresh copy');
         });
 
+        it('should return the asked names in order from names(), as a fresh array', async function () {
+            const booking = effectPipe(
+                () =>
+                    Undo(Command(unreachable('holdSeat'), { name: 'holdSeat' }), () =>
+                        Command(unreachable('releaseSeat'), { name: 'releaseSeat' })
+                    ),
+                () => Command(unreachable('charge'), { name: 'charge' })
+            );
+            const answer = answers({
+                holdSeat: { result: 'seat' },
+                charge: { error: new Error('card declined') },
+                releaseSeat: { result: undefined }
+            });
+            await replayEffect(booking(undefined), answer);
+            const expected = answer.asked().map((s) => s.name);
+            assert.deepEqual(answer.names(), expected);
+            assert.deepEqual(expected, ['holdSeat', 'charge', 'releaseSeat'], 'the undo step is included');
+            const names = answer.names();
+            names.pop();
+            names[0] = 'changed';
+            assert.deepEqual(answer.names(), expected);
+        });
+
         it('should start an undo outside a Parallel by default, and leave the decision out of asked() and unused()', async function () {
             const booking = effectPipe(
                 () =>

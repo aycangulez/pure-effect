@@ -19,8 +19,8 @@ import { commandName } from './index.js';
 /**
  * The Resolver `answers` returns, which also reports the answers a replay never asked for, and lists every Command
  * it was asked about, in order, undo steps included. Inside a Parallel that order is the order steps finished in, so
- * check membership or paths there.
- * @typedef {Resolver & { unused: () => string[], asked: () => { name: string, path: string }[] }} AnswerResolver
+ * check membership or paths there. `names` gives just the names of `asked`, in its order.
+ * @typedef {Resolver & { unused: () => string[], asked: () => { name: string, path: string }[], names: () => string[] }} AnswerResolver
  */
 
 /**
@@ -207,5 +207,6 @@ export function answers(table) {
         });
     /** A fresh copy each time, so a test that changes what it got leaves the next call whole. */
     const asked = () => steps.map((step) => ({ ...step }));
-    return Object.assign(resolve, { unused, asked });
+    const names = () => steps.map((step) => step.name);
+    return Object.assign(resolve, { unused, asked, names });
 }

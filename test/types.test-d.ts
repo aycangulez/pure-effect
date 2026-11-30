@@ -1324,6 +1324,7 @@ expectType<Effect<any, 'DB_DOWN', unknown>>(returnsAny('a@b.c'));
 import type { GenValue } from '../index.js';
 // @ts-expect-error CheckedContext is not exported
 import type { CheckedContext } from '../index.js';
+import { answers } from '../testing.js';
 
 // Two steps whose types differ only in how much context they read: TypeScript merges such members of a generator's
 // yield type, and the flow must still require the wider context.
@@ -1442,3 +1443,6 @@ runEffect(Success(1), undefined, { onUndoStart: undefined });
 expectAssignable<UndoStartListener>((start: UndoStart) => void start.started);
 // @ts-expect-error a decision's path is a string, not the undo's step number
 const numberedStart: UndoStart = { path: 0, started: true };
+
+// names() gives the names asked() lists, as strings
+expectType<string[]>(answers({ a: { result: 1 } }).names());

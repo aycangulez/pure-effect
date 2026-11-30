@@ -73,7 +73,7 @@ export type Answer = ReplayOutcome | ReplayOutcome[] | ((step: ReplayStep) => Re
 /**
  * The Resolver `answers` returns, which also reports the answers a replay never asked for, and lists every Command
  * it was asked about, in order, undo steps included. Inside a Parallel that order is the order steps finished in, so
- * check membership or paths there.
+ * check membership or paths there. `names` gives just the names of `asked`, in its order.
  */
 export type AnswerResolver = Resolver & {
     unused: () => string[];
@@ -81,6 +81,7 @@ export type AnswerResolver = Resolver & {
         name: string;
         path: string;
     }[];
+    names: () => string[];
 };
 import type { Replay } from './index.js';
 import type { ReplayOutcome } from './index.js';
