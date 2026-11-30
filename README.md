@@ -611,6 +611,7 @@ const chargeCard = (booking) => {
 const bookSeat = (booking) => effectPipe(holdSeat, chargeCard)(booking);
 
 // A declined card releases the seat. Answers stand in for the airline and the gateway, as in Testing a whole flow.
+// A replay runs the rollback too, so a table for a run that fails answers the undo steps as well.
 const answer = answers({
     cmdHoldSeat: { result: { held: true } },
     cmdChargeCard: { error: Object.assign(new Error('Card declined.'), { code: 'card_declined' }) },
@@ -629,7 +630,7 @@ assert.deepEqual(
 Four things to get right:
 
 - **Make the undo safe when there is nothing to undo.** The undo also runs when its own step fails, since a call that timed out may have gone through. So release by ID, and refund by ID. The undo gets the step's `Failure` as its second argument, so it can skip a refund after a refusal that left nothing behind.
-- **Choose one `Undo` per step, or one around a unit.** One per step suits undos that do not depend on each other, such as releasing a seat and refunding a charge. When they do depend on each other, wrap the whole unit in one `Undo`, and make its undo a pipeline, which stops at its first `Failure`. Putting stock back into the source only once it has come out of the destination is such a unit.
+- **Choose one `Undo` per step, or one around a unit.** One per step suits undos that do not depend on each other, such as releasing a seat and refunding a charge. When they do depend on each other, wrap the whole unit in one `Undo`, and make its undo a pipeline, which stops at its first `Failure`. Putting stock back into the source only once it has come out of the destination is such a unit. Once a unit succeeds, its `Undo` drops the undos inside it, and only its own undo runs on a later failure, so that undo must put back everything in the unit.
 - **Protect work past the point of no return.** Once a booking is made, a later step such as publishing an event must not undo it. Wrap the work up to that point in `Final`, as below, so nothing after it can undo that work. If the caller must not see that later step fail either, give it an `onExhausted` that returns a `Success`.
 - **Report a failed undo to a person.** A failed undo is not in the run's result. Wire `onUndoFailed` once, at startup, to something that reaches a person, as the example does. A flag or a table nobody reads tells nobody.
 

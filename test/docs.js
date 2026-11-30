@@ -957,7 +957,10 @@ describe('Documented sharp edges', function () {
                 alerts.push([context.bookingId, failure.name]);
             }
         });
+        /** @type {string[]} */
+        const pages = [];
         const { book, recoverBookings } = makeBookings({
+            pager: { alert: async (/** @type {string} */ message) => pages.push(message) },
             airline: {
                 hold: async (/** @type {string} */ id) => held.add(id),
                 release: async (/** @type {string} */ id) => held.delete(id)
@@ -1004,6 +1007,8 @@ describe('Documented sharp edges', function () {
             [false, true, 'started']
         );
         assert.deepEqual(alerts, [['bk_timeout', 'cmdRefundCard']]);
+        // The guide's own per-call hook pages a person, so a copy of it reaches one without a startup hook.
+        assert.deepEqual(pages, ['Undo cmdRefundCard failed for booking bk_timeout.']);
 
         // A crash after the charge and before the save leaves the seat held, the card charged and the booking started.
         status.set('bk_crash', 'started');

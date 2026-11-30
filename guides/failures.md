@@ -206,7 +206,7 @@ const saveBooking = (booking) => {
 const bookTrip = (booking) => effectPipe(holdSeat, chargeCard, saveBooking)(booking);
 ```
 
-A test hands each Command its answer, as [Testing a whole flow](../README.md#testing-a-whole-flow) shows. Then `asked()` lists every Command the replay asked for, undo steps included:
+A test hands each Command its answer, as [Testing a whole flow](../README.md#testing-a-whole-flow) shows. Then `asked()` lists every Command the replay asked for, undo steps included. A replay runs the rollback too, with no I/O, so a table for a run that fails answers the undo steps as well. An undo step the table does not answer stops the replay at a `ReplayError`:
 
 ```js
 const booking = { id: 'bk_1', flight: 'TK1', total: 500 };
@@ -319,6 +319,26 @@ const bookAndPublish = (booking) => effectPipe(bookTripFinal, publishBooked)(boo
 
 const gaveUp = { retryExhausted: true, lastError: new Error('Broker unavailable.'), retries: 3 };
 assert.deepEqual(publishBooked(booking).options.onExhausted(gaveUp), Success({ booking, published: false }));
+```
+
+Test `Final` with a step after it that fails the run, and check that no undo step was asked for. A flow whose later steps cannot fail never exercises it, so a test that only runs the real flow leaves `Final` untested:
+
+```js
+const savedThenFailed = answers({
+    cmdHoldSeat: { result: { held: true } },
+    cmdChargeCard: { result: { charged: true } },
+    cmdSaveBooking: { result: { saved: true } }
+});
+const failAfterFinal = (booking) => effectPipe(bookTripFinal, () => Failure('a later step failed'))(booking);
+const failedLater = await replayEffect(failAfterFinal(booking), savedThenFailed, {
+    context: { bookingId: booking.id }
+});
+assert.deepEqual(failedLater.result, Failure('a later step failed'));
+// No refund and no release: the booking stands.
+assert.deepEqual(
+    savedThenFailed.asked().map((asked) => asked.name),
+    ['cmdHoldSeat', 'cmdChargeCard', 'cmdSaveBooking']
+);
 ```
 
 A bug in a step after the point of no return rejects the run. A rejected run undoes nothing, so the saved booking stands. The recovery job decides from the booking's own state.
@@ -439,7 +459,7 @@ Every undo is safe when there is nothing to undo, so the job need not know how f
 The flow and the job take their services, so a test can run them against fakes, as [Passing Runtime Context](../README.md#passing-runtime-context) shows:
 
 ```js
-const makeBookings = ({ airline, payments, trips }) => {
+const makeBookings = ({ airline, payments, trips, pager }) => {
     const releaseSeat = (bookingId) => {
         const cmdReleaseSeat = () => airline.release(bookingId);
         return Command(cmdReleaseSeat, () => Success(bookingId));
@@ -478,7 +498,7 @@ const makeBookings = ({ airline, payments, trips }) => {
     const bookTrip = (booking) => effectPipe(reserve, confirm)(booking);
 
     // Marks the booking started before the run, and finished only once nothing is left to undo. A run that rejects,
-    // or one in which an undo failed, leaves it started for the job.
+    // or one in which an undo failed, leaves it started for the job, and a failed undo pages a person too.
     const book = async (booking) => {
         await trips.start(booking.id);
         let undoFailed = false;
@@ -486,8 +506,9 @@ const makeBookings = ({ airline, payments, trips }) => {
             bookTrip(booking),
             { bookingId: booking.id },
             {
-                onUndoFailed: () => {
+                onUndoFailed: async (failure) => {
                     undoFailed = true;
+                    await pager.alert(`Undo ${failure.name} failed for booking ${booking.id}.`);
                 }
             }
         );
@@ -520,6 +541,7 @@ const held = new Set();
 const charged = new Set();
 const saved = new Set();
 const status = new Map();
+const pages = [];
 let failNextRefund = false;
 const { book, recoverBookings } = makeBookings({
     airline: { hold: async (id) => held.add(id), release: async (id) => held.delete(id) },
@@ -543,7 +565,8 @@ const { book, recoverBookings } = makeBookings({
         isSaved: async (id) => saved.has(id),
         finish: async (id, to) => status.set(id, to),
         findStarted: async () => [...status].filter(([, to]) => to === 'started').map(([id]) => id)
-    }
+    },
+    pager: { alert: async (message) => pages.push(message) }
 });
 
 // The bug rejects the run after the booking is saved, and the rejected run undoes nothing.
@@ -551,11 +574,12 @@ await assert.rejects(book({ id: 'bk_1', flight: 'TK1', total: 500 }), TypeError)
 assert.deepEqual([held.has('bk_1'), charged.has('bk_1'), status.get('bk_1')], [true, true, 'started']);
 
 // The charge times out, so the run fails and its undos run, but the refund fails: the card is still charged, the
-// seat is released, and the booking stays started. The alert wired at startup reports the failed refund too.
+// seat is released, the booking stays started, and a person is paged.
 failNextRefund = true;
 const timedOut = await book({ id: 'bk_2', flight: 'TK1', total: 500, passenger: 'Ada' });
 assert.equal(timedOut.error.code, 'ETIMEDOUT');
 assert.deepEqual([held.has('bk_2'), charged.has('bk_2'), status.get('bk_2')], [false, true, 'started']);
+assert.deepEqual(pages, ['Undo cmdRefundCard failed for booking bk_2.']);
 
 // The job finds both bookings. bk_1 was saved, so it is finished as booked, with its seat and charge kept. bk_2 was
 // not, so its card is refunded and it is marked undone.
@@ -566,7 +590,7 @@ assert.deepEqual([held.has('bk_2'), charged.has('bk_2'), status.get('bk_2')], [f
 
 In production, have `findStarted` return only bookings started longer ago than a run can take, so the job never undoes one still running. The same job undoes a booking a crash left started.
 
-The per-call `onUndoFailed` in `book` only notes that an undo failed. The hook wired at startup still alerts a person, since a booking that keeps failing its undo needs one.
+The per-call `onUndoFailed` in `book` does two things: it keeps the booking started for the job, and it pages a person. Keep both. A flag only the job reads tells nobody, and a booking that keeps failing its undo needs a person.
 
 ## Undoing what succeeded when a branch fails
 
