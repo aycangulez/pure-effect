@@ -232,3 +232,5 @@ const outputs = new Map(mySpans.map((span) => [span.attributes['effect.path'], s
 const resolve = (step) => (outputs.has(step.path) ? { result: outputs.get(step.path) } : undefined);
 await replayEffect(checkoutFlow(input), resolve);
 ```
+
+A flow that uses `Undo` also asks the resolver whether each undo started, since that depends on timing in a cancelled branch. The step is named `'Undo'`, its `type` is `'UndoStart'`, and the answer is `{ result: 'started' }` or `{ result: 'refused' }`. A span shows none of these, since a decision is not a step `onStep` sees, so keep each one from an `onUndoStart` listener, which gets `{ path, started }` as the run decides. A resolver that answers `undefined` for a decision stops the replay with a `ReplayError` wherever a live run would have started the undo. Exact rules: [`replayEffect`](../REFERENCE.md#replayeffecteffect-traceorresolver-options).

@@ -206,7 +206,7 @@ const saveBooking = (booking) => {
 const bookTrip = (booking) => effectPipe(holdSeat, chargeCard, saveBooking)(booking);
 ```
 
-A test hands each Command its answer, as [Testing a whole flow](../README.md#testing-a-whole-flow) shows. Then `asked()` lists every Command the replay asked for, undo steps included. A replay runs the rollback too, with no I/O, so a table for a run that fails answers the undo steps as well. An undo step the table does not answer stops the replay at a `ReplayError`:
+A test hands each Command its answer, as [Testing a whole flow](../README.md#testing-a-whole-flow) shows. Then `names()` lists the name of every Command the replay asked for, in order, undo steps included. A replay runs the rollback too, with no I/O, so a table for a run that fails answers the undo steps as well. An undo step the table does not answer stops the replay at a `ReplayError`:
 
 ```js
 const booking = { id: 'bk_1', flight: 'TK1', total: 500 };
@@ -222,13 +222,10 @@ const { result } = await replayEffect(bookTrip(booking), answer, { context: { bo
 assert.equal(result.error.message, 'Database unavailable.'); // the Failure goes on unchanged
 
 // The save failed, so the charge is refunded and then the seat released: latest first.
-assert.deepEqual(
-    answer.asked().map((asked) => asked.name),
-    ['cmdHoldSeat', 'cmdChargeCard', 'cmdSaveBooking', 'cmdRefundCard', 'cmdReleaseSeat']
-);
+assert.deepEqual(answer.names(), ['cmdHoldSeat', 'cmdChargeCard', 'cmdSaveBooking', 'cmdRefundCard', 'cmdReleaseSeat']);
 ```
 
-Inside a `Parallel`, `asked()` lists Commands in the order they finished. Check membership or paths there.
+Inside a `Parallel`, `names()` lists Commands in the order they finished. Check membership there, or the paths `asked()` lists. Whether a cancelled branch started an undo depends on timing, so a table for a run with a cancelled branch also answers `'Undo'` with `{ result: 'started' }` or `{ result: 'refused' }`; see [`pure-effect/testing`](../REFERENCE.md#pure-effecttesting).
 
 **An undo also runs when its own step fails.** The undo is set up before its step runs, since a call that timed out may have gone through. So write every undo to be safe when there is nothing to undo. An undo by ID is:
 
@@ -241,10 +238,7 @@ const timedOut = answers({
     cmdReleaseSeat: { result: { released: true } }
 });
 await replayEffect(bookTrip(booking), timedOut, { context: { bookingId: booking.id } });
-assert.deepEqual(
-    timedOut.asked().map((asked) => asked.name),
-    ['cmdHoldSeat', 'cmdChargeCard', 'cmdRefundCard', 'cmdReleaseSeat']
-);
+assert.deepEqual(timedOut.names(), ['cmdHoldSeat', 'cmdChargeCard', 'cmdRefundCard', 'cmdReleaseSeat']);
 ```
 
 **Undo by the flow's own ID, never by what the step returned.** The undo function gets the step's value as its first argument, but only when the step succeeded. After a timeout it is `undefined`, so `(charge) => refundCard(charge.chargeId)` throws. A throw from an undo is a bug: the run rejects with nothing else undone. So give each call an ID the flow has before the call, such as the booking's. Then the undo has it, whatever happened.
@@ -335,10 +329,7 @@ const failedLater = await replayEffect(failAfterFinal(booking), savedThenFailed,
 });
 assert.deepEqual(failedLater.result, Failure('a later step failed'));
 // No refund and no release: the booking stands.
-assert.deepEqual(
-    savedThenFailed.asked().map((asked) => asked.name),
-    ['cmdHoldSeat', 'cmdChargeCard', 'cmdSaveBooking']
-);
+assert.deepEqual(savedThenFailed.names(), ['cmdHoldSeat', 'cmdChargeCard', 'cmdSaveBooking']);
 ```
 
 A bug in a step after the point of no return rejects the run. A rejected run undoes nothing, so the saved booking stands. The recovery job decides from the booking's own state.

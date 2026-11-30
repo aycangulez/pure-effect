@@ -9,7 +9,7 @@
 - Read request values, such as the tenant, from any step with `Ask`, without passing them along
 - Built-in retry, plus parallel execution that cancels sibling branches on the first failure
 - OpenTelemetry-ready via lifecycle hooks, with a reference integration to copy
-- Zero dependencies, about 15 KB minified and gzipped
+- Zero dependencies, about 16 KB minified and gzipped
 - Works in JavaScript on Node 22 or later, and in TypeScript 5.1 or later (full generics, bundled `.d.ts`)
 
 ## Table of Contents
@@ -361,7 +361,7 @@ const answerByZone = answers({
 });
 ```
 
-`answers` returns an ordinary `Resolver`, so a test can also write one by hand: a function that gets each step, with its `name`, `path` and `branches`, and returns `{ result }`, `{ error }`, or `undefined`. A `Parallel` asks about its own decision too, under the name `'Parallel'`. A table leaves that name out, so the branches run as written.
+`answers` returns an ordinary `Resolver`, so a test can also write one by hand: a function that gets each step, with its `name`, `path` and `branches`, and returns `{ result }`, `{ error }`, or `undefined`. A `Parallel` asks about its own decision too, under the name `'Parallel'`. A table leaves that name out, so the branches run as written. A flow that undoes work asks whether each undo starts, under the name `'Undo'`, which a table may leave out outside every `Parallel`; [`pure-effect/testing`](REFERENCE.md#pure-effecttesting) says when to answer it.
 
 ## Rules for Writing a Flow
 
@@ -621,10 +621,7 @@ const booking = { id: 'bk_1', flight: 'TK1', total: 500 };
 // Pass the booking's ID in the context, so a report of a failed undo can say which booking it was.
 const { result } = await replayEffect(bookSeat(booking), answer, { context: { bookingId: booking.id } });
 assert.equal(result.error.code, 'card_declined');
-assert.deepEqual(
-    answer.asked().map((asked) => asked.name),
-    ['cmdHoldSeat', 'cmdChargeCard', 'cmdReleaseSeat']
-);
+assert.deepEqual(answer.names(), ['cmdHoldSeat', 'cmdChargeCard', 'cmdReleaseSeat']);
 ```
 
 Four things to get right:
@@ -655,10 +652,7 @@ const publishFails = answers({
 });
 await replayEffect(bookAndPublish(booking), publishFails, { context: { bookingId: booking.id } });
 // The publish failed, and the seat was not released.
-assert.deepEqual(
-    publishFails.asked().map((asked) => asked.name),
-    ['cmdHoldSeat', 'cmdChargeCard', 'cmdPublishBooked']
-);
+assert.deepEqual(publishFails.names(), ['cmdHoldSeat', 'cmdChargeCard', 'cmdPublishBooked']);
 ```
 
 [Undoing work when a flow fails](guides/failures.md#undoing-work-when-a-flow-fails) has the rest, including a recovery job. Exact rules: [`Undo`](REFERENCE.md#undoeffect-undo) and [`Final`](REFERENCE.md#finaleffect).
