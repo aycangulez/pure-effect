@@ -2160,7 +2160,7 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
         signal,
         branchPath,
         reproducing ? () => false : (threw, result) => threw || (!settled && result.type !== 'Success'),
-        forced,
+        reproducing ? forced : undefined,
         branchUndos
     );
     if (reproducing) {
@@ -2202,8 +2202,8 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
  * @param {AbortSignal | undefined} signal
  * @param {string} branchPath
  * @param {(threw: boolean, result: SuccessState | FailureState | IoFaultState) => boolean} cancelsOthers
- * @param {ParallelDecision | undefined} forced - The recorded decision a replay follows, if any: a recorded throw
- *        means no generator flow stops, and the decision decides which undos start
+ * @param {Extract<ParallelDecision, { cancelled: true }> | undefined} reproduced - The recorded cancellation a replay
+ *        reproduces: a recorded throw means no generator flow stops, and its `deferred` decides which undos start
  * @param {UndoEntry[][]} branchUndos - Each branch's undo list, in array order
  * @returns {Promise<{
  *   results: (SuccessState | FailureState | IoFaultState)[],
@@ -2213,17 +2213,17 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
  *   deferral: Deferral
  * }>}
  */
-const settleBranches = async (runtime, effects, limit, signal, branchPath, cancelsOthers, forced, branchUndos) => {
+const settleBranches = async (runtime, effects, limit, signal, branchPath, cancelsOthers, reproduced, branchUndos) => {
     const { scope, unlink } = linkedScope(signal);
-    if (forced?.cancelled && forced.threw) thrownScopes.add(scope.signal);
+    if (reproduced?.threw) thrownScopes.add(scope.signal);
     // Every refusal needs this scope aborted or thrown and comes before the Parallel settles, so a run that refused
-    // any recorded a cancelled decision. A replay follows the recorded decision's list in place of the signal, and a
-    // decision that is no cancellation refused nothing, so its list is empty. With no recorded decision, the signal
-    // decides.
+    // any recorded a cancelled decision, and a replay that reproduces one follows its list in place of the signal.
+    // Inside a scope a replay follows, a decision that is no cancellation refused nothing, so its list is empty.
+    const underReplay = signal !== undefined && runtime.deferrals.get(signal)?.recorded !== undefined;
     /** @type {Deferral} */
     const deferral = {
         live: new Set(),
-        recorded: forced === undefined ? undefined : new Set(forced.cancelled ? (forced.deferred ?? []) : [])
+        recorded: reproduced ? new Set(reproduced.deferred ?? []) : underReplay ? new Set() : undefined
     };
     runtime.deferrals.set(scope.signal, deferral);
     /** @type {(SuccessState | FailureState | IoFaultState)[]} */

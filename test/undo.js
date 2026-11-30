@@ -1188,45 +1188,6 @@ describe('Undo: replay', function () {
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
 
-    it('should follow the signal for a nested Parallel whose trace holds no decision, under a recorded throw', async () => {
-        const t = track();
-        // Branch 0 throws while the nested Parallel's step c waits, so production refuses the undos c's failure
-        // would start, and the run rejects with them unrun.
-        const thrower = Command(
-            async () => {
-                await new Promise((resolve) => setImmediate(resolve));
-                t.log.push('s');
-                return 's';
-            },
-            () => {
-                throw new Error('bug in a step');
-            },
-            { name: 's' }
-        );
-        const unit = effectPipe(
-            () => Undo(t.ok('b'), () => t.ok('ub')),
-            () => afterCancel(t.log, 'c', true)
-        );
-        const flow = () => Parallel([thrower, Parallel([afterCancel(t.log, 'x'), Undo(unit(null), () => t.ok('uu'))])]);
-        const rec = recorder();
-        await assert.rejects(runEffect(flow(), {}, { onStep: rec.onStep }), /bug in a step/);
-        const recorded = rec.toTrace();
-        assert.deepEqual(t.log, ['b', 's', 'x', 'c'], 'production ran neither undo');
-        // A decision with no `cancelled` is no decision, so the nested Parallel replays by timing.
-        const trace = {
-            ...recorded,
-            trace: recorded.trace.map((e) => (e.path === '0p1/0p' ? { ...e, result: {} } : e))
-        };
-        for (const onMissing of /** @type {const} */ (['throw', 'execute'])) {
-            t.log.length = 0;
-            const replayed = watch();
-            await assert.rejects(replayEffect(flow(), trace, { hooks: true, onMissing }), /bug in a step/);
-            replayed.remove();
-            assert.ok(!replayed.log.some((path) => path.includes('u/')), `no undo starts under '${onMissing}'`);
-            assert.deepEqual(t.log, [], `a replay under onMissing: '${onMissing}' runs no Command`);
-        }
-    });
-
     /**
      * Branch 1 fails, and its rollback starts an undo with undos of its own, whose last step lets branch 0 fail and
      * then ends with `last` once that has cancelled the branch.
@@ -1409,6 +1370,28 @@ describe('Undo: replay', function () {
             const error = errorOf(replay.result);
             assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path });
             assert.deepEqual(t.log, [], 'a replay runs no Command');
+        }
+    });
+    it('should start no undo when a replay of a changed flow throws beside it', async () => {
+        const t = track();
+        const unit = effectPipe(
+            () => t.ok('c1'),
+            () => t.ok('c2'),
+            () => t.ok('c3'),
+            () => t.ok('c4'),
+            () => t.ok('c5')
+        );
+        const flow = (/** @type {string} */ name) => Parallel([Undo(unit(null), () => t.ok('ub')), t.ok(name)]);
+        const { result, trace } = await recordEffect(flow('x'));
+        assert.deepEqual(result, Success(['c5', 'x']));
+        assert.ok(!t.log.includes('ub'), 'production never ran ub');
+        // The renamed Command throws a TimeParadox in its branch, which cancels the other while its Undo's step runs.
+        for (const onMissing of /** @type {const} */ (['throw', 'execute'])) {
+            t.log.length = 0;
+            const replay = await replayEffect(flow('y'), trace, { onMissing });
+            const error = errorOf(replay.result);
+            assert.deepEqual({ name: error.name, path: error.path }, { name: 'TimeParadox', path: '0p1/0' });
+            assert.deepEqual(t.log, [], `a replay under onMissing: '${onMissing}' runs no Command`);
         }
     });
     it('should cut the steps of an undo a cancelled branch never registered in production', async () => {
