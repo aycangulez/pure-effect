@@ -3,7 +3,7 @@
 // Contents. Each section is a `#region`, so an editor can fold it.
 //
 // 1. Types: the JSDoc shapes of the nodes a flow is made of.
-// 2. Building flows: the constructors, `Undo` among them; the checks, error messages and kinds of failure the later sections
+// 2. Building flows: the constructors, `Undo` and `Final` among them; the checks, error messages and kinds of failure the later sections
 //    share, `checkOptions` and `Retry`'s defaults among them; `effectPipe`, with the `chain` that joins its
 //    steps, the stop listeners and `restarts` `chain` keeps for generator flows, and the `flowInputs` it records
 //    for `onRun` and `recordEffect`; and `step` and `effectGen`, which build a flow from a generator function.
@@ -255,7 +255,7 @@ const Retry = (effect, options, ...extra) => {
 };
 
 /**
- * A step and the step that undoes it. For now it runs the step and passes its value on.
+ * A step and the step that undoes it: if the run ends in a Failure, at this step or after it, the undo runs.
  *
  * @param {Effect} effect - The step to run
  * @param {(value: any, failure: FailureState | undefined) => Effect} undo - Builds the step that undoes it
@@ -277,6 +277,30 @@ const Undo = (effect, undo, ...extra) => {
         );
     }
     return { type: 'Undo', effect, undo, next: (value) => Success(value) };
+};
+
+/** The undo of a unit `Final` makes final, which has nothing to put back. */
+const undoNothing = () => Success(null);
+
+/**
+ * Makes a unit final where it is used: if it fails, its own undos run, and once it has succeeded, nothing later in the
+ * run undoes it. It builds the node `Undo(effect, () => Success(null))` builds, so a walk and a trace see an `Undo`.
+ *
+ * @param {Effect} effect - The unit to make final
+ * @param {...any} extra - Refused, since nothing reads it
+ * @returns {UndoState}
+ */
+const Final = (effect, ...extra) => {
+    if (!isEffect(effect))
+        throw malformed(`Final expects the Effect to make final, got ${describeValue(effect)}.`, effect);
+    if (extra[0] != null) {
+        throw malformed(
+            `Final takes only the unit to make final, so its second argument, ${describeArgument(extra[0])}, would be ` +
+                'ignored. To undo the unit some other way, use Undo.',
+            extra[0]
+        );
+    }
+    return Undo(effect, undoNothing);
 };
 
 /**
@@ -4015,6 +4039,7 @@ export {
     Retry,
     Parallel,
     Undo,
+    Final,
     effectPipe,
     runEffect,
     configureEffect,

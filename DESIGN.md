@@ -937,6 +937,14 @@ Why version A was not chosen. Version A, the build the sixth round used, differe
 - **It reported failed undos through a reader, `undoFailures(result)`,** which kept the list in a `WeakMap` keyed on the result. A probe showed the list lost by a spread, by a JSON round trip, and by the README's own wrapper that rethrows the error, and `assert.deepEqual(result, Failure(...))` passed while a failed undo hid behind it. The critique added that a returned outcome can be a module constant, which would carry one run's failures into another. A hook is how the library already reports what a run did, is wired once rather than at every call site, and keeps the result's shape unchanged.
 - **It recorded a bug in an undo and went on.** B rejects the run at once, which is what every other bug does, and the undos left behind go to the same recovery job as the rest of a rejected run.
 
+### `Final` names the final-unit idiom
+
+The maintainer's choice, made in November 2026, after an eighth DX round. Until then a unit was made final where it is used with `Undo(unit, () => Success(null))`, taught in the failures guide. In that round three of the four agents who wrote undo jobs used the idiom, and called it a trick rather than an API; one was surprised that the wrapper's own undo runs when the unit fails.
+
+- **It is a name, not a node.** `Final(unit)` returns the node `Undo(unit, () => Success(null))` returns. A walk sees an `Undo`, a trace records one under the same paths, and replay, the part of the library with the most edge cases, learns nothing new. The `Undo` form keeps working, so no rule needs the name to be safe. A second name that safety depended on is why `Atomic` was dropped (see [Undo](#undo)).
+- **The helper rule holds.** A helper ships only when users would otherwise copy a library rule. Here they copied it: every final unit in the round was this exact idiom.
+- **Why this name.** The docs and the agents already said "make a unit final". `Commit` and `Atomic` promise a transaction, which `Undo` is not, and `Atomic` is the second name the critique's version needed. `Keep` was the runner-up, and says less about what is kept from what.
+
 ### Nested pipelines for dependent values are a TypeScript cost only
 
 In JavaScript a step can close over anything in scope. Threading the value is what keeps a typed pipeline checked.

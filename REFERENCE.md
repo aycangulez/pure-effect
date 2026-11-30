@@ -168,7 +168,7 @@ Returns `{ type: 'Undo', effect, undo, next }`: a step, and the step that undoes
 A boundary is a part of the flow that is undone as a whole when it ends in a `Failure`: the run, a `Retry` attempt, a `Parallel` branch, an `Undo`'s step, and each undo. A boundary that fails runs its undos as a run does, and one that succeeds hands them to the boundary around it.
 
 - A `Retry` attempt that fails runs its undos before the `Retry` decides, and the `Retry` decides on the error the attempt failed with, whatever its undos did.
-- An `Undo`'s step that succeeds drops the undos inside it and hands on its own undo in their place, so the unit is undone as a unit. One that fails runs the undos inside it, then its own. So `Undo(unit, () => Success(null))` makes a unit final once it has succeeded.
+- An `Undo`'s step that succeeds drops the undos inside it and hands on its own undo in their place, so the unit is undone as a unit. One that fails runs the undos inside it, then its own. So [`Final(unit)`](#finaleffect), which is `Undo(unit, () => Success(null))`, makes a unit final once it has succeeded.
 - An undo is a boundary of its own: if it fails, the undos it registered run; if it succeeds, they are dropped, never handed on.
 - In a `Parallel`, an `Undo` that fails inside a branch undoes its unit at once, in the branch. A branch that failed under `settled: true` is undone before `next`, branch by branch in array order. Every other branch, finished or cancelled, hands its undos on, in array order.
 - A cancelled branch starts no undo. An undo already running finishes, and the rest are handed on to the boundary around the `Parallel`. Once a branch has thrown, no further undo starts in that `Parallel`, since the run is about to reject.
@@ -186,6 +186,15 @@ A boundary is a part of the flow that is undone as a whole when it ends in a `Fa
 - An `Undo` takes a step number, as a `Retry` does. Its step runs under `<n>d/` and its undo under `<n>u/`: an `Undo` at step 2 records its step's Command at `2d/0` and its undo's at `2u/0`, and inside the second branch of a `Parallel` at step 0, at `0p1/2d/0` and `0p1/2u/0`. Nested, a step is at `0d/1d/0`; an undo's own `Undo` puts its step at `0u/0d/0`.
 - Wrapping a step in `Undo`, or removing one, changes the paths after it, so a trace recorded before the change stops at a `TimeParadox`.
 - A replay answers undo steps from the trace, and runs none live unless `onMissing` is `'execute'`. It hands an undo the error as the trace holds it, so decide in an undo on the error's fields, such as `code`, not on its class. A cancelled branch replays with the limits under [Replaying a cancelled `Parallel`](#replaying-a-cancelled-parallel).
+
+### `Final(effect)`
+
+Returns the node `Undo(effect, () => Success(null))` returns: `effect` made final where it is used. See [Undoing work when a flow fails](guides/failures.md#undoing-work-when-a-flow-fails).
+
+- If `effect` fails, its own undos run, as for any `Undo`'s step.
+- Once it has succeeded, its undos are dropped and an undo that does nothing stands in for them, so nothing later in the run undoes it.
+- A walk sees an `Undo` whose `undo` returns `Success(null)`, and a trace records it as one, under the same paths.
+- A second argument throws an `EffectTypeError`: to undo the unit some other way, use `Undo`.
 
 ## Building flows
 

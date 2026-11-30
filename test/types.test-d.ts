@@ -7,6 +7,7 @@ import {
     Retry,
     Parallel,
     Undo,
+    Final,
     effectPipe,
     runEffect,
     configureEffect,
@@ -1386,6 +1387,18 @@ expectType<{ tenant: string } & { db: string }>(null as unknown as EffectContext
 runEffect(undoReadingDb, { tenant: 't', db: 'conn' });
 // @ts-expect-error the undo reads a db, so the run's context needs one
 runEffect(Undo(holdSeatCmd, () => releaseInDb));
+
+// Final builds the node Undo(effect, () => Success(null)) builds, and reads as the unit it wraps.
+const finalNode = Final(holdSeatCmd);
+expectType<typeof finalNode>(Undo(holdSeatCmd, () => Success(null)));
+expectType<string>(null as unknown as EffectValue<typeof finalNode>);
+expectType<'gone'>(null as unknown as EffectError<typeof finalNode>);
+const finalReadingTenant = Final(Ask((ctx: { tenant: string }) => holdSeatCmd));
+runEffect(finalReadingTenant, { tenant: 't' });
+// @ts-expect-error the unit reads a tenant, so the run's context needs one
+runEffect(finalReadingTenant);
+// @ts-expect-error Final takes only the unit; an undo goes to Undo
+Final(holdSeatCmd, () => releaseSeatCmd);
 
 // onBeforeCommand is called with the step, so a kill switch reads step.undo without a check.
 const killSwitch: CommandInterceptor = (command, context, step) => {

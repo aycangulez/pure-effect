@@ -283,6 +283,14 @@ export declare function Undo<N extends AnyEffect, U extends AnyEffect>(
     undo: (value: EffectValue<N> | undefined, failure: FailureState<EffectError<N> | Error> | undefined) => U
 ): UndoState<EffectValue<N>, EffectError<N>, EffectContext<N> & EffectContext<U>, U>;
 
+/**
+ * Makes `effect` final where it is used: if it fails, its own undos run, and once it has succeeded, nothing later in the
+ * run undoes it. The same node as `Undo(effect, () => Success(null))`.
+ */
+export declare function Final<N extends AnyEffect>(
+    effect: N
+): UndoState<EffectValue<N>, EffectError<N>, EffectContext<N> & EffectContext<SuccessState<null>>, SuccessState<null>>;
+
 // `settled?: false | undefined` keeps a `settled` typed boolean from matching; `| []` infers tuples on TypeScript 5.1.
 // `N` defaults to an Effect rather than `never`, so a call no overload matches reports its options, not `next`.
 /**

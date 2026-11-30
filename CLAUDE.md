@@ -53,7 +53,7 @@ Mutation testing stays out of CI. Run it after changing `index.js`, `flight-reco
 
 ## Design rules
 
-Pure Effect is a zero-dependency effect system for JavaScript implementing the "Functional Core, Imperative Shell" pattern: business logic returns plain data instead of executing side effects, so it is tested without mocks, and a recorded run can be fed back through the interpreter with no I/O at all. Everything is in `index.js`, and `index.d.ts` declares it. The exports are `Success`, `Failure`, `Command`, `Ask`, `Retry`, `Parallel`, `Undo`, `effectPipe`, `effectGen`, `step`, `runEffect`, `configureEffect`, `commandName`, `recorder`, `recordEffect`, `replayEffect` and `timeTravel`; `effectPipe` composes steps through the internal `chain`.
+Pure Effect is a zero-dependency effect system for JavaScript implementing the "Functional Core, Imperative Shell" pattern: business logic returns plain data instead of executing side effects, so it is tested without mocks, and a recorded run can be fed back through the interpreter with no I/O at all. Everything is in `index.js`, and `index.d.ts` declares it. The exports are `Success`, `Failure`, `Command`, `Ask`, `Retry`, `Parallel`, `Undo`, `Final`, `effectPipe`, `effectGen`, `step`, `runEffect`, `configureEffect`, `commandName`, `recorder`, `recordEffect`, `replayEffect` and `timeTravel`; `effectPipe` composes steps through the internal `chain`.
 
 ### Failures and throws
 
@@ -86,6 +86,7 @@ Pure Effect is a zero-dependency effect system for JavaScript implementing the "
 
 - A boundary is undone as a whole when it ends in a `Failure`: the run, a `Retry` attempt, a `Parallel` branch, an `Undo`'s step and each undo. One that fails runs its undos latest first, each to its end (`rollback`). One that succeeds hands them on, except that an `Undo`'s step hands on only its own undo and an undo drops its own, and the run drops what reaches it.
 - An `Undo` registers its undo before its step runs, so an undo must be safe when there is nothing to undo.
+- `Final(unit)` builds the node `Undo(unit, () => Success(null))` builds, so walks, traces and replay see an `Undo`; it adds no node type.
 - A rejected run undoes nothing, and a throw from an undo's own code rejects at once.
 - A cancelled branch, or one under a thrown scope, starts no undo and hands it on (`mayStartUndo`); a replay follows the decision's `deferred`.
 - The core stays silent: a failed undo goes to `onUndoFailed`, which has no default, and never changes how the run ends.

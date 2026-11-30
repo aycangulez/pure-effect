@@ -167,7 +167,7 @@ In a generator flow, the body only puts them in order: `const booking = yield* s
 Here a trip holds a seat, charges the card and saves the booking. Each undo works from the booking's own ID:
 
 ```js
-import { Undo } from 'pure-effect';
+import { Undo, Final } from 'pure-effect';
 import { answers } from 'pure-effect/testing';
 
 // The airline releases a hold by booking ID, and releasing one it never made changes nothing.
@@ -288,10 +288,12 @@ assert.equal(commandName(moveStock(transfer).effect), 'cmdTakeFromSource');
 assert.equal(commandName(moveStock(transfer).undo(undefined, undefined)), 'cmdCancelPut');
 ```
 
-**Making a unit final where it is used.** A flow built from `Undo`s is undone by whatever its caller runs after it. Only the caller knows where the point of no return is. So the caller wraps the flow in an `Undo` whose undo does nothing: `Undo(bookTrip(booking), () => Success(null))`.
+**Making a unit final where it is used.** A flow built from `Undo`s is undone by whatever its caller runs after it. Only the caller knows where the point of no return is. So the caller wraps the flow in `Final`: `Final(bookTrip(booking))`.
 
 - If `bookTrip` fails, its own undos run.
-- Once it has succeeded, its undos are dropped, and the empty undo stands in for them. Nothing after it can undo the booking.
+- Once it has succeeded, its undos are dropped. Nothing after it can undo the booking.
+
+`Final(unit)` is `Undo(unit, () => Success(null))`, an `Undo` whose undo does nothing, so a walk and a trace see an `Undo`.
 
 **A step after the point of no return.** Some steps must not undo the rest when they fail, such as publishing an event once a booking is saved. Two facts shape them: `Retry` repeats everything inside it, and an undo is set off by anything after it. So write such a step one of two ways:
 
@@ -312,7 +314,7 @@ const publishBooked = (booking) => {
 };
 
 // Final once saved, so nothing after it can undo the trip.
-const bookTripFinal = (booking) => Undo(bookTrip(booking), () => Success(null));
+const bookTripFinal = (booking) => Final(bookTrip(booking));
 const bookAndPublish = (booking) => effectPipe(bookTripFinal, publishBooked)(booking);
 
 const gaveUp = { retryExhausted: true, lastError: new Error('Broker unavailable.'), retries: 3 };
@@ -469,7 +471,7 @@ const makeBookings = ({ airline, payments, trips }) => {
         return Command(cmdSaveBooking, () => Success(booking));
     };
     // Final once saved, so nothing after it can undo the trip.
-    const reserve = (booking) => Undo(effectPipe(holdSeat, chargeCard, saveBooking)(booking), () => Success(null));
+    const reserve = (booking) => Final(effectPipe(holdSeat, chargeCard, saveBooking)(booking));
     // A bug: a booking with no passenger name throws here, after the booking is saved.
     const confirm = (booking) =>
         Success({ bookingId: booking.id, greeting: `Have a good trip, ${booking.passenger.trim()}!` });

@@ -7,6 +7,7 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 ### Added
 
 - `Undo(effect, undo)` pairs a step with the step that undoes it: when the run ends in a `Failure`, its undos run, latest first, and the `Failure` is returned unchanged. A run that rejects undoes nothing, so undo those from a recovery job.
+- `Final(unit)` makes a unit final where it is used: if it fails, its own undos run, and once it has succeeded, nothing later in the run undoes it. It builds the same node as `Undo(unit, () => Success(null))`.
 - `onUndoFailed(failure, context)`, a hook for `configureEffect` and `runEffect`'s call configuration, is called once for each undo that ends in a `Failure`. The core logs nothing, so wire it to your logger or pager.
 - The flight recorder keeps a run in which an undo failed, stores the failures in the trace's `undoFailed`, and reports them through its `onUndoFailed` option, by default to `console.error` as `redact` left them. Pass `sample.undoFailed`, or a `keep` that reads its new fourth argument, to keep fewer such runs.
 - `recorder()` returns an `onUndoFailed` hook, which `recordEffect` installs, so a trace keeps the run's failed undos as `undoFailed`, passed through `redact` as errors. Install it beside `onStep` where you wire a recorder by hand.
