@@ -570,9 +570,12 @@ The function works out every wait, so `backoff` beside it throws. It is ordinary
 
 ## Undoing Work When a Flow Fails
 
-Two rules first. An undo runs when the run ends in a `Failure`, whatever step failed, not only its own. A run that rejects because of a bug undoes nothing; a recovery job does that, as it does after a crash.
+A flow that holds a seat and then fails to charge the card has to release the seat. Wrap the step in `Undo`, with the step that undoes it.
 
-A flow that holds a seat and then fails to charge has to release the seat. Wrap the step in `Undo`, with the step that undoes it. If the flow fails at that step or anywhere after it, the undo runs, and the caller still gets the original `Failure`. If the flow succeeds, nothing is undone.
+Two rules decide when an undo runs:
+
+- **Any later `Failure` sets it off.** If the run ends in a `Failure`, at this step or any step after it, the undo runs. The caller still gets the original `Failure`. If the run succeeds, nothing is undone.
+- **A bug sets off nothing.** A run that rejects because of a bug undoes nothing, and neither does a crash. A recovery job undoes those, with the same steps.
 
 ```js
 import { Undo } from 'pure-effect';
@@ -615,13 +618,14 @@ assert.deepEqual(
 );
 ```
 
-The undo also runs when its own step fails, since a call that timed out may have gone through, so write it to be safe when there is nothing to undo: release by ID, refund by ID. It gets the step's `Failure` as its second argument, to skip an undo after a refusal that left nothing behind.
+Four things to get right:
 
-When undos depend on each other, as putting stock back into the source only once it has come out of the destination, wrap the whole unit in one `Undo` and make its undo a pipeline, which stops at its first `Failure`. One `Undo` per step suits undos that are independent, as releasing a seat and refunding a charge are.
+- **Make the undo safe when there is nothing to undo.** The undo also runs when its own step fails, since a call that timed out may have gone through. So release by ID, and refund by ID. The undo gets the step's `Failure` as its second argument, so it can skip a refund after a refusal that left nothing behind.
+- **Choose one `Undo` per step, or one around a unit.** One per step suits undos that do not depend on each other, such as releasing a seat and refunding a charge. When they do depend on each other, wrap the whole unit in one `Undo`, and make its undo a pipeline, which stops at its first `Failure`. Putting stock back into the source only once it has come out of the destination is such a unit.
+- **Keep a step after the point of no return from failing.** Publishing an event once a booking is saved is such a step. If it fails the run, the booking is undone. Give it an `onExhausted` that returns a `Success`.
+- **Report a failed undo.** A failed undo is not in the run's result. Wire `onUndoFailed` once, at startup, to something that reaches a person.
 
-A step after the point of no return, such as publishing an event once a booking is saved, must not fail the run, or it undoes the booking: give it an `onExhausted` that returns a `Success`. A run that rejects because of a bug is not undone; neither is one a crash stopped. Undo those from a recovery job, with the same steps. Report a failed undo with `onUndoFailed`. [Undoing work when a flow fails](guides/failures.md#undoing-work-when-a-flow-fails) has the rest.
-
-Exact rules: [`Undo`](REFERENCE.md#undoeffect-undo).
+[Undoing work when a flow fails](guides/failures.md#undoing-work-when-a-flow-fails) has the rest, including a recovery job. Exact rules: [`Undo`](REFERENCE.md#undoeffect-undo).
 
 ## Running Effects in Parallel
 

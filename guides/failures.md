@@ -157,9 +157,12 @@ In a generator flow, the body only puts them in order: `const booking = yield* s
 
 ## Undoing work when a flow fails
 
-Two rules first. An undo runs when the run ends in a `Failure`, whatever step failed, not only its own. A run that rejects because of a bug undoes nothing; a recovery job does that, as it does after a crash, and [A recovery job for runs that rejected](#a-recovery-job-for-runs-that-rejected) shows one.
+`Undo(step, undo)` pairs a step with the step that undoes it. Two rules decide when the undo runs:
 
-`Undo(step, undo)` pairs a step with the step that undoes it. If the run ends in a `Failure`, at that step or anywhere after it, the undos run, latest first, and the caller still gets the original `Failure`. If the run succeeds, nothing is undone. It is not a catch: the run ends as it would have without it.
+- **Any later `Failure` sets it off.** If the run ends in a `Failure`, at that step or any step after it, the undos run, latest first. The caller still gets the original `Failure`. If the run succeeds, nothing is undone.
+- **A bug sets off nothing.** A run that rejects because of a bug undoes nothing, and neither does a crash. A recovery job undoes those; [A recovery job for runs that rejected](#a-recovery-job-for-runs-that-rejected) shows one.
+
+`Undo` is not a catch: the run ends as it would have without it.
 
 Here a trip holds a seat, charges the card and saves the booking. Each undo works from the booking's own ID:
 
@@ -203,7 +206,7 @@ const saveBooking = (booking) => {
 const bookTrip = (booking) => effectPipe(holdSeat, chargeCard, saveBooking)(booking);
 ```
 
-A test hands each Command its answer, as [Testing a whole flow](../README.md#testing-a-whole-flow) shows, and `asked()` lists every Command the replay asked for, undo steps included:
+A test hands each Command its answer, as [Testing a whole flow](../README.md#testing-a-whole-flow) shows. Then `asked()` lists every Command the replay asked for, undo steps included:
 
 ```js
 const booking = { id: 'bk_1', flight: 'TK1', total: 500 };
@@ -225,9 +228,9 @@ assert.deepEqual(
 );
 ```
 
-Inside a `Parallel`, `asked()` lists Commands in the order they finished, so check membership or paths there.
+Inside a `Parallel`, `asked()` lists Commands in the order they finished. Check membership or paths there.
 
-**An undo also runs when its own step fails.** It is set up before its step runs, since a call that timed out may have gone through. So write every undo to be safe when there is nothing to undo, as an undo by ID is:
+**An undo also runs when its own step fails.** The undo is set up before its step runs, since a call that timed out may have gone through. So write every undo to be safe when there is nothing to undo. An undo by ID is:
 
 ```js
 // The charge timed out, but the gateway may have charged the card, so the refund runs too.
@@ -244,9 +247,14 @@ assert.deepEqual(
 );
 ```
 
-**Undo by the flow's own ID, never by what the step returned.** The undo function gets the step's value as its first argument, but only when the step succeeded; after a timeout it is `undefined`. So `(charge) => refundCard(charge.chargeId)` throws there, and a throw from an undo is a bug: the run rejects with nothing else undone. Give each call an ID the flow has before the call, such as the booking's, so the undo has it whatever happened.
+**Undo by the flow's own ID, never by what the step returned.** The undo function gets the step's value as its first argument, but only when the step succeeded. After a timeout it is `undefined`, so `(charge) => refundCard(charge.chargeId)` throws. A throw from an undo is a bug: the run rejects with nothing else undone. So give each call an ID the flow has before the call, such as the booking's. Then the undo has it, whatever happened.
 
-**One `Undo` per step, or one around the unit.** One `Undo` per step suits undos that are independent, as releasing a seat and refunding a charge are: each runs whatever the other did. When undos depend on each other, wrap the whole unit in one `Undo` and make its undo a pipeline, which stops at its first `Failure`. Moving stock is one: it goes back into the source only once it has come back out of the destination, or it is in both places.
+**One `Undo` per step, or one around the unit.** Choose by whether the undos depend on each other:
+
+- **They do not:** use one `Undo` per step. Releasing a seat and refunding a charge are like this: each runs whatever the other did.
+- **They do:** wrap the whole unit in one `Undo`, and make its undo a pipeline, which stops at its first `Failure`.
+
+Moving stock is a unit like this. The stock goes back into the source only once it has come back out of the destination. Otherwise it ends up in both places.
 
 ```js
 const takeFromSource = (transfer) => {
@@ -280,9 +288,15 @@ assert.equal(commandName(moveStock(transfer).effect), 'cmdTakeFromSource');
 assert.equal(commandName(moveStock(transfer).undo(undefined, undefined)), 'cmdCancelPut');
 ```
 
-**Making a unit final where it is used.** A flow built from `Undo`s is undone by whatever its caller runs after it, and only the caller knows where the point of no return is. So the caller wraps it in an `Undo` whose undo does nothing: `Undo(bookTrip(booking), () => Success(null))`. If `bookTrip` fails, its own undos run. Once it has succeeded, its undos are dropped and the empty undo stands in for them, so nothing after it undoes the booking.
+**Making a unit final where it is used.** A flow built from `Undo`s is undone by whatever its caller runs after it. Only the caller knows where the point of no return is. So the caller wraps the flow in an `Undo` whose undo does nothing: `Undo(bookTrip(booking), () => Success(null))`.
 
-**A step after the point of no return.** `Retry` repeats what is inside it, and an undo is set off by what comes after it. So a step whose failure must not undo the rest, such as publishing an event once a booking is saved, is written one of two ways. Either it cannot fail the run: its `Retry` has an `onExhausted` that returns a `Success`, and the flow returns whether it worked. Or it runs in a second `runEffect`, once the first has succeeded, when the caller must see it fail.
+- If `bookTrip` fails, its own undos run.
+- Once it has succeeded, its undos are dropped, and the empty undo stands in for them. Nothing after it can undo the booking.
+
+**A step after the point of no return.** Some steps must not undo the rest when they fail, such as publishing an event once a booking is saved. Two facts shape them: `Retry` repeats everything inside it, and an undo is set off by anything after it. So write such a step one of two ways:
+
+- **It cannot fail the run.** Its `Retry` has an `onExhausted` that returns a `Success`, and the flow returns whether it worked.
+- **It runs in a second `runEffect`,** once the first has succeeded. Use this when the caller must see it fail.
 
 ```js
 const publishBooked = (booking) => {
@@ -305,9 +319,11 @@ const gaveUp = { retryExhausted: true, lastError: new Error('Broker unavailable.
 assert.deepEqual(publishBooked(booking).options.onExhausted(gaveUp), Success({ booking, published: false }));
 ```
 
-A bug in a step after the point of no return rejects the run, and a rejected run undoes nothing, so the saved booking stands. The recovery job decides from the booking's own state.
+A bug in a step after the point of no return rejects the run. A rejected run undoes nothing, so the saved booking stands. The recovery job decides from the booking's own state.
 
-**How the step failed.** The undo function's second argument, `failure`, is the step's `Failure`, as a run's result would hold it, or `undefined` when the step succeeded or never finished. Use it to skip an undo after a refusal that left nothing behind, such as a declined card, and undo after anything else, since a timeout may have charged the card. Where the declined card's code sits depends on how the step gave up. After a `Retry` gave up, `failure.error` is `{ retryExhausted, lastError, retries }`, so the code is `failure.error.lastError.code`:
+**How the step failed.** The undo function's second argument, `failure`, is the step's `Failure`, as a run's result would hold it. It is `undefined` when the step succeeded or never finished. Use it to skip an undo after a refusal that left nothing behind, such as a declined card. Undo after anything else, since a timeout may have charged the card.
+
+Where the declined card's code sits depends on how the step gave up. After a `Retry` gave up, `failure.error` is `{ retryExhausted, lastError, retries }`, so the code is `failure.error.lastError.code`:
 
 ```js
 const chargeWithRetry = (booking) => {
@@ -350,9 +366,11 @@ const timeout = { retryExhausted: true, lastError: { code: 'ETIMEDOUT' }, retrie
 assert.equal(commandName(chargeWithRetry(booking).undo(undefined, Failure(timeout))), 'cmdRefundCard');
 ```
 
-Decide on the error's fields, such as `code`, not on its class: a replay hands the undo, as it hands `retryIf`, the error as the trace holds it, which is no longer an instance of that class.
+Decide on the error's fields, such as `code`, not on its class. A replay hands the undo the error as the trace holds it, as it does for `retryIf`, and that is no longer an instance of the class.
 
-**Nothing to undo is a success.** A refund API that answers 404 when no charge was made has nothing to put back, so that answer is a success for the undo; otherwise every declined card reports a failed undo. An undo is an ordinary flow, so it decides what its own failure means: a `Retry` in it tries again, `retryIf` gives up on the 404, and `onExhausted` turns the 404 into a `Success`:
+**Nothing to undo is a success.** A refund API that answers 404 when no charge was made has nothing to put back. So for the undo, that answer is a success. Otherwise every declined card reports a failed undo.
+
+An undo is an ordinary flow, so it decides what its own failure means. Here a `Retry` tries again, `retryIf` gives up on the 404, and `onExhausted` turns the 404 into a `Success`:
 
 ```js
 // The gateway answers 404 when there is no charge to refund: nothing was left in place.
@@ -369,11 +387,13 @@ const noCharge = { retryExhausted: true, lastError: { status: 404 }, retries: 0 
 assert.deepEqual(refundCard('bk_1').options.onExhausted(noCharge), Success(null));
 ```
 
-An `onExhausted` that returns a `Success` after filing a task for a manual refund counts that failure as handled too, and nothing is reported.
+An `onExhausted` can also file a task for a manual refund and then return a `Success`. That counts the failure as handled too, and nothing is reported.
 
-**Wrapping a step in `Undo` changes its trace.** An `Undo` takes a step number, as a `Retry` does, and its step and its undo each record under paths of their own. So the paths after it change, and a trace recorded before the change stops at a `TimeParadox`; record it again. See [paths](../REFERENCE.md#paths).
+**Wrapping a step in `Undo` changes its trace.** An `Undo` takes a step number, as a `Retry` does. Its step and its undo each record under paths of their own. So the paths after it change, and a trace recorded before the change stops at a `TimeParadox`. Record it again. See [paths](../REFERENCE.md#paths).
 
-**Reporting a failed undo.** An undo that ends in a `Failure` is not in the result: the other undos still run, and the run ends as it would have. It is reported to an `onUndoFailed` hook, which has no default. A failed undo means something was left in place, such as a charge with no booking, so wire the hook once, at startup, to whatever reaches a person, as well as to a record the recovery job reads. A table of failed undos nobody reads tells nobody.
+**Reporting a failed undo.** An undo that ends in a `Failure` is not in the result. The other undos still run, and the run ends as it would have. The failure goes to an `onUndoFailed` hook instead, which has no default.
+
+A failed undo means something was left in place, such as a charge with no booking. So wire the hook once, at startup, to two things: whatever reaches a person, and a record the recovery job reads. A table of failed undos nobody reads tells nobody.
 
 ```js
 // Once, at startup. Every run passes its booking's ID in the context, so the alert says which booking.
@@ -386,15 +406,32 @@ configureEffect({
 });
 ```
 
-It is called as each undo fails, even in a `Retry` attempt the next attempt recovered from. A throw from it rejects the run, as a bug in any hook does. The flight recorder keeps every run with a failed undo, and reports it to its own `onUndoFailed`, by default `console.error`; see [Recording in Production](recording.md#recording-in-production). A hook that vetoes Commands can let an undo through; see [Hooks](hooks.md#hooks).
+A few more details about the hook:
 
-**What else to know.** A `Retry` attempt that fails undoes its own work before the `Retry` tries again. A branch of a settled `Parallel` that fails is undone before `next`, since the flow goes on. A cancelled branch starts no undo, and hands its undos on to be run outside the `Parallel`. What is inside an `Undo` is the tree it wraps, a Command's `next` included, as with `Retry`: `Undo(Command(cmdHoldSeat, (seat) => holdRoom(seat)), undo)` puts the room inside the seat's unit, so once the unit succeeds only the seat's undo runs. Continue in a later step instead. And it is not a transaction: other requests see a hold before it is released, and nothing survives a crash.
+- It is called as each undo fails, even in a `Retry` attempt that the next attempt recovered from.
+- A throw from it rejects the run, as a bug in any hook does.
+- The flight recorder keeps every run with a failed undo, and reports it to its own `onUndoFailed`, by default `console.error`; see [Recording in Production](recording.md#recording-in-production).
+- A hook that vetoes Commands can let an undo through; see [Hooks](hooks.md#hooks).
+
+**What else to know.**
+
+- A `Retry` attempt that fails undoes its own work before the `Retry` tries again.
+- A branch of a settled `Parallel` that fails is undone before `next`, since the flow goes on.
+- A cancelled branch starts no undo. It hands its undos on, to be run outside the `Parallel`.
+- What is inside an `Undo` is the tree it wraps, a Command's `next` included, as with `Retry`. So `Undo(Command(cmdHoldSeat, (seat) => holdRoom(seat)), undo)` puts the room inside the seat's unit, and once the unit succeeds, only the seat's undo runs. Continue in a later step instead.
+- It is not a transaction. Other requests see a hold before it is released, and nothing survives a crash.
 
 Exact rules: [`Undo`](../REFERENCE.md#undoeffect-undo).
 
 ### A recovery job for runs that rejected
 
-A run that rejects undoes nothing more: a bug in a step or in an undo stops the rollback where it is, as a crash does. So an application with undos needs a recovery job. The code that calls `runEffect` records the item as started, and marks it when the run ends. An item still started later was left by a run that rejected, crashed, or had an undo fail. The job finds it, runs the same undo steps, and marks it. Every undo is safe when there is nothing to undo, so the job need not know how far the run got.
+A run that rejects undoes nothing more: a bug in a step or in an undo stops the rollback where it is, as a crash does. So an application with undos needs a recovery job. It works like this:
+
+1. The code that calls `runEffect` records the item as started.
+2. When the run ends, it marks the item finished, unless an undo failed.
+3. An item still started later was left by a run that rejected, crashed, or had an undo fail. The job finds it, runs the same undo steps, and marks it.
+
+Every undo is safe when there is nothing to undo, so the job need not know how far the run got.
 
 The flow and the job take their services, so a test can run them against fakes, as [Passing Runtime Context](../README.md#passing-runtime-context) shows:
 
@@ -508,7 +545,9 @@ assert.deepEqual([held.has('bk_1'), charged.has('bk_1'), status.get('bk_1')], [f
 assert.deepEqual([held.has('bk_2'), charged.has('bk_2'), status.get('bk_2')], [false, false, 'undone']);
 ```
 
-In production, have `findStarted` return only bookings started longer ago than a run can take, so the job never undoes one still running. The same job undoes a booking a crash left started. The per-call `onUndoFailed` in `book` only notes that an undo failed; the hook wired at startup still alerts a person, since a booking that keeps failing its undo needs one.
+In production, have `findStarted` return only bookings started longer ago than a run can take, so the job never undoes one still running. The same job undoes a booking a crash left started.
+
+The per-call `onUndoFailed` in `book` only notes that an undo failed. The hook wired at startup still alerts a person, since a booking that keeps failing its undo needs one.
 
 ## Undoing what succeeded when a branch fails
 
