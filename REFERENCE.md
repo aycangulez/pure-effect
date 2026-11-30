@@ -524,7 +524,7 @@ A value is copied into the form JSON stores when it is recorded, and again each 
 | `undefined` in an array             | `null`                                              |
 | an error returned inside a result   | its own fields, such as `code`, without its message |
 
-A trace keeps each decision to start or refuse an undo as an entry, `{ command: 'Undo', path, result: 'started' | 'refused' }`, which a replay follows. It holds none of your values, so `redact` never sees it, and it counts toward `maxEntries`. A run that succeeds records none.
+A trace keeps each decision to start or refuse an undo as an entry, `{ command: 'Undo', path, result: 'started' | 'refused' }`, which a replay follows. It holds none of your values, so `redact` never sees it, and it counts toward `maxEntries`. A decision is recorded wherever a boundary rolls back, so a run that rolls back nothing records none, and a run that ends in a `Success` records one for each `Retry` attempt or settled branch that rolled back.
 
 A trace also keeps the run's failed undos, when there were any, as `undoFailed`: a list of `{ name, path, error }`, each error copied and passed through `redact`, or marked `unrecorded` in place of `error` when it could not be. It is data for whoever reads the trace, and a replay ignores it.
 
