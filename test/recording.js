@@ -2890,4 +2890,24 @@ describe('pure-effect/flight-recorder: undo decisions', function () {
         assert.deepEqual(unreached, []);
         assert.equal(io, 0);
     });
+
+    it('should leave a run alone when its onUndoStart is called outside a recorded run', async function () {
+        // Installed without its onRun, the listener finds no run to keep the decision for.
+        const { onUndoStart } = recordingHooks({ onWarning: () => {} });
+        configureEffect({ onUndoStart });
+        /** @type {string[]} */
+        const ran = [];
+        const ok = (/** @type {string} */ name) => Command(async () => (ran.push(name), name), undefined, { name });
+        const flow = effectPipe(
+            () => Undo(ok('a'), () => ok('ua')),
+            () =>
+                Command(
+                    async () => 'b',
+                    () => Failure('b refused'),
+                    { name: 'b' }
+                )
+        );
+        assert.deepEqual(await runEffect(flow(null)), Failure('b refused'));
+        assert.deepEqual(ran, ['a', 'ua'], 'the undo started as it would with no listener');
+    });
 });

@@ -260,6 +260,25 @@ describe('pure-effect/testing', function () {
             assert.deepEqual(answer.unused(), []);
         });
 
+        it("should answer an undo's start outside a Parallel from the table when it names 'Undo'", async function () {
+            const booking = effectPipe(
+                () =>
+                    Undo(Command(unreachable('holdSeat'), { name: 'holdSeat' }), () =>
+                        Command(unreachable('releaseSeat'), { name: 'releaseSeat' })
+                    ),
+                () => Command(unreachable('charge'), { name: 'charge' })
+            );
+            const answer = answers({
+                holdSeat: { result: 'seat-1' },
+                charge: { error: new Error('card declined') },
+                Undo: { result: 'refused' }
+            });
+            const { result } = await replayEffect(booking(undefined), answer);
+            assert.equal(errorOf(result).message, 'card declined');
+            assert.deepEqual(answer.names(), ['holdSeat', 'charge'], 'the table refused the undo, so it never ran');
+            assert.deepEqual(answer.unused(), []);
+        });
+
         it("should give an undo's start inside a Parallel no default, so a table names 'Undo' there", async function () {
             // Branch 0 fails first and cancels branch 1, whose Undo then fails, so the branch refuses ub and the run
             // starts it.

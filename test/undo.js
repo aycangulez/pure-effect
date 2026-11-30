@@ -1234,6 +1234,41 @@ describe('Undo: start decisions', function () {
         );
         assert.deepEqual(t.log, ['a', 'b'], 'the undo did not start');
     });
+    it('should reject the run when an onUndoStart listener returns a thenable that is not a promise', async () => {
+        const t = track();
+        const thenable = /** @type {any} */ (() => ({ then() {} }));
+        await assert.rejects(
+            runEffect(failsAfterUnit(t)(null), {}, { onUndoStart: thenable }),
+            (/** @type {any} */ e) => e instanceof TypeError && /onUndoStart.*must be synchronous/.test(e.message)
+        );
+        assert.deepEqual(t.log, ['a', 'b'], 'the undo did not start');
+    });
+    it('should leave no unhandled rejection when an async onUndoStart listener fails', async () => {
+        const t = track();
+        /** @type {unknown[]} */
+        const unhandled = [];
+        const onUnhandled = (/** @type {unknown} */ reason) => void unhandled.push(reason);
+        process.on('unhandledRejection', onUnhandled);
+        try {
+            await assert.rejects(
+                runEffect(
+                    failsAfterUnit(t)(null),
+                    {},
+                    {
+                        onUndoStart: async () => {
+                            throw new Error('log write failed');
+                        }
+                    }
+                ),
+                (/** @type {any} */ e) => e instanceof TypeError && /must be synchronous/.test(e.message)
+            );
+            await new Promise((resolve) => setImmediate(resolve));
+        } finally {
+            process.off('unhandledRejection', onUnhandled);
+        }
+        assert.deepEqual(unhandled, [], "the listener's rejection is handled, since the run reports it");
+        assert.deepEqual(t.log, ['a', 'b'], 'the undo did not start');
+    });
     it('should reject the run when an onUndoStart listener throws, with the undo unstarted', async () => {
         const t = track();
         await assert.rejects(
@@ -2129,6 +2164,28 @@ describe('Undo: replay', function () {
             assert.deepEqual(t.log, [], `a replay under onMissing: '${onMissing}' runs no Command`);
         }
     });
+    it('should refuse a trace recorded without onUndoStart at the first undo it holds, however deep', async () => {
+        const t = track();
+        // The inner undo runs at 0d/0u/, in the outer Undo's step, before the outer undo at 0u/.
+        const flow = () =>
+            Undo(
+                effectPipe(
+                    () => Undo(t.ok('a'), () => t.ok('ua')),
+                    () => t.refuses('b')
+                )(null),
+                () => t.ok('uo')
+            );
+        const rec = recorder();
+        await runEffect(flow(), {}, { onStep: rec.onStep });
+        const trace = rec.toTrace();
+        assert.deepEqual(undoStepsOf(trace), ['ua@0d/0u/0', 'uo@0u/0']);
+        t.log.length = 0;
+        await assert.rejects(
+            replayEffect(flow(), trace),
+            (/** @type {any} */ e) => e.name === 'ReplayError' && e.path === '0d/0u/'
+        );
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
     it('should start no undo where a decision the trace lacks would refuse live', async () => {
         const t = track();
         /** @type {any[]} */ const seen = [];
@@ -2184,6 +2241,36 @@ describe('Undo: replay', function () {
         assert.deepEqual(replay.result, result);
         assert.deepEqual(replay.unreached, []);
         assert.deepEqual(t.log, ['ua'], 'the undo starts, as a live run would, and only its step runs');
+    });
+    it('should name maxEntries where a capped trace dropped the decision', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.refuses('c')
+        );
+        const { trace } = await recordEffect(flow(null), { maxEntries: 2 });
+        assert.equal(trace.dropped, 2, 'the decision and the undo step came after the cap');
+        t.log.length = 0;
+        const replay = await replayEffect(flow(null), trace);
+        const error = errorOf(replay.result);
+        assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0s0' });
+        assert.match(error.message, /dropped 2 entries under maxEntries/);
+        assert.doesNotMatch(error.message, /onUndoStart/, 'the recorder was wired in full');
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+    it('should reject the replay with what a Resolver throws when asked about a decision', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.refuses('c')
+        );
+        /** @type {import('../index.js').Resolver} */
+        const resolver = (step) => {
+            if (step.type === 'UndoStart') throw new Error('storage unreachable');
+            return { result: step.name };
+        };
+        await assert.rejects(replayEffect(flow(null), resolver), /storage unreachable/);
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
     it("should refuse a recorded decision that is neither 'started' nor 'refused'", async () => {
         const t = track();
