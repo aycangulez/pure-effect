@@ -2160,7 +2160,7 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
         signal,
         branchPath,
         reproducing ? () => false : (threw, result) => threw || (!settled && result.type !== 'Success'),
-        reproducing ? forced : undefined,
+        forced,
         branchUndos
     );
     if (reproducing) {
@@ -2202,8 +2202,8 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
  * @param {AbortSignal | undefined} signal
  * @param {string} branchPath
  * @param {(threw: boolean, result: SuccessState | FailureState | IoFaultState) => boolean} cancelsOthers
- * @param {Extract<ParallelDecision, { cancelled: true }> | undefined} reproduced - The recorded cancellation a replay
- *        reproduces: a recorded throw means no generator flow stops, and its `deferred` decides which undos start
+ * @param {ParallelDecision | undefined} forced - The recorded decision a replay follows, if any: a recorded throw
+ *        means no generator flow stops, and the decision decides which undos start
  * @param {UndoEntry[][]} branchUndos - Each branch's undo list, in array order
  * @returns {Promise<{
  *   results: (SuccessState | FailureState | IoFaultState)[],
@@ -2213,17 +2213,17 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
  *   deferral: Deferral
  * }>}
  */
-const settleBranches = async (runtime, effects, limit, signal, branchPath, cancelsOthers, reproduced, branchUndos) => {
+const settleBranches = async (runtime, effects, limit, signal, branchPath, cancelsOthers, forced, branchUndos) => {
     const { scope, unlink } = linkedScope(signal);
-    if (reproduced?.threw) thrownScopes.add(scope.signal);
+    if (forced?.cancelled && forced.threw) thrownScopes.add(scope.signal);
     // Every refusal needs this scope aborted or thrown and comes before the Parallel settles, so a run that refused
-    // any recorded a cancelled decision, and a replay that reproduces one follows its list in place of the signal.
-    // Inside a scope a replay follows, a decision that is no cancellation refused nothing, so its list is empty.
-    const underReplay = signal !== undefined && runtime.deferrals.get(signal)?.recorded !== undefined;
+    // any recorded a cancelled decision. A replay follows the recorded decision's list in place of the signal, and a
+    // decision that is no cancellation refused nothing, so its list is empty. With no recorded decision, the signal
+    // decides.
     /** @type {Deferral} */
     const deferral = {
         live: new Set(),
-        recorded: reproduced ? new Set(reproduced.deferred ?? []) : underReplay ? new Set() : undefined
+        recorded: forced === undefined ? undefined : new Set(forced.cancelled ? (forced.deferred ?? []) : [])
     };
     runtime.deferrals.set(scope.signal, deferral);
     /** @type {(SuccessState | FailureState | IoFaultState)[]} */
@@ -3298,8 +3298,9 @@ const firstStepIn = (entries, at, kind) => {
 /**
  * Whether a step lies in a branch a recorded decision cancelled: any branch but the trigger, or every branch of a
  * Parallel cancelled from outside. Production stopped there, so the step throws a cut, which `runCommand` or
- * `runParallel` catches to stop the branch. An undo inside that branch is no cut: production runs an undo it starts
- * with no signal, and starts none it refused, so its steps are answered or missing like any other.
+ * `runParallel` catches to stop the branch. An undo inside that branch that production started, which the trace
+ * shows as a recorded step under its `<n>u/` segment, is no cut: production runs a started undo to its end with no
+ * signal, so its steps are answered or missing like any other. An undo with no recorded step stays a cut.
  * @param {PathIndex} recorded
  * @param {string | undefined} stepPath
  * @returns {boolean}
@@ -3309,7 +3310,10 @@ const stoppedInProduction = (recorded, stepPath) =>
     recorded.cancellations.some((e) => {
         const at = /** @type {string} */ (e.path);
         const branch = stepPath.startsWith(at) ? /^(\d+)\//.exec(stepPath.slice(at.length)) : null;
-        if (branch === null || insideUndo(stepPath.slice(at.length))) return false;
+        if (branch === null) return false;
+        const undoAt = /^(?:.*?\/)?\d+u\//.exec(stepPath.slice(at.length));
+        const started = undoAt !== null && recorded.entries.some((r) => r.path?.startsWith(at + undoAt[0]));
+        if (started) return false;
         return e.result.branch === null || Number(branch[1]) !== e.result.branch;
     });
 

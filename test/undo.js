@@ -1188,6 +1188,45 @@ describe('Undo: replay', function () {
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
 
+    it('should follow the signal for a nested Parallel whose trace holds no decision, under a recorded throw', async () => {
+        const t = track();
+        // Branch 0 throws while the nested Parallel's step c waits, so production refuses the undos c's failure
+        // would start, and the run rejects with them unrun.
+        const thrower = Command(
+            async () => {
+                await new Promise((resolve) => setImmediate(resolve));
+                t.log.push('s');
+                return 's';
+            },
+            () => {
+                throw new Error('bug in a step');
+            },
+            { name: 's' }
+        );
+        const unit = effectPipe(
+            () => Undo(t.ok('b'), () => t.ok('ub')),
+            () => afterCancel(t.log, 'c', true)
+        );
+        const flow = () => Parallel([thrower, Parallel([afterCancel(t.log, 'x'), Undo(unit(null), () => t.ok('uu'))])]);
+        const rec = recorder();
+        await assert.rejects(runEffect(flow(), {}, { onStep: rec.onStep }), /bug in a step/);
+        const recorded = rec.toTrace();
+        assert.deepEqual(t.log, ['b', 's', 'x', 'c'], 'production ran neither undo');
+        // A decision with no `cancelled` is no decision, so the nested Parallel replays by timing.
+        const trace = {
+            ...recorded,
+            trace: recorded.trace.map((e) => (e.path === '0p1/0p' ? { ...e, result: {} } : e))
+        };
+        for (const onMissing of /** @type {const} */ (['throw', 'execute'])) {
+            t.log.length = 0;
+            const replayed = watch();
+            await assert.rejects(replayEffect(flow(), trace, { hooks: true, onMissing }), /bug in a step/);
+            replayed.remove();
+            assert.ok(!replayed.log.some((path) => path.includes('u/')), `no undo starts under '${onMissing}'`);
+            assert.deepEqual(t.log, [], `a replay under onMissing: '${onMissing}' runs no Command`);
+        }
+    });
+
     /**
      * Branch 1 fails, and its rollback starts an undo with undos of its own, whose last step lets branch 0 fail and
      * then ends with `last` once that has cancelled the branch.
@@ -1317,6 +1356,81 @@ describe('Undo: replay', function () {
         const error = errorOf(replay.result);
         assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0p1/0u/1' });
         assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
+    it('should stop a replay whose undo, deeper in a cancelled branch, gained a step', async () => {
+        const t = track();
+        const recorded = () => t.ok('ub');
+        const changed = effectPipe(
+            () => t.ok('ub'),
+            () => t.ok('ub2')
+        );
+        // Each shape puts the Undo somewhere other than the branch's second segment: inside a Retry, and tenth in a
+        // pipeline.
+        const shapes = {
+            '0p1/0r0/0u/1': (/** @type {any} */ unit) => Retry(unit),
+            '0p1/10u/1': (/** @type {any} */ unit) =>
+                /** @type {any} */ (effectPipe)(
+                    ...Array.from({ length: 10 }, (_, i) => () => t.ok(`s${i}`)),
+                    () => unit
+                )(null)
+        };
+        for (const [path, shape] of Object.entries(shapes)) {
+            const flow = (/** @type {() => any} */ undo) => {
+                const reached = gate();
+                const a = Command(
+                    async () => {
+                        await reached.opened;
+                        t.log.push('a');
+                        return 'a';
+                    },
+                    () => Failure('a refused'),
+                    { name: 'a' }
+                );
+                const b = Command(
+                    async (/** @type {AbortSignal | undefined} */ signal) => {
+                        reached.open();
+                        await cancelled(signal);
+                        t.log.push('b');
+                        return 'b';
+                    },
+                    { name: 'b' }
+                );
+                return Parallel([a, shape(Undo(b, () => undo()))]);
+            };
+            t.log.length = 0;
+            const { result, trace } = await recordEffect(flow(recorded));
+            assert.deepEqual(result, Failure('a refused'));
+            assert.ok(t.log.includes('ub'), "the cancelled branch's undo ran in the run's rollback");
+            t.log.length = 0;
+            const replay = await replayEffect(
+                flow(() => changed(null)),
+                trace
+            );
+            const error = errorOf(replay.result);
+            assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path });
+            assert.deepEqual(t.log, [], 'a replay runs no Command');
+        }
+    });
+    it('should cut the steps of an undo a cancelled branch never registered in production', async () => {
+        const t = track();
+        // Production's cancellation skips the Undo after b, so ub never runs; the replay meets that Undo and
+        // registers ub, whose step the trace lacks.
+        const branch = effectPipe(
+            () => afterCancel(t.log, 'b'),
+            () => Undo(Success('x'), () => t.ok('ub')),
+            () => t.ok('c')
+        );
+        const flow = () => Parallel([t.refuses('a'), branch(null)]);
+        const { result, trace } = await recordEffect(flow());
+        assert.deepEqual(result, Failure('a refused'));
+        assert.deepEqual(t.log, ['a', 'b'], 'production never ran ub');
+        for (const onMissing of /** @type {const} */ (['throw', 'execute'])) {
+            t.log.length = 0;
+            const replay = await replayEffect(flow(), trace, { onMissing });
+            assert.deepEqual(replay.result, result, `under onMissing: '${onMissing}'`);
+            assert.deepEqual(replay.unreached, []);
+            assert.deepEqual(t.log, [], `a replay under onMissing: '${onMissing}' runs no Command`);
+        }
     });
     it('should cut a step in a branch that a Parallel inside an undo cancelled', async () => {
         const t = track();
