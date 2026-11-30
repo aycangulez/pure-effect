@@ -4,9 +4,11 @@
 // The two must do the same thing, and every generator body must close as the README says. Timing comes from chains of
 // setImmediate calls, so a run is the same every time and a failure reproduces from its seed:
 // FUZZ_SEED=<seed> FUZZ_N=1 npx mocha test/fuzz.js. FUZZ_SCALE multiplies the number of flows; CI's fuzz job sets it.
+// FUZZ_ALL=1 runs every seed and lists each failing one with its problems, rather than stopping at the first.
 // A Retry's wait of 0 ms takes setImmediate too (`callAfter` in index.js), and the two must stay in one queue: with
 // the hops on timers, the pipeline run and the generator run of one flow order their Commands differently.
-// The undo mode builds Undo nodes into the flows and holds every run to the undo laws, read from what an onStep saw.
+// The undo mode builds Undo nodes into the flows and holds every run to the undo laws, read from what an onStep saw,
+// and every replay to the undo steps its run recorded.
 
 import { strict as assert } from 'assert';
 import { isDeepStrictEqual, inspect } from 'node:util';
@@ -65,6 +67,7 @@ import {
 const scale = Number(process.env.FUZZ_SCALE ?? 1);
 const onlySeed = process.env.FUZZ_SEED === undefined ? undefined : Number(process.env.FUZZ_SEED);
 const onlyCount = process.env.FUZZ_N === undefined ? undefined : Number(process.env.FUZZ_N);
+const listAll = process.env.FUZZ_ALL === '1';
 
 /**
  * A small seeded generator, so a seed always builds the same flow.
@@ -99,16 +102,14 @@ const randomSpec = (rand, mode) => {
         return { kind: 'cmd', id, outcomes, ticks, honors: rand() < 0.4, veto: mode.veto && rand() < 0.08 };
     };
     /** @returns {Spec} */
-    const leaf = (inPar = false) => {
+    const leaf = () => {
         const r = rand();
         const id = nextId++;
         if (r < 0.7) return command(id);
         // A replay finds where a cancelled branch stopped only by its Commands, so it carries a body past an Ask, or
         // a Retry or Parallel with no Command in it, where production stopped it (Documented sharp edges). The mode that
-        // holds a replay of a crash to its recording makes every leaf a Command. So does the undo mode inside a
-        // Parallel: carried past where its branch stopped, an Undo's step can succeed, or an Undo with no Command in
-        // its step can register its undo, where production skipped it, and the replay undoes different steps.
-        if ((mode.harness && mode.unsafe) || (mode.undo && inPar)) {
+        // holds a replay of a crash to its recording makes every leaf a Command.
+        if (mode.harness && mode.unsafe) {
             const outcome = r >= 0.8 && r < 0.87 ? 'fail' : 'ok';
             return { kind: 'cmd', id, outcomes: [outcome], ticks: [0], honors: false, veto: false };
         }
@@ -120,44 +121,42 @@ const randomSpec = (rand, mode) => {
      * An Undo around a random step, whose undo fails now and then, by a throw or a returned Failure.
      * @returns {Spec}
      */
-    const undoNode = (/** @type {number} */ depth, /** @type {boolean} */ inPar) => {
+    const undoNode = (/** @type {number} */ depth) => {
         const id = nextId++;
         const outcomes = Array.from({ length: int(1, 3) }, () => {
             const x = rand();
             return x < 0.15 ? 'throw' : x < 0.23 ? 'fail' : 'ok';
         });
-        return { kind: 'undo', id, child: node(depth + 1, inPar), outcomes };
+        return { kind: 'undo', id, child: node(depth + 1), outcomes };
     };
     /**
      * A Retry around a pipeline with an Undo in it and a step after it, so a later failure in an attempt sets the undo
      * off before the next attempt. A broken attempt rollback once showed only at ten times the default scale.
      * @returns {Spec}
      */
-    const retryAroundUndo = (/** @type {number} */ depth, /** @type {boolean} */ inPar) => {
+    const retryAroundUndo = (/** @type {number} */ depth) => {
         const id = nextId++;
         const n = int(2, 3);
         const at = int(0, n - 2);
-        const children = Array.from({ length: n }, (_, i) =>
-            i === at ? undoNode(depth + 2, inPar) : node(depth + 2, inPar)
-        );
+        const children = Array.from({ length: n }, (_, i) => (i === at ? undoNode(depth + 2) : node(depth + 2)));
         /** @type {Spec} */
         const pipeline = { kind: 'seq', id: nextId++, children, useGen: false, ending: 'vals', body: 'rethrow' };
-        const fallback = rand() < 0.4 ? node(depth + 1, inPar) : null;
+        const fallback = rand() < 0.4 ? node(depth + 1) : null;
         return { kind: 'retry', id, child: pipeline, retries: int(1, 3), fallback, marked: true };
     };
     /** @returns {Spec} */
-    const node = (/** @type {number} */ depth, inPar = false) => {
+    const node = (/** @type {number} */ depth) => {
         // Drawn only in this mode, so the other modes keep the flows their seeds always built.
         if (mode.undo && depth < 5) {
             const u = rand();
-            if (u < 0.12) return retryAroundUndo(depth, inPar);
-            if (u < 0.4) return undoNode(depth, inPar);
+            if (u < 0.12) return retryAroundUndo(depth);
+            if (u < 0.4) return undoNode(depth);
         }
-        if (depth >= 4 || rand() < 0.25 + depth * 0.1) return leaf(inPar);
+        if (depth >= 4 || rand() < 0.25 + depth * 0.1) return leaf();
         const id = nextId++;
         const r = rand();
         if (r < 0.45) {
-            const children = Array.from({ length: int(1, 4) }, () => node(depth + 1, inPar));
+            const children = Array.from({ length: int(1, 4) }, () => node(depth + 1));
             const end = rand();
             /** @type {'vals' | 'returnLast' | 'retFail'} */
             let ending = end < 0.15 ? 'returnLast' : end < 0.22 ? 'retFail' : 'vals';
@@ -181,11 +180,11 @@ const randomSpec = (rand, mode) => {
             return { kind: 'seq', id, children, useGen, ending, body, cleanup };
         }
         if (r < 0.7) {
-            const child = node(depth + 1, inPar);
-            const fallback = rand() < 0.4 ? node(depth + 1, inPar) : null;
+            const child = node(depth + 1);
+            const fallback = rand() < 0.4 ? node(depth + 1) : null;
             return { kind: 'retry', id, child, retries: int(1, 3), fallback, ...(mode.undo && { marked: true }) };
         }
-        const children = Array.from({ length: int(1, 4) }, () => node(depth + 1, true));
+        const children = Array.from({ length: int(1, 4) }, () => node(depth + 1));
         const settled = rand() < 0.35;
         const limit = rand() < 0.35 ? int(1, 3) : undefined;
         return { kind: 'par', id, children, settled, limit, ...(mode.undo && settled && { marked: true }) };
@@ -859,8 +858,49 @@ const checkUndoLaws = (log, outcome, label, problems) => {
     }
 };
 
+/** Whether a path is inside an undo: an Undo's undo runs its Commands under `<n>u/`. */
+const inUndo = (/** @type {string | undefined} */ path) => /(^|\/)\d+u\//.test(path ?? '');
+
 /**
- * Builds and runs `count` flows from consecutive seeds, and fails with the first seed's problems.
+ * Replays a trace and checks it asks for the undo Commands the run recorded, no more and no fewer. An outer onStep
+ * layer notes each undo Command the replay asks for, cut or not, so a replay that starts an undo the run did not, or
+ * skips one the run started, is caught even where a cut hides it from the outcome and from `unreached`.
+ * @param {any} trace - The trace, as JSON gives it back
+ * @param {() => Promise<unknown>} replay - Replays it under `hooks: true`, so the layer sees each step
+ * @param {string[]} problems
+ */
+const sameUndoSteps = async (trace, replay, problems) => {
+    /** @type {string[]} */
+    const asked = [];
+    const remove = configureEffect({
+        onStep: async (name, type, op, path) => {
+            if (type === 'Command' && inUndo(path)) asked.push(`${name}@${path}`);
+            return await op();
+        }
+    });
+    try {
+        await replay();
+    } catch {
+        // The caller checks how a replay of this trace ends; this check reads only what it asked for.
+    } finally {
+        remove();
+    }
+    // A decision about an undo is not a Command; the recorded undo Commands are every other entry inside an undo.
+    const recorded = trace.trace
+        .filter((/** @type {any} */ e) => e.command !== 'Undo' && inUndo(e.path))
+        .map((/** @type {any} */ e) => `${e.command}@${e.path}`)
+        .sort();
+    asked.sort();
+    if (!isDeepStrictEqual(recorded, asked)) {
+        problems.push(
+            `the replay asked for other undo steps:\n  recorded ${recorded.join(' ')}\n  replayed ${asked.join(' ')}`
+        );
+    }
+};
+
+/**
+ * Builds and runs `count` flows from consecutive seeds, and fails with the first seed's problems, or with every
+ * failing seed's under FUZZ_ALL.
  * @param {{ name: string, firstSeed: number, count: number, harness?: boolean, veto?: boolean, replay?: boolean,
  *   unsafe?: boolean, undo?: boolean }} options
  */
@@ -888,6 +928,8 @@ const fuzz = async ({
         onlySeed !== undefined
             ? [onlySeed]
             : Array.from({ length: onlyCount ?? count * scale }, (_, i) => firstSeed + i);
+    /** @type {string[]} */
+    const failing = [];
     for (const seed of seeds) {
         const spec = randomSpec(seeded(seed), { harness, veto, unsafe, undo });
         const pipeLog = newLog(undo);
@@ -937,9 +979,8 @@ const fuzz = async ({
             const replayLog = newLog();
             // Recorded without the veto, which leaves no trace entry to replay.
             const recorded = await recordEffect(buildGen(spec, newLog()), { context });
-            const replayed = await settle(() =>
-                replayEffect(buildGen(spec, replayLog), JSON.parse(JSON.stringify(recorded.trace)))
-            );
+            const traceJson = () => JSON.parse(JSON.stringify(recorded.trace));
+            const replayed = await settle(() => replayEffect(buildGen(spec, replayLog), traceJson()));
             if (replayed.err) problems.push(`the replay rejected: ${replayed.err.message}`);
             else {
                 if (!isDeepStrictEqual(normalOutcome(recorded.result), normalOutcome(replayed.ok.result))) {
@@ -951,6 +992,14 @@ const fuzz = async ({
                 }
                 if (replayLog.calls.length) problems.push(`the replay made I/O: ${replayLog.calls.join(' ')}`);
                 checkBodies(replayLog, 'replay', problems);
+            }
+            if (undo) {
+                const json = traceJson();
+                await sameUndoSteps(
+                    json,
+                    () => replayEffect(buildGen(spec, newLog()), json, { hooks: true }),
+                    problems
+                );
             }
         }
         if (harness && realBug) {
@@ -967,9 +1016,8 @@ const fuzz = async ({
             const recordedBug = /^Hv/.test(recordedRun.err?.message ?? '');
             if (recordedBug && !caughtIn(recordedLog, 'cleanup')) {
                 const replayLog = newLog();
-                const again = await settle(() =>
-                    replayEffect(buildGen(spec, replayLog), JSON.parse(JSON.stringify(trace.toTrace({ context }))))
-                );
+                const traceJson = () => JSON.parse(JSON.stringify(trace.toTrace({ context })));
+                const again = await settle(() => replayEffect(buildGen(spec, replayLog), traceJson()));
                 if (again.err?.message !== recordedRun.err.message) {
                     const events = (/** @type {RunLog} */ log) => log.events.map((e) => e.join(':')).join(' ');
                     problems.push(
@@ -977,7 +1025,19 @@ const fuzz = async ({
                             `recorded run's bodies: ${events(recordedLog)}\nreplay's bodies: ${events(replayLog)}`
                     );
                 }
+                if (undo) {
+                    const json = traceJson();
+                    await sameUndoSteps(
+                        json,
+                        () => replayEffect(buildGen(spec, newLog()), json, { hooks: true }),
+                        problems
+                    );
+                }
             }
+        }
+        if (problems.length && listAll) {
+            failing.push(`${seed}: ${problems.map((problem) => problem.replace(/\n\s*/g, ' | ')).join(' || ')}`);
+            continue;
         }
         if (problems.length) {
             const rerun = `FUZZ_SEED=${seed} npx mocha test/fuzz.js --grep "${name}"`;
@@ -988,6 +1048,11 @@ const fuzz = async ({
                     `${genLog.anomalies.join('\n')}\n${inspect(spec, { depth: 20 })}`
             );
         }
+    }
+    if (listAll) {
+        console.log(`${name}: ${seeds.length} seeds, ${failing.length} failing`);
+        for (const line of failing) console.log(`  ${line}`);
+        assert.equal(failing.length, 0, `${failing.length} of ${seeds.length} seeds failed`);
     }
 };
 
