@@ -983,7 +983,12 @@ describe('Documented sharp edges', function () {
             },
             trips: {
                 start: async (/** @type {string} */ id) => status.set(id, 'started'),
-                save: async (/** @type {string} */ id) => saved.add(id),
+                save: async (/** @type {string} */ id) => {
+                    saved.add(id);
+                    if (id === 'bk_savetimeout')
+                        throw Object.assign(new Error('Database timeout.'), { code: 'ETIMEDOUT' });
+                },
+                unsave: async (/** @type {string} */ id) => saved.delete(id),
                 isSaved: async (/** @type {string} */ id) => saved.has(id),
                 finish: async (/** @type {string} */ id, /** @type {string} */ to) => status.set(id, to),
                 findStarted: async () => [...status].filter(([, to]) => to === 'started').map(([id]) => id)
@@ -1023,6 +1028,20 @@ describe('Documented sharp edges', function () {
         assert.deepEqual(
             [held.has('bk_unsent'), charged.has('bk_unsent'), status.get('bk_unsent')],
             [true, true, 'booked']
+        );
+
+        // A save that goes through and then times out fails the unit, whose undo clears the save, so the booking is
+        // finished as undone, not booked, with nothing held or charged.
+        const saveTimedOut = await book({ id: 'bk_savetimeout', flight: 'TK1', total: 500, passenger: 'Ada' });
+        assert.equal(/** @type {any} */ (saveTimedOut).error.code, 'ETIMEDOUT');
+        assert.deepEqual(
+            [
+                held.has('bk_savetimeout'),
+                charged.has('bk_savetimeout'),
+                saved.has('bk_savetimeout'),
+                status.get('bk_savetimeout')
+            ],
+            [false, false, false, 'undone']
         );
 
         // A crash after the charge and before the save leaves the seat held, the card charged and the booking started.
