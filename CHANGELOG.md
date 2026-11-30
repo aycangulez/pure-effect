@@ -17,7 +17,7 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 
 - Breaking: a `Retry` wait of 0 ms, as `delay: 0` gives, no longer runs in turn with your own `setTimeout` calls of 0 ms in Node, where it now takes `setImmediate`. A test that counted on that order should wait for the run's result instead.
 - Breaking: `onBeforeCommand` gets the step as its third argument, as `onStep` does, and the step has `undo: true` for a step an undo runs. In TypeScript, code that calls an `onBeforeCommand` hook itself must pass `context` and `step` on, as 0.24.0 required for `onStep`.
-- A walk over a flow's `type` now meets `'Undo'`, so give an exhaustive `switch` a case for it.
+- A walk over a flow's `type` now meets `'Undo'`, and a `Resolver`'s `step.type` now meets `'UndoStart'`, so give an exhaustive `switch` a case for each.
 - A replay no longer waits a millisecond between the attempts of a `Retry` in Node, so a test that replays one finishes in a fraction of the time.
 
 ## [0.24.0] - 2026-11-12

@@ -225,7 +225,7 @@ assert.equal(result.error.message, 'Database unavailable.'); // the Failure goes
 assert.deepEqual(answer.names(), ['cmdHoldSeat', 'cmdChargeCard', 'cmdSaveBooking', 'cmdRefundCard', 'cmdReleaseSeat']);
 ```
 
-Inside a `Parallel`, `names()` lists Commands in the order they finished. Check membership there, or the paths `asked()` lists. Whether a cancelled branch started an undo depends on timing, so a table for a run with a cancelled branch also answers `'Undo'` with `{ result: 'started' }` or `{ result: 'refused' }`; see [`pure-effect/testing`](../REFERENCE.md#pure-effecttesting).
+Inside a `Parallel`, `names()` lists Commands in the order they finished. Check membership there, or the paths `asked()` lists. Whether a cancelled branch started an undo depends on timing, so inside a `Parallel` there is no default: a table for a failing run that undoes work in a branch also answers `'Undo'` with `{ result: 'started' }` or `{ result: 'refused' }`; see [`pure-effect/testing`](../REFERENCE.md#pure-effecttesting).
 
 **An undo also runs when its own step fails.** The undo is set up before its step runs, since a call that timed out may have gone through. So write every undo to be safe when there is nothing to undo. An undo by ID is:
 
@@ -412,7 +412,8 @@ A failed undo means something was left in place, such as a charge with no bookin
 // Once, at startup. Every run passes its booking's ID in the context, so the alert says which booking.
 configureEffect({
     onUndoFailed: async (failure, context) => {
-        // failure is { name, path, error }: the Command the undo was running, its path, and how it ended.
+        // failure is { name, path, error }: the Command that failed in the undo (else the last it ran, else 'undo'),
+        // its path, and how it ended.
         await recovery.record(context.bookingId, failure);
         await pager.alert(`Undo ${failure.name} failed for booking ${context.bookingId}.`);
     }
