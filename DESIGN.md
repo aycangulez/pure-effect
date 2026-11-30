@@ -963,6 +963,10 @@ The maintainer's choice, made in November 2026, after an eighth DX round. Until 
 - **The helper rule holds.** A helper ships only when users would otherwise copy a library rule. Here they copied it: every final unit in the round was this exact idiom.
 - **Why this name.** The docs and the agents already said "make a unit final". `Commit` and `Atomic` promise a transaction, which `Undo` is not, and `Atomic` is the second name the critique's version needed. `Keep` was the runner-up, and says less about what is kept from what.
 
+### An undo's start goes through `onUndoStart`, never `onStep`
+
+The maintainer's choice, made on 30 November 2026 with the decision record (see [Undo](#undo)). Each decision to start or refuse an undo is made in the moment the undo starts, reported to the `onUndoStart` listener, and answered in a replay by asking the `Resolver` directly. Recording it as an `onStep` step, as a `Parallel`'s decision is, was built as option A and dropped: a decision that passes through `onStep` waits for every hook around it, so an async hook let an undo start in a branch after the branch was cancelled, which the `Undo` design forbids. The atomicity test in `test/undo.js`, "should start no undo after its branch was cancelled, whatever an onStep hook awaits", pins it with a watching `onStep` hook that lets a sibling fail while it waits: option A failed it with `cancelled, ub started`, and the listener passes it. Do not propose moving the decision into `onStep` for uniformity with the `Parallel` decision.
+
 ### Nested pipelines for dependent values are a TypeScript cost only
 
 In JavaScript a step can close over anything in scope. Threading the value is what keeps a typed pipeline checked.
