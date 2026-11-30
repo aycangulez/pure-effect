@@ -2541,7 +2541,8 @@ const isReplayOutcome = (value) => isObject(value) && ('result' in value || 'err
 
 /**
  * A recorded step: a Command's result or error, or a Parallel's decision, recorded as `command` 'Parallel' at the
- * Parallel's own path. `threw` marks a throw, since JSON drops an `error` key whose value is `undefined`.
+ * Parallel's own path. An undo's start decision is recorded as `command` 'Undo' at the decision's path, with `result`
+ * 'started' or 'refused' and no timing. `threw` marks a throw, since JSON drops an `error` key whose value is `undefined`.
  * `unrecorded` says why the entry holds no value. `durationMs` is rounded to microseconds.
  * @typedef {{
  *   command: string,
@@ -2810,7 +2811,7 @@ const redactCopy = (redact, copy, name, kind) => (redact === noRedact ? copy : s
  * a replay refuses. pure-effect/flight-recorder does this for an application.
  *
  * @param {RecorderOptions} [options] - Redaction and size limits
- * @returns {{ onStep: StepRunner, onUndoFailed: UndoFailureListener, entries: TraceEntry[], toTrace: (meta?: TraceMeta) => TraceLog }}
+ * @returns {{ onStep: StepRunner, onUndoFailed: UndoFailureListener, onUndoStart: UndoStartListener, entries: TraceEntry[], toTrace: (meta?: TraceMeta) => TraceLog }}
  */
 const recorder = (options = {}) => {
     checkOptions(options, 'recorder', recorderOptionRules);
@@ -2860,9 +2861,20 @@ const recorder = (options = {}) => {
         );
     };
 
+    /**
+     * Keeps each decision to start or refuse an undo as an entry. It holds a path and a verdict, no user data, so it
+     * is not redacted, and it counts against `maxEntries` like any step.
+     * @type {UndoStartListener}
+     */
+    const onUndoStart = ({ path, started }) => {
+        if (entries.length < maxEntries)
+            entries.push({ command: 'Undo', path, result: started ? 'started' : 'refused' });
+        else dropped++;
+    };
+
     /** @param {TraceMeta} [meta] */
     const toTrace = (meta = {}) => packTrace(settings, meta, entries, dropped, undoFailed);
-    return { onStep, onUndoFailed, entries, toTrace };
+    return { onStep, onUndoFailed, onUndoStart, entries, toTrace };
 };
 
 /**
@@ -3035,7 +3047,12 @@ const recordEffect = async (effect, options = {}) => {
     const initialInput = flowInputs.get(effect);
     const head = rec.toTrace({ initialInput, flowName, context, version });
     // Merged over the global wiring, so recording inside an instrumented application keeps its spans.
-    const result = await runEffect(effect, context, { onStep: rec.onStep, onUndoFailed: rec.onUndoFailed, flowName });
+    const result = await runEffect(effect, context, {
+        onStep: rec.onStep,
+        onUndoFailed: rec.onUndoFailed,
+        onUndoStart: rec.onUndoStart,
+        flowName
+    });
     const tail = rec.toTrace(withOutcome ? { outcome: result } : {});
     return { result, trace: joinTrace(head, tail, context === undefined) };
 };

@@ -2032,3 +2032,72 @@ describe('Undo: failed undos in a trace', function () {
         assert.equal(rec.toTrace().undoFailed?.length, 1);
     });
 });
+
+describe('Undo: recorded start decisions', function () {
+    beforeEach(() => configureEffect());
+
+    /** The decision entries of a trace, which are the ones recorded as an `Undo` command. */
+    const decisions = (/** @type {any} */ trace) => trace.trace.filter((/** @type {any} */ e) => e.command === 'Undo');
+
+    it('should record each undo decision as an entry', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => Undo(t.ok('b'), () => t.ok('ub')),
+            () => t.refuses('c')
+        );
+        const { trace } = await recordEffect(flow(null));
+        assert.deepEqual(decisions(trace), [
+            { command: 'Undo', path: '1s0', result: 'started' },
+            { command: 'Undo', path: '0s0', result: 'started' }
+        ]);
+        assert.ok(
+            trace.trace.every((/** @type {any} */ e) => e.command === 'Undo' || 'durationMs' in e),
+            'a Command entry keeps its timing'
+        );
+    });
+    it('should record a refused decision and the outer start of the same undo', async () => {
+        const t = track();
+        const flow = Parallel([t.refuses('a'), Undo(afterCancel(t.log, 'b', true), () => t.ok('ub'))]);
+        const { trace } = await recordEffect(flow);
+        assert.deepEqual(decisions(trace), [
+            { command: 'Undo', path: '0p1/0s2', result: 'refused' },
+            { command: 'Undo', path: '0p1/0s0', result: 'started' }
+        ]);
+    });
+    it('should not pass a decision through redact', async () => {
+        const t = track();
+        /** @type {string[]} */
+        const seen = [];
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.refuses('b')
+        );
+        const { trace } = await recordEffect(flow(null), {
+            redact: (value, name, kind) => (seen.push(`${name}:${kind}`), value)
+        });
+        assert.equal(decisions(trace).length, 1);
+        assert.ok(!seen.some((s) => s.startsWith('Undo:')), `redact saw ${seen.join(', ')}`);
+    });
+    it('should count decisions against maxEntries', async () => {
+        const t = track();
+        const flow = effectPipe(
+            () => Undo(t.ok('a'), () => t.ok('ua')),
+            () => t.refuses('b')
+        );
+        // a, b, then the decision, then the undo's own step: three fit.
+        const { trace } = await recordEffect(flow(null), { maxEntries: 2 });
+        assert.equal(trace.trace.length, 2);
+        assert.ok((trace.dropped ?? 0) >= 1);
+        assert.deepEqual(decisions(trace), [], 'the decision came after the cap');
+        const wide = await recordEffect(flow(null), { maxEntries: 3 });
+        assert.deepEqual(decisions(wide.trace).length, 1);
+        assert.equal(wide.trace.trace.length, 3);
+    });
+    it('should record no decision for a run that succeeds', async () => {
+        const t = track();
+        const flow = effectPipe(() => Undo(t.ok('a'), () => t.ok('ua')));
+        const { trace } = await recordEffect(flow(null));
+        assert.deepEqual(decisions(trace), []);
+    });
+});

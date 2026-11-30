@@ -3,7 +3,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { configureEffect, recorder, Failure } from './index.js';
 
-/** @import { EffectConfiguration, RunWrapper, StepRunner, TraceEntry, TraceLog, SuccessState, FailureState, RecorderOptions, UndoFailureListener } from "./index.js" */
+/** @import { EffectConfiguration, RunWrapper, StepRunner, TraceEntry, TraceLog, SuccessState, FailureState, RecorderOptions, UndoFailureListener, UndoStartListener } from "./index.js" */
 
 /**
  * The flight recorder: records every run of an application without touching any call site, one trace per run, and
@@ -363,7 +363,17 @@ export function recordingHooks(options = {}) {
         return store.rec.onUndoFailed(failure, context);
     };
 
-    return { onRun, onStep, onUndoFailed: onUndoFailedHook };
+    /**
+     * Hands each undo start decision to the run's recorder. Outside a recorded run there is no store, so nothing is kept.
+     * @type {UndoStartListener}
+     */
+    const onUndoStartHook = (start, context) => {
+        const store = scope.getStore();
+        if (!store) return;
+        return store.rec.onUndoStart(start, context);
+    };
+
+    return { onRun, onStep, onUndoFailed: onUndoFailedHook, onUndoStart: onUndoStartHook };
 }
 
 /**

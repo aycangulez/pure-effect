@@ -2845,3 +2845,29 @@ describe('pure-effect/flight-recorder', function () {
         });
     });
 });
+
+describe('pure-effect/flight-recorder: undo decisions', function () {
+    beforeEach(() => configureEffect());
+    afterEach(() => configureEffect());
+
+    it('should keep the decisions of a run that rolls back in the kept trace', async function () {
+        /** @type {any[]} */
+        const written = [];
+        enableRecording({ keep: () => true, sink: (/** @type {any} */ t) => void written.push(t) });
+        const ok = (/** @type {string} */ name) => Command(async () => name, undefined, { name });
+        const flow = effectPipe(
+            () => Undo(ok('a'), () => ok('ua')),
+            () =>
+                Command(
+                    async () => 'b',
+                    () => Failure('b refused'),
+                    { name: 'b' }
+                )
+        );
+        await runEffect(flow(null));
+        assert.deepEqual(
+            written[0].trace.filter((/** @type {any} */ e) => e.command === 'Undo'),
+            [{ command: 'Undo', path: '0s0', result: 'started' }]
+        );
+    });
+});

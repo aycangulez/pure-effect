@@ -1501,7 +1501,7 @@ export type ReplayOutcome = { result: unknown } | { error: unknown };
 /** Answers a step from a recording. Any other answer than an outcome or `undefined`, or a throw, rejects the replay. */
 export type Resolver = (step: ReplayStep) => ReplayOutcome | undefined;
 
-/** One recorded step: a Command's result or error, or a `Parallel`'s decision. */
+/** One recorded step: a Command's result or error, a `Parallel`'s decision, or an undo's start decision (`command: 'Undo'`, `result: 'started' | 'refused'`). */
 export type TraceEntry = {
     command: string;
     /** The step's position in the flow, which a replay matches on. */
@@ -1566,6 +1566,8 @@ export declare function recorder(options?: RecorderOptions): {
     onStep: StepRunner;
     /** Install it as an `onUndoFailed` hook so the trace keeps the run's failed undos. */
     onUndoFailed: UndoFailureListener;
+    /** Install it as an `onUndoStart` hook so the trace keeps each decision to start or refuse an undo. */
+    onUndoStart: UndoStartListener;
     entries: TraceEntry[];
     toTrace<I = unknown, C = unknown>(meta?: TraceMeta<I, C>): TraceLog<I, C>;
 };
