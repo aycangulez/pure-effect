@@ -1506,7 +1506,8 @@ const asDecision = (value, branches) => {
 
 /**
  * Marks a step a replay reached that production never ran, in a branch a recorded decision cancelled. Only
- * `resolveByPath` raises it, and `runCommand` and `runParallel` catch it and stop the branch there, as production did.
+ * `resolveByPath` raises it. `runCommand` and `runParallel` catch it and stop the branch there, as production did, and
+ * `replayHook`'s `undoDecision` catches it and refuses the undo.
  */
 const replayCut = Symbol('pure-effect.replayCut');
 
@@ -3839,10 +3840,10 @@ const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries })
     };
 
     /**
-     * Answers a boundary's decision to start an undo from `resolve`, synchronously. A cut is a refusal, since
-     * production never decided there. A decision with no record is a missing step where the live decision would start
-     * the undo, since a replay starts one only where the run did; a live refusal stands, since it starts nothing and
-     * the next boundary decides again.
+     * Answers a boundary's decision to start an undo from `resolve`, synchronously, for `decideStart`, which
+     * `interpret` hands it to. A cut is a refusal, since production never decided there. A decision with no record is
+     * a missing step where the live decision would start the undo, since a replay starts one only where the run did;
+     * a live refusal stands, since it starts nothing and the next boundary decides again.
      * @type {UndoDecision}
      */
     const undoDecision = (asked, live) => {
@@ -3888,10 +3889,10 @@ const undecidedError = (step, describe, droppedEntries) => {
         : droppedEntries > 0
           ? `The trace dropped ${droppedEntries} entries under maxEntries, so the recorded run may have made this ` +
             'decision and the recorder not kept it; record the flow with a higher maxEntries to replay past it.'
-          : "The trace holds no decision for it, as when the run was recorded without the recorder's onUndoStart. " +
-            'Where you wire a recorder by hand, install its onUndoStart beside onStep and onUndoFailed, as ' +
-            "recordEffect does, and record the flow again, or pass onMissing: 'execute' to decide it as a live run " +
-            'would.';
+          : 'The trace holds no decision for it: either this replay undoes work where the recorded run did not, as ' +
+            "when the flow changed, or the run was recorded without the recorder's onUndoStart. Record the flow " +
+            'again, installing the onUndoStart of a recorder you wire by hand beside its onStep and onUndoFailed, as ' +
+            "recordEffect does, or pass onMissing: 'execute' to decide it as a live run would.";
     return replayError(
         `${what}, the decision to start the undo at path '${undoOfDecision(String(step.path))}', which this replay ` +
             `would start. A replay starts an undo only where the recorded run started it. ${why}`,

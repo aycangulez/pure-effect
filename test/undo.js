@@ -2234,6 +2234,28 @@ describe('Undo: replay', function () {
         assert.doesNotMatch(error.message, /Answer it with/, 'a trace gets no advice meant for a Resolver');
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });
+    it('should name a changed flow as the first cause of an undo the trace has no decision for', async () => {
+        const t = track();
+        const flow = (/** @type {boolean} */ changed) =>
+            effectPipe(
+                () => Undo(t.ok('a'), () => t.ok('ua')),
+                (/** @type {any} */ a) => (changed ? Failure('changed') : Success(a))
+            );
+        const { result, trace } = await recordEffect(flow(false)(null));
+        assert.deepEqual(result, Success('a'));
+        t.log.length = 0;
+        const replay = await replayEffect(flow(true)(null), trace);
+        const error = errorOf(replay.result);
+        assert.deepEqual({ name: error.name, path: error.path }, { name: 'ReplayError', path: '0s0' });
+        assert.match(error.message, /this replay undoes work where the recorded run did not, as when the flow changed/);
+        assert.ok(
+            error.message.indexOf('the flow changed') < error.message.indexOf('onUndoStart'),
+            'a changed flow is named before the wiring'
+        );
+        assert.match(error.message, /beside its onStep and onUndoFailed, as recordEffect does/);
+        assert.match(error.message, /or pass onMissing: 'execute' to decide it as a live run would\.$/);
+        assert.deepEqual(t.log, [], 'a replay runs no Command');
+    });
     it("should decide live under onMissing: 'execute'", async () => {
         const t = track();
         const { flow, result, pruned } = await undecided(t);
