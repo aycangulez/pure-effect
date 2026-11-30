@@ -1428,7 +1428,7 @@ export type CommandInterceptor =
     | ((command: CommandState<unknown, unknown>, context: any, step: StepInfo) => Promise<void>)
     | ((command: CommandState<unknown, unknown>, context: any, step: StepInfo) => void);
 
-/** An undo that ended in a Failure: the last Command it ran (else `'undo'`), the undo's path, and its error. */
+/** An undo that ended in a Failure: the Command that failed in it (else the last it ran, else `'undo'`), its path, and its error. */
 export type UndoFailure = { name: string; path: string; error: unknown };
 
 /** Called once for each undo that ends in a Failure; it need not be async. */

@@ -81,6 +81,12 @@
  */
 
 /**
+ * What a running undo has done, for naming it if it fails: the last Command it ran forward, and the Commands that
+ * failed in it and have not succeeded since, keyed by their path with no attempt numbers, in the order they failed.
+ * @typedef {{ last: string, failed: Map<string, string> }} UndoSteps
+ */
+
+/**
  * `settled` hands branch outcomes to `next` instead of failing on the first one; `limit` caps how many
  * branches run at once.
  * @typedef {{ limit?: number, settled?: boolean }} ParallelOptions
@@ -1686,7 +1692,7 @@ const callAfter = (fn, ms) => {
  *   onStep: StepRunner,
  *   onBeforeCommand: CommandInterceptor,
  *   onUndoFailed: UndoFailureListener | undefined,
- *   undoNames: Map<string, string>,
+ *   undoSteps: Map<string, UndoSteps>,
  *   deferrals: WeakMap<AbortSignal, Deferral>
  * }} Runtime
  */
@@ -1738,7 +1744,7 @@ const interpret = async (
         onStep: resolved.onStep || defaultStepRunner,
         onBeforeCommand: resolved.onBeforeCommand || defaultCommandInterceptor,
         onUndoFailed: resolved.onUndoFailed,
-        undoNames: new Map(),
+        undoSteps: new Map(),
         deferrals: new WeakMap()
     };
     const onRun = resolved.onRun || defaultRunWrapper;
@@ -1865,13 +1871,15 @@ const rollback = async (runtime, list, signal, handOn) => {
         /** @type {UndoEntry[]} */
         const nested = [];
         const undo = asEffect(entry.undo(entry.value, entry.failure), "Undo's undo");
-        // `runCommand` replaces this with the name of each Command the undo runs forward, so it ends as the last one's.
-        runtime.undoNames.set(entry.path, 'undo');
+        // `noteUndoStep` records each Command the undo runs forward, so a failed undo is named after the last one that
+        // failed in it, or else the last one it ran.
+        runtime.undoSteps.set(entry.path, { last: 'undo', failed: new Map() });
         /** @type {string | undefined} */
         let name;
         const done = await execute(runtime, undo, undefined, entry.path, nested).finally(() => {
-            name = runtime.undoNames.get(entry.path);
-            runtime.undoNames.delete(entry.path);
+            const steps = runtime.undoSteps.get(entry.path);
+            name = steps && ([...steps.failed.values()].at(-1) ?? steps.last);
+            runtime.undoSteps.delete(entry.path);
         });
         if (done.type !== 'Success') {
             /** @type {UndoEntry[]} */
@@ -1962,6 +1970,10 @@ const execute = async (runtime, eff, signal, path = '', undos = []) => {
         // rejects the run.
         from = eff;
         eff = eff.next(outcome.value);
+        // A Command whose `next` refused its answer failed as surely as one that threw.
+        if (from.type === 'Command' && eff?.type === 'Failure') {
+            noteUndoStep(runtime, stepPath, commandName(from), 'failed');
+        }
     }
     if (isOutcome(eff)) return eff;
     throw effectTypeError(eff, from ? nextOf(from) : 'The flow');
@@ -2373,16 +2385,13 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
     // the function treats as optional still takes the signal, a documented sharp edge.
     const takesSignal = signal !== undefined && cmd.length > 0;
     const calls = trackCalls(() => (takesSignal ? cmd(signal) : cmd()));
-    // Each undo running around this Command is named after it, unless the Command belongs to a rollback inside that
-    // undo, so a failed undo reports the last step it ran forward.
-    for (const key of runtime.undoNames.keys()) {
-        if (cmdPath.startsWith(key) && !insideUndo(cmdPath.slice(key.length))) runtime.undoNames.set(key, cmdName);
-    }
+    noteUndoStep(runtime, cmdPath, cmdName, 'started');
     const step = stepInfo(cmdPath, command.meta);
     try {
         await runtime.onBeforeCommand(command, runtime.context, step);
     } catch (e) {
         if (hasMark(e, harnessError)) throw e;
+        noteUndoStep(runtime, cmdPath, cmdName, 'failed');
         return Failure(e);
     }
     // Again, since an interceptor can wait (a rate limiter, say) while a sibling fails.
@@ -2401,6 +2410,7 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
                     'A hook has to await op() and return what it returns.'
             );
         }
+        noteUndoStep(runtime, cmdPath, cmdName, 'succeeded');
         return Success(returned);
     } catch (e) {
         // A cut from `fromTrace`: production stopped this branch before this step.
@@ -2409,7 +2419,34 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
         // After the function succeeded, a throw is a bug in a hook, the lost result above included. From a hook that
         // never called `op` it is a fault, which is how replay reports a recorded error.
         if (calls.succeeded) throw e;
+        noteUndoStep(runtime, cmdPath, cmdName, 'failed');
         return IoFault(e);
+    }
+};
+
+/**
+ * A Command's path with each `Retry` attempt's number taken out, so every attempt at one Command shares it.
+ * @param {string} path
+ * @returns {string}
+ */
+const withoutAttempt = (path) => path.replace(/r\d+\//g, 'r/');
+
+/**
+ * Records a Command in each undo running around it, unless it belongs to a rollback inside that undo: as the last
+ * one the undo ran forward when it starts, and as failed when it fails, until an attempt at it succeeds. A failed
+ * undo is named from this, so an alert names the Command that failed, not the last to start.
+ * @param {Runtime} runtime
+ * @param {string} cmdPath
+ * @param {string} cmdName
+ * @param {'started' | 'succeeded' | 'failed'} what
+ */
+const noteUndoStep = (runtime, cmdPath, cmdName, what) => {
+    for (const [key, steps] of runtime.undoSteps) {
+        if (!cmdPath.startsWith(key) || insideUndo(cmdPath.slice(key.length))) continue;
+        const attempts = withoutAttempt(cmdPath);
+        if (what === 'started') steps.last = cmdName;
+        else steps.failed.delete(attempts);
+        if (what === 'failed') steps.failed.set(attempts, cmdName);
     }
 };
 

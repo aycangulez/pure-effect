@@ -449,6 +449,102 @@ describe('Undo: reporting a failed undo', function () {
             [{ name: 'refund', path: '0u/', error: 'refund refused' }]
         );
     });
+    it('should name the branch that failed in an undo that runs its steps side by side, not the last to start', async () => {
+        const t = track();
+        const removeAll = () => Parallel([t.throws('deprovision'), t.ok('deleteAccount')], { settled: true });
+        const flow = effectPipe(
+            () =>
+                Undo(t.ok('a'), () =>
+                    effectPipe(removeAll, (/** @type {any[]} */ outcomes) =>
+                        outcomes.every((o) => o.type === 'Success') ? Success(null) : Failure('incomplete')
+                    )(null)
+                ),
+            () => t.refuses('b')
+        );
+        const { reports } = await reported(flow(null));
+        assert.deepEqual(t.log, ['a', 'b', 'deprovision', 'deleteAccount']);
+        assert.deepEqual(
+            reports.map((r) => r[0].name),
+            ['deprovision']
+        );
+    });
+    it('should name a branch whose next refused, or a hook vetoed, though another branch ran after it', async () => {
+        const settledUndo = (/** @type {any[]} */ branches) =>
+            effectPipe(
+                () => Parallel(branches, { settled: true }),
+                (/** @type {any[]} */ outcomes) =>
+                    outcomes.every((o) => o.type === 'Success') ? Success(null) : Failure('incomplete')
+            )(null);
+        const t = track();
+        const refused = effectPipe(
+            () => Undo(t.ok('a'), () => settledUndo([t.refuses('cancelPut'), t.ok('notify')])),
+            () => t.refuses('b')
+        );
+        assert.deepEqual(
+            (await reported(refused(null))).reports.map((r) => r[0].name),
+            ['cancelPut']
+        );
+        const vetoed = effectPipe(
+            () => Undo(t.ok('a'), () => settledUndo([t.ok('refund'), t.ok('release')])),
+            () => t.refuses('b')
+        );
+        const off = configureEffect({
+            onBeforeCommand: (command) => {
+                if (commandName(command) === 'refund') throw new Error('payments are off');
+            }
+        });
+        try {
+            assert.deepEqual(
+                (await reported(vetoed(null))).reports.map((r) => r[0].name),
+                ['refund']
+            );
+        } finally {
+            off();
+        }
+    });
+    it('should not name a Command a retry inside the undo recovered, and name a refusal from next', async () => {
+        const t = track();
+        let calls = 0;
+        const flaky = Command(
+            async () => {
+                calls += 1;
+                // Ten failures, so the attempt that succeeds has a two-digit number.
+                if (calls <= 10) throw new Error('flaky');
+                return 'ok';
+            },
+            { name: 'flaky' }
+        );
+        const recovered = effectPipe(
+            () =>
+                Undo(t.ok('a'), () =>
+                    effectPipe(
+                        () => Retry(flaky, { retries: 10, delay: 0 }),
+                        // In a Retry, so the Failure after it is not this Command refusing its answer.
+                        () => Retry(t.ok('u2'), { delay: 0 }),
+                        () => Failure('nope')
+                    )(null)
+                ),
+            () => t.refuses('b')
+        );
+        assert.deepEqual(
+            (await reported(recovered(null))).reports.map((r) => r[0].name),
+            ['u2']
+        );
+        const refusedFirst = effectPipe(
+            () =>
+                Undo(t.ok('a'), () =>
+                    effectPipe(
+                        () => t.refuses('u1'),
+                        () => t.ok('u2')
+                    )(null)
+                ),
+            () => t.refuses('b')
+        );
+        assert.deepEqual(
+            (await reported(refusedFirst(null))).reports.map((r) => r[0].name),
+            ['u1']
+        );
+    });
     it("should report 'undo' for an undo that is a pure Failure", async () => {
         const t = track();
         const flow = effectPipe(
