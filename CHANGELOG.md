@@ -10,7 +10,7 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 - `Final(unit)` makes a unit final where it is used: if it fails, its own undos run, and once it has succeeded, nothing later in the run undoes it. It builds the same node as `Undo(unit, () => Success(null))`.
 - `onUndoFailed(failure, context)` and `onUndoStart(start, context)`, hooks for `configureEffect` and `runEffect`'s call configuration, are called once for each undo that ends in a `Failure` and for each decision to start or refuse an undo. The core logs nothing, so wire `onUndoFailed` to your logger or pager.
 - The flight recorder keeps a run in which an undo failed, stores the failures in the trace's `undoFailed`, and reports them through its `onUndoFailed` option, by default to `console.error` as `redact` left them. Pass `sample.undoFailed`, or a `keep` that reads its new fourth argument, to keep fewer such runs.
-- `recorder()` returns `onUndoFailed` and `onUndoStart` hooks, which `recordEffect` installs, so a trace keeps the run's failed undos as `undoFailed` and each undo's start, which a replay follows. Install both beside `onStep` where you wire a recorder by hand.
+- `recorder()` returns `onUndoFailed` and `onUndoStart` hooks, which `recordEffect` installs, so a trace keeps the run's failed undos as `undoFailed` and each undo's start, which a replay follows. Where you wire a recorder by hand, install its new `hooks`, which holds all three.
 - `answers` in `pure-effect/testing` returns a Resolver with `asked()`, which lists every Command a replay asked for, undo steps included, and `names()`, which lists just their names.
 
 ### Changed

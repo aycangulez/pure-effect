@@ -2761,11 +2761,12 @@ const redactCopy = (redact, copy, name, kind) => (redact === noRedact ? copy : s
 
 /**
  * Builds an `onStep` hook that records every Command's result or error and every Parallel's decision, and `toTrace`,
- * which packages them. Give each run its own recorder: one installed for a whole application mixes runs into a trace
- * a replay refuses. pure-effect/flight-recorder does this for an application.
+ * which packages them. `hooks` holds the three hooks together, so wiring that installs it cannot leave one out. Give
+ * each run its own recorder: one installed for a whole application mixes runs into a trace a replay refuses.
+ * pure-effect/flight-recorder does this for an application.
  *
  * @param {RecorderOptions} [options] - Redaction and size limits
- * @returns {{ onStep: StepRunner, onUndoFailed: UndoFailureListener, onUndoStart: UndoStartListener, entries: TraceEntry[], toTrace: (meta?: TraceMeta) => TraceLog }}
+ * @returns {{ onStep: StepRunner, onUndoFailed: UndoFailureListener, onUndoStart: UndoStartListener, hooks: { onStep: StepRunner, onUndoFailed: UndoFailureListener, onUndoStart: UndoStartListener }, entries: TraceEntry[], toTrace: (meta?: TraceMeta) => TraceLog }}
  */
 const recorder = (options = {}) => {
     checkOptions(options, 'recorder', recorderOptionRules);
@@ -2828,7 +2829,7 @@ const recorder = (options = {}) => {
 
     /** @param {TraceMeta} [meta] */
     const toTrace = (meta = {}) => packTrace(settings, meta, entries, dropped, undoFailed);
-    return { onStep, onUndoFailed, onUndoStart, entries, toTrace };
+    return { onStep, onUndoFailed, onUndoStart, hooks: { onStep, onUndoFailed, onUndoStart }, entries, toTrace };
 };
 
 /**
@@ -3001,12 +3002,7 @@ const recordEffect = async (effect, options = {}) => {
     const initialInput = flowInputs.get(effect);
     const head = rec.toTrace({ initialInput, flowName, context, version });
     // Merged over the global wiring, so recording inside an instrumented application keeps its spans.
-    const result = await runEffect(effect, context, {
-        onStep: rec.onStep,
-        onUndoFailed: rec.onUndoFailed,
-        onUndoStart: rec.onUndoStart,
-        flowName
-    });
+    const result = await runEffect(effect, context, { ...rec.hooks, flowName });
     const tail = rec.toTrace(withOutcome ? { outcome: result } : {});
     return { result, trace: joinTrace(head, tail, context === undefined) };
 };
@@ -3203,8 +3199,8 @@ const throwIfUndoUndecided = (entries) => {
             if (!/^\d+u$/.test(segment) || decided.has(prefix)) continue;
             throw replayError(
                 `Trace holds steps of the undo at path '${prefix}' and no decision to start it, so it was recorded ` +
-                    "without the recorder's onUndoStart. Where you wire a recorder by hand, install its onUndoStart " +
-                    'beside onStep and onUndoFailed, as recordEffect does, and record the flow again.',
+                    "without the recorder's onUndoStart. Where you wire a recorder by hand, install its hooks, as " +
+                    'recordEffect does, and record the flow again.',
                 { path: prefix }
             );
         }
@@ -3891,8 +3887,8 @@ const undecidedError = (step, describe, droppedEntries) => {
             'decision and the recorder not kept it; record the flow with a higher maxEntries to replay past it.'
           : 'The trace holds no decision for it: either this replay undoes work where the recorded run did not, as ' +
             "when the flow changed, or the run was recorded without the recorder's onUndoStart. Record the flow " +
-            'again, installing the onUndoStart of a recorder you wire by hand beside its onStep and onUndoFailed, as ' +
-            "recordEffect does, or pass onMissing: 'execute' to decide it as a live run would.";
+            'again, installing the hooks of a recorder you wire by hand, as recordEffect does, or pass onMissing: ' +
+            "'execute' to decide it as a live run would.";
     return replayError(
         `${what}, the decision to start the undo at path '${undoOfDecision(String(step.path))}', which this replay ` +
             `would start. A replay starts an undo only where the recorded run started it. ${why}`,

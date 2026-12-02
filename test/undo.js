@@ -2252,7 +2252,7 @@ describe('Undo: replay', function () {
             error.message.indexOf('the flow changed') < error.message.indexOf('onUndoStart'),
             'a changed flow is named before the wiring'
         );
-        assert.match(error.message, /beside its onStep and onUndoFailed, as recordEffect does/);
+        assert.match(error.message, /installing the hooks of a recorder you wire by hand, as recordEffect does/);
         assert.match(error.message, /or pass onMissing: 'execute' to decide it as a live run would\.$/);
         assert.deepEqual(t.log, [], 'a replay runs no Command');
     });

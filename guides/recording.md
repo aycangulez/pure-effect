@@ -8,7 +8,7 @@ Pick the recording function by the job:
 - Every run of an application: `enableRecording`, from `pure-effect/flight-recorder`.
 - Reading a trace back: `replayEffect` or `timeTravel`.
 
-To build your own wiring instead, start from [`recorder`](../REFERENCE.md#recorderoptions), and install all three of its hooks: `onStep`, `onUndoFailed` and `onUndoStart`. Without `onUndoStart`, the trace of a run that undid work holds no record of whether each undo started, and a replay refuses it.
+To build your own wiring instead, start from [`recorder`](../REFERENCE.md#recorderoptions), and install its `hooks`, as `runEffect(flow, context, rec.hooks)` does. They hold its three hooks: `onStep`, `onUndoFailed` and `onUndoStart`. Install them together: without `onUndoStart`, the trace of a run that undid work holds no record of whether each undo started, and a replay refuses it.
 
 The flight recorder records every run of an application without changing any call site. Like a plane's flight recorder, it is always on, and it keeps the runs worth looking at after a failure. Install it once at startup.
 

@@ -40,6 +40,7 @@ import type {
     Effect,
     EffectContext,
     EffectConfiguration,
+    CallConfiguration,
     StepRunner,
     StepInfo,
     CommandMeta,
@@ -1025,6 +1026,9 @@ const packaged = rec.toTrace({ initialInput: 1, flowName: 'f', context: { tenant
 expectType<TraceLog<number, { tenant: string }>>(packaged);
 const typedHead: TraceLog<{ id: string }> = rec.toTrace({ initialInput: { id: 'a' } });
 expectAssignable<EffectConfiguration>({ onStep: rec.onStep });
+// hooks installs every hook a recorder has, alone or beside a run's name
+expectAssignable<EffectConfiguration>(rec.hooks);
+expectAssignable<CallConfiguration>({ ...rec.hooks, flowName: 'f' });
 expectAssignable<TraceMeta>({ version: 'abc' });
 // toTrace records how a run ended when given it, and recordEffect does when asked
 expectType<TraceLog>(rec.toTrace({ outcome: Success(1) }));

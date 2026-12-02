@@ -354,6 +354,25 @@ describe('Recording', function () {
                     )
             )(null);
 
+        it('should record a run that undid work, for a replay, when only its hooks are installed', async function () {
+            const rec = recorder();
+            assert.deepEqual(Object.keys(rec.hooks).sort(), ['onStep', 'onUndoFailed', 'onUndoStart']);
+            const result = await runEffect(
+                failingUndo(() => new Error('ua')),
+                undefined,
+                rec.hooks
+            );
+            const trace = rec.toTrace({ initialInput: null });
+            assert.deepEqual(
+                /** @type {any[]} */ (trace.undoFailed).map((f) => f.name),
+                ['ua']
+            );
+            const { result: replayed } = await replayEffect(
+                failingUndo(() => new Error('ua')),
+                trace
+            );
+            assert.deepEqual(replayed, result);
+        });
         it("should pass a failed undo's error through redact, as an error named after its Command", async function () {
             const { trace } = await recordEffect(
                 failingUndo(() => new Error('ua')),

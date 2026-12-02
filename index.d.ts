@@ -1570,6 +1570,8 @@ export declare function recorder(options?: RecorderOptions): {
     onUndoFailed: UndoFailureListener;
     /** Install it as an `onUndoStart` hook so the trace keeps each decision to start or refuse an undo. */
     onUndoStart: UndoStartListener;
+    /** The three hooks together, for `configureEffect` or `runEffect`'s call configuration, so none is left out. */
+    hooks: { onStep: StepRunner; onUndoFailed: UndoFailureListener; onUndoStart: UndoStartListener };
     entries: TraceEntry[];
     toTrace<I = unknown, C = unknown>(meta?: TraceMeta<I, C>): TraceLog<I, C>;
 };
