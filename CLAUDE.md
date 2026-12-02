@@ -153,6 +153,7 @@ Each was weighed and decided. Do not propose them again as improvements or rank 
 - An undo's start is decided and reported through the `onUndoStart` listener, never as an `onStep` step.
 - Nested pipelines for dependent values are a TypeScript cost only.
 - No join helper (`pair(f)`).
+- No `undoAll` helper: a branch is wrapped in `Undo`, and an undo that needs its step's result reads it from its first argument.
 - No flows written as one function (`flow(fn)`); `effectGen` replaced it.
 - No loop helper: a loop is a `for` loop with `yield*` in a generator flow, or `Parallel(list.map(f), { limit: 1 })` in a pipeline.
 - A `TimeParadox` after a flow changes shape is the design; its incident test is re-recorded.

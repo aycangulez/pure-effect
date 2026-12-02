@@ -243,7 +243,7 @@ The step and its decision:
 - `runBranches` picks the rule for whether a settled branch cancels the others: when live, a throw, or a failure unless `settled`; when reproducing a recorded cancellation, nothing. It hands the rule to `settleBranches`, then either checks the recorded decision or builds one from timing.
 - The branch that cancelled the others is tracked apart from the branches that failed because they were cancelled, so a cancellation never displaces the real error.
 
-Undoing work: wrap a branch's step in `Undo` (see [Undo](#undo)). What follows is the fallback for an undo that cannot be made safe to run when there is nothing to undo, which `Undo` requires. A fail-fast `Parallel` drops the values of the branches that succeeded. So undoing one of them, such as refunding a charge when the stock ran out, is a settled `Parallel` whose `next` returns the undo steps and then fails. The README's `Running Effects in Parallel` section teaches it, since the checkout experiment left a charge nobody could refund. The undo steps run in a settled `Parallel` of their own too, the README's `undoAll`, because the earlier advice, `Parallel(undos, () => Failure(error))`, lost them: in an October 2026 DX experiment, the first undo to fail cancelled the rest and replaced the original error, and an undo that answered `{ ok: false }` was ignored, leaving a seat held. For the same reason, a Command under `Retry` whose failure needs an undo has its `onExhausted` return the failure as data, so the undo is written once, in the step after the `Retry`, rather than in both `next` and `onExhausted`.
+Undoing work: wrap a branch's step in `Undo` (see [Undo](#undo)). What follows is the fallback for an undo that cannot be made safe to run when there is nothing to undo, which `Undo` requires. A fail-fast `Parallel` drops the values of the branches that succeeded. So undoing one of them, such as refunding a charge when the stock ran out, is a settled `Parallel` whose `next` returns the undo steps and then fails. The README's `Running Effects in Parallel` section teaches it, since the checkout experiment left a charge nobody could refund. The undo steps run in a settled `Parallel` of their own too, the README's `undoAll`, because the earlier advice, `Parallel(undos, () => Failure(error))`, lost them: in an October 2026 DX experiment, the first undo to fail cancelled the rest and replaced the original error, and an undo that answered `{ ok: false }` was ignored, leaving a seat held. For the same reason, a Command under `Retry` whose failure needs an undo has its `onExhausted` return the failure as data, so the undo is written once, in the step after the `Retry`, rather than in both `next` and `onExhausted`. Since `Undo`, the guide's branch section wraps each branch in `Undo` and no longer teaches `undoAll`; see [No `undoAll` helper](#no-undoall-helper).
 
 ### Cancellation is a request
 
@@ -970,6 +970,16 @@ The maintainer's choice, made on 30 November 2026 with the decision record (see 
 ### Nested pipelines for dependent values are a TypeScript cost only
 
 In JavaScript a step can close over anything in scope. Threading the value is what keeps a typed pipeline checked.
+
+### No `undoAll` helper
+
+The maintainer's choice, made in November 2026, after DX round 11. `undoAll(undos, error)` ran undo steps as a settled `Parallel` and returned `Failure({ error, undoFailed })`. It began as guide code, after an October 2026 experiment in which `Parallel(undos, () => Failure(error))` let the first failed undo cancel the rest. It was not shipped, and the guide no longer teaches it:
+
+- It copies no rule the library owns, so it misses the bar in [A helper ships only when users would otherwise copy a library rule](#a-helper-ships-only-when-users-would-otherwise-copy-a-library-rule). None of round 11's six agents used it or asked for it.
+- It reported a failed undo in the result. `Undo` returns the `Failure` unchanged and sends a failed undo to `onUndoFailed`, so shipping it would have made two conventions official.
+- `Undo` covers its last case. The guide kept it for an undo that needs its step's own result, such as a reservation's ID. An `Undo`'s undo gets the step's value as its first argument, `undefined` after a failure or a cancellation, so `(id) => id === undefined ? Success(null) : release(id)` is safe when there is nothing to undo. A call that timed out after it went through leaves no ID for either shape, so neither handled a case the other could not.
+
+The guide's branch section now wraps each branch in `Undo`, with an undo that reads its step's value.
 
 ### No join helper
 

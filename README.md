@@ -4,10 +4,10 @@
 
 **Pure Effect** records what your business logic did in production and replays it anywhere: time-travel debugging for JavaScript and TypeScript, with zero dependencies. Business logic is plain data you can test without mocks.
 
-- Replay a production failure locally, with no database and no network
-- No mocks needed to test async pipelines
+- Test flows without mocks, and replay production failures the same way
 - Read request values, such as the tenant, from any step with `Ask`, without passing them along
-- Built-in retry, plus parallel execution that cancels sibling branches on the first failure
+- Built-in retry, and parallel execution that cancels the other branches on the first failure
+- Undo earlier steps when a later one fails, with `Undo` and `Final`
 - OpenTelemetry-ready via lifecycle hooks, with a reference integration to copy
 - Zero dependencies, about 16 KB minified and gzipped
 - Works in JavaScript on Node 22 or later, and in TypeScript 5.1 or later (full generics, bundled `.d.ts`)
@@ -19,7 +19,7 @@
 - **Recording and replay:** [Time-Travel Debugging](guides/time-travel.md) · [Recording in Production](guides/recording.md) · [Hooks](guides/hooks.md) · [Tracing with OpenTelemetry](guides/hooks.md#tracing-with-opentelemetry)
 - **Reference:** [Why Pure Effect](#why-pure-effect) · [Limitations](#limitations) · [REFERENCE.md](REFERENCE.md): the API and the exact rules
 
-The sections under Getting started are enough to write and test a flow. Come back to the rest when a flow needs it.
+The sections under Getting started are the core: enough to write and test a flow in an afternoon. Come back to the rest when a flow needs it. One exception: before a flow that charges a card or books something goes live, read [Undoing Work When a Flow Fails](#undoing-work-when-a-flow-fails), since its rules decide what a failed run leaves behind.
 
 ## Installation
 
@@ -144,7 +144,7 @@ const { result: replayed } = await replayEffect(registerUserFlow(trace.initialIn
 assert.deepEqual(replayed, live);
 ```
 
-Record runs in production, and a failure replays on your machine; [Time-Travel Debugging](guides/time-travel.md#time-travel-debugging) shows how.
+Record runs in production, and a failure replays on your machine and stays as a regression test; [Time-Travel Debugging](guides/time-travel.md#time-travel-debugging) shows how. A test that writes its answers by hand runs through the same replay; see [Testing a whole flow](#testing-a-whole-flow).
 
 That is a whole flow. [Rules for Writing a Flow](#rules-for-writing-a-flow) lists the twelve rules that cover most of what goes wrong. In TypeScript, [TypeScript: Typed Errors and Context](guides/typescript.md#typescript-typed-errors-and-context) covers typing a flow's errors and context, handling every error, and testing a flow.
 
@@ -318,7 +318,7 @@ In TypeScript, a walk needs a check at each step that the step is a Command; [Te
 
 ### Testing a whole flow
 
-To run a whole flow in a test instead of walking it, `Retry` and `Parallel` included, hand `replayEffect` the answer each Command gives. Nothing is called and no retry waits. `answers` from `pure-effect/testing` builds them from a table keyed by Command name:
+To run a whole flow in a test instead of walking it, `Retry` and `Parallel` included, hand `replayEffect` the answer each Command gives. Nothing is called and no retry waits. `answers` from `pure-effect/testing` builds them from a table keyed by Command name. This is the same replay that runs a failure recorded in production, with the answers written by hand instead of recorded. A test you write today and a run you record tomorrow go through the same `replayEffect`; [Time-Travel Debugging](guides/time-travel.md#time-travel-debugging) shows the recorded side:
 
 ```js
 import { replayEffect } from 'pure-effect';
@@ -329,6 +329,8 @@ const { result } = await replayEffect(registerUserFlow(input), answer);
 assert.deepEqual(assertStep(result, 'Success').value, { id: 1, ...input });
 assert.deepEqual(answer.unused(), []);
 ```
+
+`replayEffect` runs the flow as it would run live, its steps, `Retry` and `Parallel` included, but where a Command would call its function it asks the table instead, by the Command's name. What the table gives back is what the function would have returned, or thrown, so the rest of the flow handles it exactly as it would in production.
 
 Each entry in the table is one of three things:
 
@@ -347,6 +349,8 @@ assert.deepEqual(result, Success({ id: 1, ...input }));
 `assertStep(result, 'Success')` returns the result when the run succeeded. When it failed, it throws an error that names the `Failure`, which a bare `assert.equal(result.type, 'Success')` does not.
 
 A Command the table does not name ends the replay in a `Failure` holding a `ReplayError`. The opposite mistake is an answer the flow never asked for, and it passes silently unless the test checks. `answer.unused()` lists each one, as `'cmdSaveUser: never asked for'` or `'cmdSaveUser: 1 of 2 answers left'`, and is `[]` when the replay used the whole table. An answer left in a list usually means a planned retry never happened. An entry never asked for means the flow stopped earlier than the test expected. Check `unused()` in a test that owns its whole table: one that spreads a shared table into its own sees the shared entries its scenario never reached.
+
+`answer.asked()` lists `{ name, path }` for each Command the replay asked for, in order, undo steps included, and `answer.names()` lists just their names, so a test can check that a step was or was not asked for. Inside a `Parallel` the order is the order steps finished in, so check membership or paths there.
 
 The table is copied as it is built, so a list used up in one test is whole again in the next. A replay from answers has no `unreached` in its result, since that list compares a replay with a recording.
 
@@ -575,7 +579,7 @@ A flow that holds a seat and then fails to charge the card has to release the se
 Two rules decide when an undo runs:
 
 - **Any later `Failure` sets it off.** If the run ends in a `Failure`, at this step or any step after it, the undo runs. The caller still gets the original `Failure`. If the run succeeds, nothing is undone.
-- **A bug sets off nothing.** A run that rejects because of a bug undoes nothing, and neither does a crash. A recovery job undoes those, with the same steps.
+- **A bug sets off nothing.** A run that rejects because of a bug undoes nothing, and neither does a crash. A recovery job undoes those, with the same steps. [A recovery job for runs that rejected](guides/failures.md#a-recovery-job-for-runs-that-rejected) has one to copy.
 
 ```js
 import { Undo, configureEffect } from 'pure-effect';
@@ -624,10 +628,11 @@ assert.equal(result.error.code, 'card_declined');
 assert.deepEqual(answer.names(), ['cmdHoldSeat', 'cmdChargeCard', 'cmdReleaseSeat']);
 ```
 
-Four things to get right:
+Five things to get right:
 
 - **Make the undo safe when there is nothing to undo.** The undo also runs when its own step fails, since a call that timed out may have gone through. So release by ID, and refund by ID. The undo gets the step's `Failure` as its second argument, so it can skip a refund after a refusal that left nothing behind.
 - **Choose one `Undo` per step, or one around a unit.** One per step suits undos that do not depend on each other, such as releasing a seat and refunding a charge. When they do depend on each other, wrap the whole unit in one `Undo`, and make its undo a pipeline, which stops at its first `Failure`. Putting stock back into the source only once it has come out of the destination is such a unit. Once a unit succeeds, its `Undo` drops the undos inside it, and only its own undo runs on a later failure, so that undo must put back everything in the unit.
+- **Put `Retry` inside `Undo`.** `Undo(Retry(step), undo)` undoes once, after the `Retry` has given up or a later step failed. The other order, `Retry(Undo(step, undo))`, undoes each failed attempt before the next, so a charge that timed out is refunded and then made again. Choose it only where an attempt must be put back before the next one starts; see [When undos run](REFERENCE.md#when-undos-run).
 - **Protect work past the point of no return.** Once a booking is made, a later step such as publishing an event must not undo it. Wrap the work up to that point in `Final`, as below, so nothing after it can undo that work. If the caller must not see that later step fail either, give it an `onExhausted` that returns a `Success`.
 - **Report a failed undo to a person.** A failed undo is not in the run's result. Wire `onUndoFailed` once, at startup, to something that reaches a person, as the example does. A flag or a table nobody reads tells nobody.
 
@@ -654,6 +659,10 @@ await replayEffect(bookAndPublish(booking), publishFails, { context: { bookingId
 // The publish failed, and the seat was not released.
 assert.deepEqual(publishFails.names(), ['cmdHoldSeat', 'cmdChargeCard', 'cmdPublishBooked']);
 ```
+
+Keep a test like this even when nothing after the unit can fail today. In the test, put a step that returns a `Failure` after the unit, so a change that drops `Final` fails it.
+
+A unit whose undos depend on each other, made final, is `Final(Undo(unit, undo))`. The [recovery job template](guides/failures.md#a-recovery-job-for-runs-that-rejected) builds one, and its job runs the same undo for a run that rejected.
 
 [Undoing work when a flow fails](guides/failures.md#undoing-work-when-a-flow-fails) has the rest, including a recovery job. Exact rules: [`Undo`](REFERENCE.md#undoeffect-undo) and [`Final`](REFERENCE.md#finaleffect).
 
