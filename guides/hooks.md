@@ -108,6 +108,61 @@ In tests, call `configureEffect()` with no arguments in a `beforeEach`, so a tes
 
 Exact rules: [per-call hooks](../REFERENCE.md#per-call-hooks).
 
+## Cancelling a Run
+
+A `Parallel` cancels only its own branches. Nothing cancels a whole run for you. To stop a run when its request is cancelled, as when a client disconnects, veto its next Command from an `onBeforeCommand` hook. A veto is a stop: no `Retry` tries it again, no `onExhausted` runs, and the run ends in a `Failure` holding what the hook threw. The run's undos then run, so let undo steps through, or the veto refuses them too.
+
+The hook below is passed for one call, since the signal belongs to one request. The services are stand-ins, and the client disconnects while its seat is being held:
+
+```js
+// Stops the run at its next Command once the request is cancelled. Undo steps go through, so the run can put back what it did.
+const stopWhenCancelled = (signal) => (command, context, step) => {
+    if (!step.undo) signal.throwIfAborted();
+};
+
+const request = new AbortController();
+const calls = [];
+const seats = {
+    hold: async () => {
+        calls.push('hold');
+        request.abort(new Error('Client went away.'));
+        return { held: true };
+    },
+    release: async () => {
+        calls.push('release');
+        return { released: true };
+    }
+};
+const fares = {
+    charge: async () => {
+        calls.push('charge');
+        return { charged: true };
+    }
+};
+
+const holdSeat = (bookingId) =>
+    Undo(
+        Command(() => seats.hold(bookingId), { name: 'cmdHoldSeat' }),
+        () => Command(() => seats.release(bookingId), { name: 'cmdReleaseSeat' })
+    );
+const chargeFare = (bookingId) => Command(() => fares.charge(bookingId), { name: 'cmdChargeFare' });
+
+const bookTrip = effectGen(function* (bookingId) {
+    yield* step(holdSeat(bookingId));
+    return yield* step(chargeFare(bookingId));
+});
+
+const result = await runEffect(bookTrip('bk_1'), {}, { onBeforeCommand: stopWhenCancelled(request.signal) });
+assert.equal(result.error.message, 'Client went away.');
+assert.deepEqual(calls, ['hold', 'release']); // the fare was never charged, and the seat was released
+```
+
+Don't cancel by having a Command's function read the signal and throw. That throw counts as a call that broke, so a `Retry` around it tries again, then runs `onExhausted`, and the flow goes on after the request was cancelled. To stop the call that is running sooner, pass it the signal as well, through the context or the function that builds the flow, and keep the hook to decide what happens next.
+
+The hook stops the run only at its next Command. A call already running finishes, and a `Retry` that is waiting finishes its wait first. As with any veto, the trace has no entry for the vetoed Command, so a replay of a cancelled run stops there.
+
+Exact rules: [`onBeforeCommand`](../REFERENCE.md#configureeffectconfigs) and [cancellation and the signal](../REFERENCE.md#cancellation-and-the-signal).
+
 ## Tracing with OpenTelemetry
 
 The telemetry example opens a span for each run, a child span for each Command, and one for each `Parallel` around its branches' spans. Spans carry names, timings and status, never values, so nothing a step returns reaches your tracing backend.

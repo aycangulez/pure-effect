@@ -9,7 +9,8 @@
 //    for `onRun` and `recordEffect`; and `step` and `effectGen`, which build a flow from a generator function.
 // 3. Configuration: the hook types and their defaults, `configureEffect` and its layers, and `chainHooks`, which
 //    merges them.
-// 4. Running flows: the helpers `Retry`, `Parallel`, `Undo` and Commands run on; `interpret`, which builds a run's
+// 4. Running flows: the helpers `Retry`, `Parallel`, `Undo` and Commands run on, `segmentsOf` among them, which reads
+//    the paths they write for replay to match; `interpret`, which builds a run's
 //    `Runtime`, then `stopAt`, which tells a waiting generator flow its step stopped, `ownRun`, which builds a
 //    generator flow again for each execution after its first, `mayStartUndo`, which says whether a branch may start an
 //    undo, `decideStart`, which decides it, from the record in a replay, and tells `onUndoStart`, `rollback`, which
@@ -1574,18 +1575,77 @@ const runBounded = async (tasks, limit) => {
 };
 
 /**
- * The number after `mark` in each segment of a path that has one, in order: the branches along it for `p`, and the
- * attempts for `r`. A fallback's `rf` has no number, so it gives none.
+ * What a segment of a path opened. A path names a step by the positions that lead to it: `0p1/2r0/1` is the step at
+ * position 1, in attempt 0 of the Retry at position 2, in branch 1 of the Parallel at position 0. Its last segment is
+ * the step itself: a Command's position, a Parallel's decision (`2p`), or an undo's start decision (`2s1`).
+ * @typedef {'Command' | 'Branch' | 'Decision' | 'Attempt' | 'Fallback' | 'UndoStep' | 'Undo' | 'UndoStart'} SegmentKind
+ */
+
+/**
+ * One segment of a path: its text, the prefix before it, the position of its node, which is `at` and `step` together,
+ * what it opened, and its number, which is the branch, the attempt or the deciding boundary's depth.
+ * @typedef {{
+ *   text: string,
+ *   at: string,
+ *   node: string,
+ *   step: number,
+ *   kind: SegmentKind,
+ *   n: number | undefined
+ * }} PathSegment
+ */
+
+/**
+ * A segment's grammar, the one place it is written: a position, then `p` and a branch (or nothing, for a Parallel's
+ * decision), `r` and an attempt, `rf` for a fallback, `d` for an Undo's step, `u` for its undo, or `s` and a depth
+ * for an undo's start decision. `execute`, `runRetry`, `runParallel` and `decideStart` write the segments.
+ */
+const segmentFormat = /^(\d+)(?:p(\d*)|r(\d+)|(rf)|([du])|s(\d+))?$/;
+
+/**
+ * Reads a path into its segments. Every reading of a path in this file goes through it, so the format changes in one
+ * place. A path not in the format, as a hand-built trace can hold, gives none, so it is never judged by its shape.
+ * @param {string} path
+ * @returns {PathSegment[]}
+ */
+const segmentsOf = (path) => {
+    /** @type {PathSegment[]} */
+    const segments = [];
+    let at = '';
+    for (const text of path.split('/')) {
+        const match = segmentFormat.exec(text);
+        if (!match) return [];
+        const [, step, branch, attempt, fallback, undo, depth] = match;
+        /** @type {SegmentKind} */
+        let kind = 'Command';
+        if (branch !== undefined) kind = branch ? 'Branch' : 'Decision';
+        else if (attempt) kind = 'Attempt';
+        else if (fallback) kind = 'Fallback';
+        else if (undo) kind = undo === 'd' ? 'UndoStep' : 'Undo';
+        else if (depth) kind = 'UndoStart';
+        const number = branch || attempt || depth;
+        segments.push({
+            text,
+            at,
+            node: `${at}${step}`,
+            step: Number(step),
+            kind,
+            n: number ? Number(number) : undefined
+        });
+        at += `${text}/`;
+    }
+    return segments;
+};
+
+/**
+ * The number of each segment of `kind` along a path, in order: the branches along it, or the attempts. A fallback is
+ * not an attempt, so it gives none.
  * @param {string | undefined} path
- * @param {'p' | 'r'} mark
+ * @param {'Branch' | 'Attempt'} kind
  * @returns {number[]}
  */
-const numbersAlong = (path, mark) =>
+const numbersAlong = (path, kind) =>
     typeof path === 'string'
-        ? path
-              .split('/')
-              .flatMap((segment) => new RegExp(`^\\d+${mark}(\\d+)$`).exec(segment)?.slice(1) ?? [])
-              .map(Number)
+        ? segmentsOf(path).flatMap((segment) => (segment.kind === kind ? [/** @type {number} */ (segment.n)] : []))
         : [];
 
 /**
@@ -1594,14 +1654,14 @@ const numbersAlong = (path, mark) =>
  * @param {string | undefined} path
  * @returns {number[]}
  */
-const branchesOf = (path) => numbersAlong(path, 'p');
+const branchesOf = (path) => numbersAlong(path, 'Branch');
 
 /**
- * Whether a path runs inside an undo: one of its segments is `<n>u`, which `rollback` opens for each undo.
+ * Whether a path runs inside an undo: one of its segments is an undo, which `rollback` opens for each.
  * @param {string} path
  * @returns {boolean}
  */
-const insideUndo = (path) => path.split('/').some((segment) => /^\d+u$/.test(segment));
+const insideUndo = (path) => segmentsOf(path).some((segment) => segment.kind === 'Undo');
 
 /**
  * What a step hook is told about the step at `path`: the attempt at each Retry along it, outermost first and 0 for a
@@ -1612,7 +1672,7 @@ const insideUndo = (path) => path.split('/').some((segment) => /^\d+u$/.test(seg
  * @returns {StepInfo}
  */
 const stepInfo = (path, meta) => {
-    const info = { attempts: numbersAlong(path, 'r'), branches: branchesOf(path), meta };
+    const info = { attempts: numbersAlong(path, 'Attempt'), branches: branchesOf(path), meta };
     return insideUndo(path) ? { ...info, undo: true } : info;
 };
 
@@ -2423,7 +2483,10 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
  * @param {string} path
  * @returns {string}
  */
-const withoutAttempt = (path) => path.replace(/r\d+\//g, 'r/');
+const withoutAttempt = (path) =>
+    segmentsOf(path)
+        .map((segment) => (segment.kind === 'Attempt' ? `${segment.step}r` : segment.text))
+        .join('/');
 
 /**
  * Records a Command in each undo running around it, unless it belongs to a rollback inside that undo: as the last
@@ -3044,11 +3107,12 @@ const entryThrew = (entry) => entry.threw === true || 'error' in entry;
 const hasPath = (step) => typeof step.path === 'string';
 
 /**
- * Whether a path lies inside a Parallel branch, which a `p` followed by the branch number marks.
+ * Whether a path lies inside a Parallel branch.
  * @param {string | undefined} path
  * @returns {boolean}
  */
-const isInsideParallel = (path) => typeof path === 'string' && /p\d+\//.test(path);
+const isInsideParallel = (path) =>
+    typeof path === 'string' && segmentsOf(path).some((segment) => segment.kind === 'Branch');
 
 /** @typedef {'Command' | 'Retry' | 'Parallel' | 'Undo'} NodeKind */
 
@@ -3059,18 +3123,18 @@ const isInsideParallel = (path) => typeof path === 'string' && /p\d+\//.test(pat
  * @param {string} path
  * @returns {[string, NodeKind][]}
  */
-const nodesAlong = (path) => {
-    /** @type {[string, NodeKind][]} */
-    const nodes = [];
-    let prefix = '';
-    for (const segment of path.split('/')) {
-        const match = /^(\d+)(?:(p)\d*|(r)(?:\d+|f)|([du]|s\d+))?$/.exec(segment);
-        if (!match) return [];
-        const [, step, parallel, retry, undo] = match;
-        nodes.push([prefix + step, parallel ? 'Parallel' : retry ? 'Retry' : undo ? 'Undo' : 'Command']);
-        prefix += `${segment}/`;
-    }
-    return nodes;
+const nodesAlong = (path) => segmentsOf(path).map((segment) => [segment.node, nodeKinds[segment.kind]]);
+
+/** The kind of node each kind of segment belongs to. @type {Record<SegmentKind, NodeKind>} */
+const nodeKinds = {
+    Command: 'Command',
+    Branch: 'Parallel',
+    Decision: 'Parallel',
+    Attempt: 'Retry',
+    Fallback: 'Retry',
+    UndoStep: 'Undo',
+    Undo: 'Undo',
+    UndoStart: 'Undo'
 };
 
 /** What `replayEffect` takes in place of a Resolver, as its messages name it. */
@@ -3149,14 +3213,14 @@ const isDecisionEntry = (entry) =>
  * @returns {boolean}
  */
 const isUndoStartEntry = (entry) =>
-    entry.command === 'Undo' && typeof entry.path === 'string' && /\ds\d+$/.test(entry.path);
+    entry.command === 'Undo' && typeof entry.path === 'string' && segmentsOf(entry.path).at(-1)?.kind === 'UndoStart';
 
 /**
  * The path of the undo a decision's path is about: `0p1/0s2` decides the undo at `0p1/0u/`.
  * @param {string} path
  * @returns {string}
  */
-const undoOfDecision = (path) => path.replace(/s\d+$/, 'u/');
+const undoOfDecision = (path) => `${/** @type {PathSegment} */ (segmentsOf(path).at(-1)).node}u/`;
 
 /**
  * Builds a Resolver for the reference trace format; `replayEffect` is its only caller. A trace whose entries all
@@ -3193,10 +3257,9 @@ const throwIfUndoUndecided = (entries) => {
         entries.filter(isUndoStartEntry).map((e) => undoOfDecision(/** @type {string} */ (e.path)))
     );
     for (const { path } of entries) {
-        let prefix = '';
-        for (const segment of /** @type {string} */ (path).split('/').slice(0, -1)) {
-            prefix += `${segment}/`;
-            if (!/^\d+u$/.test(segment) || decided.has(prefix)) continue;
+        for (const segment of segmentsOf(/** @type {string} */ (path)).slice(0, -1)) {
+            const prefix = `${segment.at}${segment.text}/`;
+            if (segment.kind !== 'Undo' || decided.has(prefix)) continue;
             throw replayError(
                 `Trace holds steps of the undo at path '${prefix}' and no decision to start it, so it was recorded ` +
                     "without the recorder's onUndoStart. Where you wire a recorder by hand, install its hooks, as " +
@@ -3290,15 +3353,10 @@ const lastAttemptsBeforeFallback = (entries) => {
     const fellBack = new Set();
     for (const { path } of entries) {
         if (typeof path !== 'string') continue;
-        let prefix = '';
-        for (const segment of path.split('/').slice(0, -1)) {
-            const retry = /^(\d+)r(\d+|f)$/.exec(segment);
-            if (retry) {
-                const at = prefix + retry[1];
-                if (retry[2] === 'f') fellBack.add(at);
-                else lastAttempt.set(at, Math.max(lastAttempt.get(at) ?? 0, Number(retry[2])));
-            }
-            prefix += `${segment}/`;
+        for (const { kind, node, n } of segmentsOf(path).slice(0, -1)) {
+            if (kind === 'Fallback') fellBack.add(node);
+            if (kind === 'Attempt')
+                lastAttempt.set(node, Math.max(lastAttempt.get(node) ?? 0, /** @type {number} */ (n)));
         }
     }
     return new Map([...lastAttempt].filter(([at]) => fellBack.has(at)));
@@ -3369,19 +3427,16 @@ const throwIfReshaped = (recorded, step) => {
  */
 const throwIfRetriedPast = (recorded, step) => {
     if (typeof step.path !== 'string') return;
-    let prefix = '';
-    for (const segment of step.path.split('/').slice(0, -1)) {
-        const retry = /^(\d+)r(\d+)$/.exec(segment);
-        const at = retry ? prefix + retry[1] : '';
+    for (const { kind, node: at, n } of segmentsOf(step.path).slice(0, -1)) {
+        const attempt = /** @type {number} */ (n);
         const last = recorded.gaveUpAfter.get(at);
-        if (retry && last !== undefined && Number(retry[2]) > last) {
+        if (kind === 'Attempt' && last !== undefined && attempt > last) {
             throw timeParadoxAt(
                 `path '${at}'`,
-                `this Retry asks for attempt ${retry[2]}, and the trace recorded it giving up after attempt ${last}.`,
-                { index: step.index, path: at, expected: last, actual: Number(retry[2]) }
+                `this Retry asks for attempt ${attempt}, and the trace recorded it giving up after attempt ${last}.`,
+                { index: step.index, path: at, expected: last, actual: attempt }
             );
         }
-        prefix += `${segment}/`;
     }
 };
 
@@ -3396,11 +3451,8 @@ const throwIfRetriedPast = (recorded, step) => {
 const throwIfAttemptUnrecorded = (recorded, step) => {
     if (typeof step.path !== 'string') return;
     const recordedUnder = (/** @type {string} */ prefix) => recorded.entries.some((e) => e.path?.startsWith(prefix));
-    let prefix = '';
-    for (const segment of step.path.split('/').slice(0, -1)) {
-        const retry = /^(\d+)r(\d+)$/.exec(segment);
-        const attempt = retry ? Number(retry[2]) : 0;
-        const at = retry ? prefix + retry[1] : '';
+    for (const { kind, node: at, n } of segmentsOf(step.path).slice(0, -1)) {
+        const attempt = kind === 'Attempt' ? /** @type {number} */ (n) : 0;
         if (attempt > 0 && !recordedUnder(`${at}r${attempt}/`) && recordedUnder(`${at}r${attempt - 1}/`)) {
             throw replayError(
                 `Trace has no step at path '${step.path}' for '${step.name}', which is attempt ${attempt} of the ` +
@@ -3410,7 +3462,6 @@ const throwIfAttemptUnrecorded = (recorded, step) => {
                 { command: step.name, index: step.index, path: step.path }
             );
         }
-        prefix += `${segment}/`;
     }
 };
 
@@ -3439,15 +3490,16 @@ const firstStepIn = (entries, at, kind) => {
  * @param {string | undefined} stepPath
  * @returns {boolean}
  */
-const stoppedInProduction = (recorded, stepPath) =>
-    typeof stepPath === 'string' &&
-    recorded.cancellations.some((e) => {
-        const at = /** @type {string} */ (e.path);
-        const rest = stepPath.startsWith(at) ? stepPath.slice(at.length) : '';
-        const branch = /^(\d+)\//.exec(rest);
-        if (branch === null || /(^|\/)\d+u\//.test(rest)) return false;
-        return e.result.branch === null || Number(branch[1]) !== e.result.branch;
+const stoppedInProduction = (recorded, stepPath) => {
+    if (typeof stepPath !== 'string') return false;
+    const segments = segmentsOf(stepPath);
+    return recorded.cancellations.some((e) => {
+        // The branch of the cancelled Parallel the step lies in, and the steps inside it.
+        const i = segments.findIndex((segment) => segment.kind === 'Branch' && `${segment.node}p` === e.path);
+        if (i === -1 || segments.slice(i + 1, -1).some((segment) => segment.kind === 'Undo')) return false;
+        return e.result.branch === null || segments[i].n !== e.result.branch;
     });
+};
 
 /**
  * Matches steps to entries in order, for a trace without paths. That is exact for a sequential flow, but completion
@@ -4026,33 +4078,33 @@ const narrationTree = (narrated, decisionAt) => {
     /** @type {StepSequence} */
     const root = new Map();
     for (const entry of narrated) {
-        const segments = (entry.step.path ?? String(entry.step.index)).split('/');
+        const segments = segmentsOf(entry.step.path ?? String(entry.step.index));
         let sequence = root;
-        let prefix = '';
         for (const segment of segments.slice(0, -1)) {
-            const [, position, kind, group, undo] = /** @type {RegExpExecArray} */ (
-                /^(\d+)(?:([pr])(\d+|f)|([du]))$/.exec(segment)
-            );
-            let node = /** @type {Exclude<StepNode, { kind: 'step' }> | undefined} */ (sequence.get(Number(position)));
+            let node = /** @type {Exclude<StepNode, { kind: 'step' }> | undefined} */ (sequence.get(segment.step));
             if (node === undefined) {
                 node = {
-                    kind: undo ? 'Undo' : kind === 'p' ? 'Parallel' : 'Retry',
-                    decisionPath: `${prefix}${position}p`,
+                    kind: /** @type {'Parallel' | 'Retry' | 'Undo'} */ (nodeKinds[segment.kind]),
+                    decisionPath: `${segment.node}p`,
                     groups: new Map()
                 };
-                sequence.set(Number(position), node);
+                sequence.set(segment.step, node);
             }
             // The fallback sorts after every attempt, and an Undo's undo after its step.
-            const key = undo ? Number(undo === 'u') : group === 'f' ? Infinity : Number(group);
+            const key =
+                segment.kind === 'Fallback'
+                    ? Infinity
+                    : segment.kind === 'UndoStep' || segment.kind === 'Undo'
+                      ? Number(segment.kind === 'Undo')
+                      : /** @type {number} */ (segment.n);
             let inner = node.groups.get(key);
             if (inner === undefined) {
                 inner = new Map();
                 node.groups.set(key, inner);
             }
             sequence = inner;
-            prefix += `${segment}/`;
         }
-        sequence.set(Number(segments[segments.length - 1]), { kind: 'step', narrated: entry });
+        sequence.set(/** @type {PathSegment} */ (segments.at(-1)).step, { kind: 'step', narrated: entry });
     }
     const nodeLine = (/** @type {Exclude<StepNode, { kind: 'step' }>} */ node) => {
         if (node.kind !== 'Parallel') return node.kind;

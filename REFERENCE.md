@@ -99,6 +99,8 @@ A function gets the signal only when it declares a parameter without a default v
 
 That rule catches a function passed by name whose first parameter is optional and has no default. `function listUsers(page) { page ??= 1; return db.users(page); }` gets the signal as its page inside a `Parallel`, and nothing outside one. Wrap such a function, as in `Command(() => listUsers())`. In TypeScript, a function whose first parameter cannot be an `AbortSignal` does not compile as a Command.
 
+Nothing cancels a whole run, and no signal reaches a Command outside a `Parallel`. To stop a run when its request is cancelled, veto its next Command from `onBeforeCommand`, letting undo steps through; see [Cancelling a Run](guides/hooks.md#cancelling-a-run). A Command whose function throws because a signal of its own fired is an I/O fault, which `Retry` tries again and `onExhausted` handles.
+
 #### Undoing under `settled`
 
 Wrap each branch's step in `Undo` first; see [`Undo`](#undoeffect-undo). The rules below are for an undo written by hand in `next`, for one that cannot be made safe to run when there is nothing to undo.

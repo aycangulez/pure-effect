@@ -108,7 +108,7 @@ Either way, the caller gets a `Failure` once the flow gives up. A call that thro
 
 After a `Retry` gives up, the `Failure` holds `{ retryExhausted, lastError, retries }`, with the last error thrown as `lastError`. When a call throws an error the flow should decide on, such as a declined card, catch it inside the Command's function and return it, or have `Retry` give up on it with `retryIf`; [Which Errors Are Data](guides/failures.md#which-errors-are-data) shows both.
 
-**4. Test it without mocks.** A flow is plain objects. Hand a step the answer you choose and check what it returns:
+**4. Test it without mocks.** A flow is plain data. Hand a step the answer you choose and check what it returns:
 
 ```js
 // The email is taken, so the flow stops here. No database was touched.
@@ -118,7 +118,7 @@ assert.deepEqual(taken, Failure('Email already in use.'));
 
 [Testing Without Mocks](#testing-without-mocks) shows each kind of test, and how to run a whole flow with no I/O.
 
-**5. Run it.** `runEffect` makes the calls and returns a `Success` or a `Failure`. It is the only place a call is made, so it sits at the edge of your app. A bug in a step before the first Command throws from `registerUserFlow(input)` itself, as the flow is built, so a `try` that should catch it goes around that call too:
+**5. Run it.** `runEffect` makes the calls and returns a `Success` or a `Failure`. It is the only place a call is made, so it sits at the edge of your app. A bug in a step before the first Command throws from `registerUserFlow(input)` itself, as the flow is built, so put that call inside your `try` too:
 
 ```js
 async function registerUser(input) {
@@ -179,7 +179,7 @@ Cleanup that a `finally` would do goes outside the flow, in a `try`/`finally` ar
 
 `cmdFindUser` is the named function `() => db.findUser(email)`, and `findUser` stands for a step that returns the Command, as `ensureEmailAvailable` does in the Quick Start. A `catch` around `yield*` can log and rethrow, but it cannot recover; see [Which Errors Are Data](guides/failures.md#which-errors-are-data).
 
-One rule is behind both columns: each decision lives in a small step function that receives the answer it depends on and returns `Success` or `Failure`. JavaScript cannot stop the code between two steps from doing I/O, so keeping decisions there makes a call that does I/O stand out, lets a test call each decision directly with no mock, and lets a replay run every decision again against the recorded answers. A flow has more small functions than its `async` version for that reason. A pipeline joins the steps with `effectPipe`; a generator flow puts them in order with `yield*`. An `if` around a `yield*` works, but it can be tested only by walking the whole flow, so keep the body to putting steps in order. A `for` loop that runs a step for each item decides nothing, so it is fine.
+One rule is behind both columns: each decision lives in a small step function that receives the answer it depends on and returns `Success` or `Failure`. JavaScript cannot stop the code between two steps from doing I/O, so keeping decisions there makes a call that does I/O stand out, lets a test call each decision directly with no mock, and lets a replay run every decision again against the recorded answers. A flow has more small functions than its `async` version for that reason. A pipeline joins the steps with `effectPipe`; a generator flow puts them in order with `yield*`. An `if` around a `yield*` works, but leave decisions to step functions: each one then reads, tests and reuses on its own, and the body stays a list of steps. A `for` loop that runs a step for each item decides nothing, so it is fine.
 
 The Quick Start's `registerUserFlow` is this function, translated row by row: each `await` became a Command, the code after it became that Command's `next`, and each `throw` became a `Failure`.
 
@@ -249,13 +249,13 @@ assert.deepEqual(welcoming.next({ sent: true }), Success({ user, workspace }));
 
 A simple rule: if a step needs a result from further back than the step before it, use a generator. You can mix the two, so the rest of the flow can stay a pipeline. As a pipeline, a named step passes the user and the workspace on together; see [Composing Larger Flows](#composing-larger-flows). In either form, keep decisions in step functions, as `registerUserFlowGen` does, so each can be tested on its own.
 
-The body can run more than once: for each `Retry` attempt and each run, as an `async` function does when called again, and when a test walks a second branch. So keep it to its own variables, and get `Date.now()` or a random ID from a Command, so a replay gets the recorded one. [REFERENCE.md](REFERENCE.md#what-runs-once-and-what-runs-again) covers when it runs again, how a `catch` or `finally` in it behaves when a step stops the flow, and the mistakes `effectGen` catches.
+The body runs again from the top for each `Retry` attempt and each run of the flow, as an `async` function does when called again. A test that walks a second branch, handing an earlier step another answer, runs it again too. So keep it to its own variables, and get `Date.now()` or a random ID from a Command, so a replay gets the recorded one. [REFERENCE.md](REFERENCE.md#what-runs-once-and-what-runs-again) covers when it runs again, how a `catch` or `finally` in it behaves when a step stops the flow, and the mistakes `effectGen` catches.
 
 A `catch` around `yield*` can log and rethrow, but it cannot recover. To handle an error, catch it inside the Command's function and return it as data, as [Which Errors Are Data](guides/failures.md#which-errors-are-data) shows.
 
 ## Testing Without Mocks
 
-A flow is plain objects, so a test can check what it will do without running it. The tests below use `registerUserFlow` and `ensureEmailAvailable` from the [Quick Start](#quick-start).
+A flow is plain data, so a test can check what it will do without running it. The tests below use `registerUserFlow` and `ensureEmailAvailable` from the [Quick Start](#quick-start).
 
 Validation runs as soon as the flow is built, so testing it needs nothing else:
 
@@ -276,7 +276,7 @@ assert.deepEqual(ensureEmailAvailable(input).next(null), Success(input));
 assert.deepEqual(ensureEmailAvailable(input).next({ id: 1 }), Failure('Email already in use.'));
 ```
 
-Then test the flow: the right calls, in the right order. Handing each Command's `next` the answer you choose, and checking the step it returns, is called walking the flow; nothing runs. `commandName` gives the name a Command is recorded under:
+Then test the flow: the right calls, in the right order. Walking the flow means handing each Command's `next` the answer you choose and checking the step it returns. Nothing runs. `commandName` gives the name a Command is recorded under:
 
 ```js
 import { commandName } from 'pure-effect';
@@ -293,7 +293,7 @@ Write both kinds: only a step test sees the value passed from one step to the ne
 
 A walk meets a `Retry`, a `Parallel` or an `Undo` as a step of its own. A `Retry` holds the step it repeats as `effect`, a `Parallel` holds its branches as `effects`, an `Undo` holds its step as `effect` and the function that builds its undo as `undo`, and the `next` of each is the rest of the flow. The walks in [Writing Loops](#writing-loops) and [Undoing what succeeded when a branch fails](guides/failures.md#undoing-what-succeeded-when-a-branch-fails) go through each.
 
-So a flow does not always start with a Command. One that reads the context first starts with an `Ask`, whose `next` takes the context. Check each step's `type` as the walk goes, since `commandName` takes only a Command:
+A flow does not always start with a Command, either. One that reads the context first starts with an `Ask`, whose `next` takes the context. Check each step's `type` as the walk goes, since `commandName` takes only a Command:
 
 ```js
 // Reads the tenant's region from the context, then retries the lookup.
@@ -310,7 +310,7 @@ assert.equal(retried.type, 'Retry');
 assert.equal(commandName(retried.effect), 'cmdLoadPlan'); // the Command the Retry repeats
 ```
 
-A generator flow is tested the same way. Its decisions are in step functions, which get the step tests, and a walk or a whole-flow run works on `registerUserFlowGen` as it does on `registerUserFlow`. A walk straight through runs the body once, and walking a second branch runs it again.
+A generator flow is tested the same way: test its step functions as above, and walk it or run it whole as you would `registerUserFlow`. A walk straight through runs the body once, and walking a second branch runs it again.
 
 Tests cannot see inside a Command's function without running it. If `cmdFindUser` said `db.findUser(input.name)` instead of `input.email`, every test on this page would still pass. Keep those functions to a single call, and let an integration test cover them, with the services passed in as [Passing Runtime Context](#passing-runtime-context) shows.
 
@@ -365,7 +365,7 @@ const answerByZone = answers({
 });
 ```
 
-`answers` returns an ordinary `Resolver`, so a test can also write one by hand: a function that gets each step, with its `name`, `path` and `branches`, and returns `{ result }`, `{ error }`, or `undefined`. A `Parallel` asks about its own decision too, under the name `'Parallel'`. A table leaves that name out, so the branches run as written. A flow that undoes work asks whether each undo starts, under the name `'Undo'`, which a table may leave out outside every `Parallel`; [`pure-effect/testing`](REFERENCE.md#pure-effecttesting) says when to answer it.
+`answers` returns an ordinary `Resolver`, so a test can also write one by hand: a function that gets each step, with its `name`, `path` and `branches`, and returns `{ result }`, `{ error }`, or `undefined`. A `Parallel` asks about its own decision too, under the name `'Parallel'`. A table leaves that name out, so the branches run as written. A flow that undoes work asks whether each undo starts, under the name `'Undo'`. A table can leave that name out unless the undo is inside a `Parallel`; [`pure-effect/testing`](REFERENCE.md#pure-effecttesting) says when to answer it.
 
 ## Rules for Writing a Flow
 
@@ -425,7 +425,7 @@ const findProductGen = effectGen(function* (productId) {
 });
 ```
 
-Recording stores the context alongside the trace, so `Ask` replays with the values the original request saw. That makes the context a fit for a request's own time, read once in the shell, as in `{ now: Date.now() }`. Time a flow reads as it goes, such as after a slow call, comes from a Command.
+Recording stores the context alongside the trace, so `Ask` replays with the values the original request saw. That makes it the place for the time a request started, read once where you call `runEffect`, as in `{ now: Date.now() }`. A time the flow reads later, such as after a slow call, comes from a Command.
 
 Keep the context to plain values such as IDs, flags and settings. Recording copies it into every trace, so a database client or connection pool in it puts its connection string there. Reach a service from the Command's function, as `findProduct` reaches `db`. To run a flow against fakes or a test database, have the function that builds it take the services, and pass them in the test:
 
@@ -636,7 +636,7 @@ Five things to get right:
 - **Protect work past the point of no return.** Once a booking is made, a later step such as publishing an event must not undo it. Wrap the work up to that point in `Final`, as below, so nothing after it can undo that work. If the caller must not see that later step fail either, give it an `onExhausted` that returns a `Success`.
 - **Report a failed undo to a person.** A failed undo is not in the run's result. Wire `onUndoFailed` once, at startup, to something that reaches a person, as the example does. A flag or a table nobody reads tells nobody.
 
-`Final(unit)` makes a unit final where it is used. If the unit fails, its own undos run. Once it has succeeded, nothing later in the run undoes it:
+`Final(unit)` turns a unit into a point of no return. If the unit fails, its own undos run. Once it has succeeded, nothing later in the run undoes it:
 
 ```js
 import { Final } from 'pure-effect';
@@ -750,6 +750,8 @@ In TypeScript, write the parameter as optional: `(signal?: AbortSignal) =>`. Out
 
 A function passed by name gets the signal too. Inside a `Parallel`, `Command(listUsers)` calls `listUsers(signal)`. If `listUsers(page)` treats `page` as optional, it gets the signal as its page. Wrap such a function: `Command(() => listUsers())`.
 
+A `Parallel` cancels only its own branches. To stop a whole run when its request is cancelled, see [Cancelling a Run](guides/hooks.md#cancelling-a-run).
+
 Branches built by the same function share their Commands' names. A trace tells them apart by their path, so recording and replay work. A test that answers Commands by name, though, gives every branch the same answer. To answer each branch differently, give each Command its own `meta.name`, or answer by `path`. With no `next`, `meta` can come second: `Command(cmdQuote, { name: 'cmdQuote:ups' })`.
 
 When one branch fails after another has already done something, such as charging a card, wrap that branch's step in `Undo`; see [Undoing Work When a Flow Fails](#undoing-work-when-a-flow-fails).
@@ -760,7 +762,7 @@ Exact rules: [`Parallel`](REFERENCE.md#paralleleffects-next-options).
 
 `effectPipe` runs steps in a straight line. Branching and joining use the same pieces:
 
-**A step can return a sub-pipeline.** `effectPipe(...)(value)` returns an Effect like any other, so a step can branch into another flow. A `Failure` in that flow stops the outer pipeline too:
+**A step can return a sub-pipeline.** `effectPipe(...)(value)` is a flow like any other, so a step can return it to branch. A `Failure` in that flow stops the outer pipeline too:
 
 ```js
 const processOrder = (order) => (order.isGift ? giftFlow(order) : standardFlow(order));
@@ -789,7 +791,7 @@ const applyLoyaltyDiscount = (orderId) =>
 
 **Pass only what the next steps need.** Avoid one object that collects everything computed so far. When a step's input is all it gets, it cannot depend on a value from far upstream without showing it, stale fields do not linger, and two steps cannot clash over the same key. Data also lives only as long as the flow needs it, which matters for credentials and personal data. In TypeScript, it keeps the pipeline type-checked: if an upstream step changes what it returns, the step that reads the value fails to compile instead of getting `undefined` at runtime.
 
-In a generator flow, the same three patterns read as follows. A step that branches into another flow is yielded like any other, as in `yield* step(processOrder(order))`. Values that do not depend on each other are joined with `const [cart, user] = yield* step(Parallel([fetchCart(input.cartId), fetchUser(input.userId)]))`. Values that do are variables, with no step to pass them on together; see [Choosing between the two forms](#choosing-between-the-two-forms). Keep each decision in a step function that takes only what it needs, as the advice above says for a pipeline's steps.
+In a generator flow, the same three patterns read as follows. A step that branches into another flow is yielded like any other, as in `yield* step(processOrder(order))`. Values that do not depend on each other are joined with `const [cart, user] = yield* step(Parallel([fetchCart(input.cartId), fetchUser(input.userId)]))`. Values that do are plain variables, and need no step to pass them on together; see [Choosing between the two forms](#choosing-between-the-two-forms). Keep each decision in a step function that takes only what it needs, as the advice above says for a pipeline's steps.
 
 ### Ending a flow early without an error
 
@@ -955,5 +957,5 @@ Exact rules: [loops](REFERENCE.md#loops).
 - **Replay checks the path, not the values.** Every result comes from the recording, so a replay cannot check a fix that changes what a flow computes. See [What a replay cannot check](guides/time-travel.md#what-a-replay-cannot-check).
 - **A trace keeps data, not objects.** A replayed value is what JSON stores: a class instance loses its methods, a `Date` becomes a string, and a thrown error comes back as a plain `Error`, so check `error.name` rather than `instanceof`. A `retryIf` that decides by class gives up in a replay where the run tried again, and an undo that decides by class can ask in a replay for a step the run skipped. See [what a trace keeps](REFERENCE.md#what-a-trace-keeps).
 - **A trace records the input as the run starts, and a step before the first Command has already run by then.** That step runs as the flow is built, so one that changes its input, as `input.count++` does, leaves the trace holding the changed input. Return a new value rather than change the one a step receives.
-- **Replay reproduces what one flow saw, not timing.** See [timing](REFERENCE.md#timing).
+- **A replay reproduces what one flow saw, not when it happened.** See [timing](REFERENCE.md#timing).
 - **Configuration and recording belong to one copy of the library.** Two copies in one process, such as two versions in the dependency tree, a linked package beside an installed one, or a worker thread, do not share hooks, and a flow built with one copy and run with another records no input, so its trace cannot be replayed. `import` and `require()` load the same copy.
