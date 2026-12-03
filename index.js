@@ -2703,11 +2703,24 @@ const reviveError = (v) => {
     const alreadyHandled = ['__error', '__enumerable', 'name', 'message'];
     for (const [k, val] of Object.entries(v)) {
         if (alreadyHandled.includes(k)) continue;
-        if (k === 'cause') restore('cause', reviveError(val));
-        else if (k === '__errors' && Array.isArray(val)) restore('errors', val.map(reviveError));
-        else /** @type {any} */ (e)[k] = val;
+        if (k === 'cause') restore('cause', revived(val));
+        else if (k === '__errors' && Array.isArray(val)) restore('errors', val.map(revived));
+        else /** @type {any} */ (e)[k] = revived(val);
     }
     return e;
+};
+
+/**
+ * A value read back from a trace, with every Error `snapshot` carried in it revived, wherever it sits. Changes the
+ * value in place, so it is given a fresh copy.
+ * @param {any} value
+ * @returns {any}
+ */
+const revived = (value) => {
+    if (!isObject(value)) return value;
+    if (value.__error === true) return reviveError(value);
+    for (const key of Object.keys(value)) value[key] = revived(value[key]);
+    return value;
 };
 
 /**
@@ -2766,7 +2779,8 @@ const recordPart = (cause, compute) => {
 
 /**
  * Copies a value through JSON, the one form a trace has, on its way into a trace and on its way out in a replay, so a
- * replay from memory hands the flow what one from storage does. Throws on a value JSON cannot encode, such as a
+ * replay from memory hands the flow what one from storage does. An Error anywhere in the value is carried as
+ * `serializeError` carries a thrown one, and `revived` turns it back. Throws on a value JSON cannot encode, such as a
  * BigInt; `undefined` and a function come back as `undefined`.
  *
  * @param {any} value
@@ -2775,32 +2789,53 @@ const recordPart = (cause, compute) => {
 const snapshot = (value) => {
     let json;
     try {
-        // Tried first, since it is several times quicker and gives the same text for a value with no loop, the only
-        // kind it accepts.
+        // Tried first, since it is several times quicker. It gives the same text for a value with no loop, the only
+        // kind it accepts, unless the value holds an Error, whose fields JSON leaves out.
         json = JSON.stringify(value);
+        if (json !== undefined && holdsError(value)) json = stringifyForTrace(value);
     } catch {
-        json = stringifyCuttingLoops(value);
+        json = stringifyForTrace(value);
     }
     return json === undefined ? undefined : JSON.parse(json);
 };
 
 /**
- * `JSON.stringify` for a value that holds a reference back to an enclosing object, which it cuts, so a request and a
- * response that point at each other can still be recorded. An object shared without a loop is kept. Throws on what
- * JSON cannot encode for another reason, as `JSON.stringify` does.
+ * Whether a value JSON has just encoded holds an Error, along the keys `JSON.stringify` reads. Called only after it
+ * succeeded, so the value has no loop along them, and it stops at an object with its own `toJSON`.
+ * @param {any} value
+ * @returns {boolean}
+ */
+const holdsError = (value) => {
+    const pending = isObject(value) ? [value] : [];
+    while (pending.length > 0) {
+        const item = pending.pop();
+        if (item instanceof Error) return true;
+        // Indexed loops, and one read of each key: the walk runs on every result a trace stores.
+        const children = Array.isArray(item) ? item : typeof item.toJSON === 'function' ? [] : Object.values(item);
+        for (let i = 0; i < children.length; i++) if (isObject(children[i])) pending.push(children[i]);
+    }
+    return false;
+};
+
+/**
+ * `JSON.stringify` that carries each Error as `serializeError` does, without its stack, and cuts a reference back to
+ * an enclosing object, so a request and a response that point at each other can still be recorded. An object shared
+ * without a loop is kept. Throws on what JSON cannot encode for another reason, as `JSON.stringify` does.
  * @param {any} value
  * @returns {string | undefined}
  */
-const stringifyCuttingLoops = (value) => {
-    /** @type {object[]} */
+const stringifyForTrace = (value) => {
+    // Each object being encoded, with what it was encoded as: an Error's serialized copy is what holds its fields.
+    /** @type {{ original: object, copy: object }[]} */
     const ancestors = [];
     return JSON.stringify(value, function (key, item) {
         if (!isObject(item)) return item;
         // `this` is the object holding `item`, so popping back to it leaves only `item`'s ancestors.
-        while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) ancestors.pop();
-        if (ancestors.includes(item)) return undefined;
-        ancestors.push(item);
-        return item;
+        while (ancestors.length > 0 && ancestors[ancestors.length - 1].copy !== this) ancestors.pop();
+        if (ancestors.some((ancestor) => ancestor.original === item)) return undefined;
+        const copy = item instanceof Error ? serializeError(item, false) : item;
+        ancestors.push({ original: item, copy });
+        return copy;
     });
 };
 
@@ -3189,13 +3224,13 @@ const checkFlowFn = (flowFn, source) => {
 
 /**
  * Turns a recorded entry into the outcome a Resolver returns, copied so a replayed step that mutates its result
- * cannot rewrite the trace.
+ * cannot rewrite the trace, with every error in it revived.
  *
  * @param {TraceEntry} entry
  * @returns {ReplayOutcome}
  */
 const entryToOutcome = (entry) =>
-    entryThrew(entry) ? { error: reviveError(snapshot(entry.error)) } : { result: snapshot(entry.result) };
+    entryThrew(entry) ? { error: revived(snapshot(entry.error)) } : { result: revived(snapshot(entry.result)) };
 
 /**
  * Whether an entry is a Parallel's recorded decision. A decision's path ends in `p`, so a Command named 'Parallel'

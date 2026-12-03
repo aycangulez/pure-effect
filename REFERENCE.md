@@ -456,7 +456,7 @@ A step the trace lacks ends the replay in a `Failure` holding a `ReplayError`. A
 
 #### How errors come back
 
-A replayed `Failure` compares equal to the recorded one when the Command threw a plain `Error`. It comes back with its message, name, cause, custom properties and an `AggregateError`'s list of errors, even a `name` or `cause` set after it was created. An error of any other class, built-in ones included, comes back as a plain `Error` carrying that class's name. So `deepEqual` from `node:assert/strict` refuses the replayed `TypeError` that `fetch` rejects with when the network fails. Where a Command can throw one, compare `error.name` and `error.message` instead.
+A replayed `Failure` compares equal to the recorded one when the Command threw a plain `Error`. It comes back with its message, name, cause, custom properties and an `AggregateError`'s list of errors, even a `name` or `cause` set after it was created. An `Error` anywhere else in a recorded value comes back the same way, without its stack: one a Command returns inside its result, one in a thrown error's property, and the last error of a `Retry` that gave up, in the trace's `outcome`. An error of any other class, built-in ones included, comes back as a plain `Error` carrying that class's name. So `deepEqual` from `node:assert/strict` refuses the replayed `TypeError` that `fetch` rejects with when the network fails. Where a Command can throw one, compare `error.name` and `error.message` instead.
 
 #### Timing
 

@@ -213,6 +213,61 @@ describe('Recording', function () {
         assert.deepEqual(error.errors, /** @type {any} */ (result).error.errors);
     });
 
+    it('should carry an error a Command returns inside its result through a trace and back', async function () {
+        // A Command that catches its own error and returns it as data, so `next` decides. JSON alone stores the
+        // error as {}, and the replay then takes the other branch.
+        const flow = (/** @type {any} */ input) =>
+            Command(
+                function cmdCharge() {
+                    return { ok: false, error: new Error('card declined', { cause: new Error('card expired') }) };
+                },
+                (/** @type {any} */ charge) =>
+                    charge.error instanceof Error ? Failure(`declined: ${charge.error.cause.message}`) : Success(charge)
+            );
+
+        const { result, trace } = await recordEffect(flow({ id: 'returned' }));
+        assert.deepEqual(result, Failure('declined: card expired'));
+        const stored = JSON.parse(JSON.stringify(trace));
+        assert.equal(stored.trace[0].result.error.message, 'card declined');
+        const { result: replayed, changed } = await replayEffect(flow(stored.initialInput), stored);
+        assert.deepEqual(replayed, result);
+        assert.equal(changed, null);
+    });
+
+    it('should carry an error held in a property of a thrown error through a trace and back', async function () {
+        const flow = (/** @type {any} */ input) =>
+            Command(function cmdFetch() {
+                return Promise.reject(
+                    Object.assign(new Error('request failed'), {
+                        response: { status: 502, errors: [new Error('upstream down')] }
+                    })
+                );
+            });
+
+        const { trace } = await recordEffect(flow({ id: 'held' }));
+        const stored = JSON.parse(JSON.stringify(trace));
+        const { result: replayed } = await replayEffect(flow(stored.initialInput), stored);
+        const error = /** @type {any} */ (errorOf(replayed));
+        assert.equal(error.response.status, 502);
+        assert.ok(error.response.errors[0] instanceof Error, 'the held error is revived as an error');
+        assert.equal(error.response.errors[0].message, 'upstream down');
+    });
+
+    it('should carry an error in a result that also loops back on itself', async function () {
+        /** @type {any} */
+        const request = { url: '/charge' };
+        const response = { request, status: 502, error: new Error('bad gateway') };
+        request.response = response;
+        const flow = (/** @type {any} */ input) => Command(() => response, { name: 'cmdSend' });
+
+        const { trace } = await recordEffect(flow({ id: 'loop' }));
+        const stored = JSON.parse(JSON.stringify(trace));
+        assert.deepEqual(stored.trace[0].result.request, { url: '/charge' }, 'the loop is cut where it returns');
+        assert.equal(stored.trace[0].result.error.message, 'bad gateway');
+        const { result: replayed } = await replayEffect(flow(stored.initialInput), stored);
+        assert.ok(/** @type {any} */ (valueOf(replayed)).error instanceof Error);
+    });
+
     it('should leave an enumerable errors property as it is', async function () {
         // A validation library's error carries its own `errors`, visible like any custom property: an object
         // keyed by field, or an array of problems, which is the shape an AggregateError's hidden one has.
@@ -1029,6 +1084,22 @@ describe('Recording how a run ended', function () {
             )
         )(input);
 
+    it('should keep the last error of a Retry that gave up in the recorded outcome', async function () {
+        const giveUp = (/** @type {any} */ input) =>
+            Retry(
+                Command(function cmdFetch() {
+                    return Promise.reject(Object.assign(new Error('HTTP 503'), { status: 503 }));
+                }),
+                { retries: 1, delay: 0 }
+            );
+
+        const { trace } = await recordEffect(giveUp({ id: 1 }));
+        const stored = JSON.parse(JSON.stringify(trace));
+        assert.equal(stored.outcome.error.lastError.message, 'HTTP 503');
+        assert.equal(stored.outcome.error.lastError.status, 503);
+        assert.equal((await replayEffect(giveUp(stored.initialInput), stored)).changed, null);
+    });
+
     it('should record the outcome by default, and none under recordOutcome: false, which redact then never meets', async function () {
         assert.deepEqual((await recordEffect(flow({ id: 1 }))).trace.outcome?.type, 'Success');
         /** @type {string[]} */
@@ -1140,6 +1211,20 @@ describe('Recording how a run ended', function () {
 
 describe('Recorded values are snapshots', function () {
     beforeEach(() => configureEffect());
+
+    it('should record a result holding an object whose own toJSON hides fields that loop back', async function () {
+        // JSON reads only what toJSON returns, so the search for an Error must not walk the fields behind it.
+        /** @type {any} */
+        const connection = { toJSON: () => 'connection to db' };
+        connection.pool = { owner: connection };
+        const rec = recorder();
+        await runEffect(
+            Command(() => ({ rows: 2, connection }), { name: 'cmdQuery' }),
+            undefined,
+            rec.hooks
+        );
+        assert.deepEqual(rec.entries[0].result, { rows: 2, connection: 'connection to db' });
+    });
 
     it('should not let a later mutation rewrite what an earlier step returned', async function () {
         const shared = { total: 100 };

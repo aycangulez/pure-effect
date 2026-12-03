@@ -20,6 +20,10 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 - A walk over a flow's `type` now meets `'Undo'`, and a `Resolver`'s `step.type` now meets `'UndoStart'`, so give an exhaustive `switch` a case for each.
 - A replay no longer waits a millisecond between the attempts of a `Retry` in Node, so a test that replays one finishes in a fraction of the time.
 
+### Fixed
+
+- A trace keeps an `Error` that sits inside a recorded value, such as the last error of a `Retry` that gave up in the run's outcome or one a Command returns in its result, where it stored `{}` before, and a replay hands it back as an `Error`. Record again a trace whose outcome held one, since its replay now reports `changed`.
+
 ## [0.24.0] - 2026-11-12
 
 ### Added
