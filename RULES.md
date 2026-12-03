@@ -6,7 +6,7 @@ The rules for writing a correct flow, and where the README and the guides cover 
 
 ## Rules
 
-1. **Do all I/O inside a Command, and keep its function to that one call.** Write `const cmdFindUser = () => db.findUser(email)`, then `Command(cmdFindUser)`. Never pass the call itself, as in `step(db.findUser(email))`. Tests never run the Command's function, so any other code in it goes untested. The one exception is catching an error to return it as data (rule 6); cover that with an integration test. See [Testing Without Mocks](README.md#testing-without-mocks).
+1. **Do all I/O inside a Command, and keep its function to that one call.** Write `const cmdFindUser = () => db.findUser(email)`, then `Command(cmdFindUser)`. Never pass the call itself, as in `step(db.findUser(email))`. Tests never run the Command's function, so any other code in it goes untested: build a URL, a query or a request body in a plain function before it, and test that function. The one exception is catching an error to return it as data (rule 6); cover that with an integration test. See [Testing what a Command sends](README.md#testing-what-a-command-sends).
 2. **Name every Command.** Use a named function, such as `const cmdFindUser = () => ...`, or name it where you build it, as in `Command(() => db.findUser(email), { name: 'cmdFindUser' })`. Traces, replay and telemetry know a Command by its name. A replay stops at a Command without one, and a minifier can strip function names. See [`Command`](REFERENCE.md#commandcmdfn-nextfn-meta).
 3. **Put each decision in a step function.** A step receives one value and returns `Success`, `Failure` or the next Command. A test can call it directly, without mocks. That is why a flow has more functions than its `async` version. See [Coming from async/await](README.md#coming-from-asyncawait).
 4. **Return an outcome the caller should see as `Failure(error)`; never throw it.** A `Failure` stops the flow and is never retried. Only the code that calls `runEffect` acts on it. See [Which Errors Are Data](guides/failures.md#which-errors-are-data).
@@ -26,7 +26,7 @@ The rules for writing a correct flow, and where the README and the guides cover 
 - Write a flow that reads like `async` code: [Writing Flows as Generators](README.md#writing-flows-as-generators)
 - Port an `async` function, `try`/`catch` included: [Coming from async/await](README.md#coming-from-asyncawait), [Translating `try`/`catch`](guides/failures.md#translating-trycatch)
 - Read request values such as a tenant or a request ID: [Passing Runtime Context](README.md#passing-runtime-context)
-- Run a flow against fakes or a test database: [Passing Runtime Context](README.md#passing-runtime-context)
+- Test what a Command sends, such as a URL or a query: [Testing what a Command sends](README.md#testing-what-a-command-sends)
 - Retry a flaky call, or only some of its errors: [Retrying Transient Failures](README.md#retrying-transient-failures), [Which Errors Are Data](guides/failures.md#which-errors-are-data)
 - Wait as long as a server asks before trying again: [Waiting as long as the server asks](README.md#waiting-as-long-as-the-server-asks)
 - Run steps at the same time, with a limit: [Running Effects in Parallel](README.md#running-effects-in-parallel)

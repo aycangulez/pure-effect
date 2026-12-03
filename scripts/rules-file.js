@@ -37,7 +37,7 @@ const TASKS = /** @type {[string, string[]][]} */ ([
     ['Write a flow that reads like `async` code', ['Writing Flows as Generators']],
     ['Port an `async` function, `try`/`catch` included', ['Coming from async/await', 'Translating `try`/`catch`']],
     ['Read request values such as a tenant or a request ID', ['Passing Runtime Context']],
-    ['Run a flow against fakes or a test database', ['Passing Runtime Context']],
+    ['Test what a Command sends, such as a URL or a query', ['Testing what a Command sends']],
     ['Retry a flaky call, or only some of its errors', ['Retrying Transient Failures', 'Which Errors Are Data']],
     ['Wait as long as a server asks before trying again', ['Waiting as long as the server asks']],
     ['Run steps at the same time, with a limit', ['Running Effects in Parallel']],

@@ -314,7 +314,7 @@ assert.equal(commandName(retried.effect), 'cmdLoadPlan'); // the Command the Ret
 
 A generator flow is tested the same way: test its step functions as above, and walk it or run it whole as you would `registerUserFlow`. A walk straight through runs the body once, and walking a second branch runs it again.
 
-Tests cannot see inside a Command's function without running it. If `cmdFindUser` said `db.findUser(input.name)` instead of `input.email`, every test on this page would still pass. Keep those functions to a single call, and let an integration test cover them, with the services passed in as [Passing Runtime Context](#passing-runtime-context) shows.
+Tests never run a Command's function, so none of these sees what it sends. [Testing what a Command sends](#testing-what-a-command-sends) shows how to test that without running it.
 
 In TypeScript, a walk needs a check at each step that the step is a Command; [Testing a flow in TypeScript](guides/typescript.md#testing-a-flow-in-typescript) has a helper that makes that one line.
 
@@ -369,13 +369,37 @@ const answerByZone = answers({
 
 `answers` returns an ordinary `Resolver`, so a test can also write one by hand: a function that gets each step, with its `name`, `path` and `branches`, and returns `{ result }`, `{ error }`, or `undefined`. A `Parallel` asks about its own decision too, under the name `'Parallel'`. A table leaves that name out, so the branches run as written. A flow that undoes work asks whether each undo starts, under the name `'Undo'`. A table can leave that name out unless the undo is inside a `Parallel`; [`pure-effect/testing`](REFERENCE.md#pure-effecttesting) says when to answer it.
 
+### Testing what a Command sends
+
+A walk or a replay never runs a Command's function, so no test of the flow sees what it sends. If `cmdFindUser` said `db.findUser(input.name)` instead of `input.email`, every test above would still pass.
+
+So keep the function to one call on a value, and build anything that takes work, such as a URL, a query or a request body, in a plain function before it. A test calls that function directly, with nothing to stand in for the service:
+
+```js
+// Builds the URL the search sends. Plain, so a test calls it directly.
+const searchUrl = (subject, page) =>
+    `https://openlibrary.org/search.json?subject=${encodeURIComponent(subject)}&page=${page}`;
+
+// The Command's function is one call on the URL; http is your HTTP client.
+const searchPage = ({ subject, page }) => {
+    const url = searchUrl(subject, page);
+    const cmdSearchPage = () => http.getJson(url);
+    return Command(cmdSearchPage);
+};
+
+assert.equal(searchUrl('science fiction', 2), 'https://openlibrary.org/search.json?subject=science%20fiction&page=2');
+assert.equal(commandName(searchPage({ subject: 'poetry', page: 1 })), 'cmdSearchPage');
+```
+
+A decision about what to send, such as which page comes next, is a step function, tested as above. What no test reaches is the call itself, one line on a value already tested, which the first trace of a real run shows.
+
 ## Rules for Writing a Flow
 
 Twelve rules cover most of what goes wrong. The same rules ship in the package as `RULES.md`, with an index of where each task is covered.
 
 <!-- rules:start -->
 
-1. **Do all I/O inside a Command, and keep its function to that one call.** Write `const cmdFindUser = () => db.findUser(email)`, then `Command(cmdFindUser)`. Never pass the call itself, as in `step(db.findUser(email))`. Tests never run the Command's function, so any other code in it goes untested. The one exception is catching an error to return it as data (rule 6); cover that with an integration test. See [Testing Without Mocks](#testing-without-mocks).
+1. **Do all I/O inside a Command, and keep its function to that one call.** Write `const cmdFindUser = () => db.findUser(email)`, then `Command(cmdFindUser)`. Never pass the call itself, as in `step(db.findUser(email))`. Tests never run the Command's function, so any other code in it goes untested: build a URL, a query or a request body in a plain function before it, and test that function. The one exception is catching an error to return it as data (rule 6); cover that with an integration test. See [Testing what a Command sends](#testing-what-a-command-sends).
 2. **Name every Command.** Use a named function, such as `const cmdFindUser = () => ...`, or name it where you build it, as in `Command(() => db.findUser(email), { name: 'cmdFindUser' })`. Traces, replay and telemetry know a Command by its name. A replay stops at a Command without one, and a minifier can strip function names. See [`Command`](REFERENCE.md#commandcmdfn-nextfn-meta).
 3. **Put each decision in a step function.** A step receives one value and returns `Success`, `Failure` or the next Command. A test can call it directly, without mocks. That is why a flow has more functions than its `async` version. See [Coming from async/await](#coming-from-asyncawait).
 4. **Return an outcome the caller should see as `Failure(error)`; never throw it.** A `Failure` stops the flow and is never retried. Only the code that calls `runEffect` acts on it. See [Which Errors Are Data](guides/failures.md#which-errors-are-data).
@@ -429,22 +453,7 @@ const findProductGen = effectGen(function* (productId) {
 
 Recording stores the context alongside the trace, so `Ask` replays with the values the original request saw. That makes it the place for the time a request started, read once where you call `runEffect`, as in `{ now: Date.now() }`. A time the flow reads later, such as after a slow call, comes from a Command.
 
-Keep the context to plain values such as IDs, flags and settings. Recording copies it into every trace, so a database client or connection pool in it puts its connection string there. Reach a service from the Command's function, as `findProduct` reaches `db`. To run a flow against fakes or a test database, have the function that builds it take the services, and pass them in the test:
-
-```js
-// Takes its catalog, so a test can run it against a fake.
-const makeFindProduct = (catalog) => (productId) => {
-    const cmdFindProduct = () => catalog.findProduct(productId);
-    return Command(cmdFindProduct, (product) => (product ? Success(product) : Failure('Product not found.')));
-};
-
-// The fake answers by the ID it receives, so the test also checks what the Command's function sends.
-const findInFakeCatalog = makeFindProduct({ findProduct: async (id) => (id === 'abc' ? { id } : null) });
-assert.deepEqual(await runEffect(findInFakeCatalog('abc')), Success({ id: 'abc' }));
-assert.deepEqual(await runEffect(findInFakeCatalog('xyz')), Failure('Product not found.'));
-```
-
-A walk or a replay never runs a Command's function, so this is the test that catches one passing the wrong value.
+Keep the context to plain values such as IDs, flags and settings. Recording copies it into every trace, so a database client or connection pool in it puts its connection string there. Reach a service from the Command's function, as `findProduct` reaches `db`. To run a flow against a test database, have the function that builds it take its services, and pass them in. To test what a Command sends, see [Testing what a Command sends](#testing-what-a-command-sends).
 
 Check permissions in the flow too. Read them with `Ask` in a step that runs before the first Command that writes anything. A refused request then stops before anything is half done. A hook can also refuse a Command, but it stops the run wherever it happens. Use one for a rule every flow must keep: tag a Command with `meta`, such as `{ risk: 'high' }`, and an `onBeforeCommand` hook can refuse it at runtime, which turns a rule written in a README into one the code enforces. See [Guardrails](guides/hooks.md#guardrails).
 

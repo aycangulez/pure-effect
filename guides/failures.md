@@ -463,7 +463,7 @@ Every undo is safe when there is nothing to undo, so the job need not know how f
 
 The undo steps are one pipeline, which stops at its first `Failure`. So a failed refund leaves the seat held until the job's next pass. That is safe, since every step can run again. Where an undo must run whatever the others did, give each step an `Undo` of its own, and have the job run the same steps.
 
-The flow and the job take their services, so a test can run them against fakes, as [Passing Runtime Context](../README.md#passing-runtime-context) shows:
+The flow and the job take their services, as [Passing Runtime Context](../README.md#passing-runtime-context) suggests, so the test below can pass in services that keep state in memory:
 
 ```js
 const makeBookings = ({ airline, payments, trips, mailer, pager, leaseMs = 10 * 60 * 1000 }) => {
