@@ -1450,3 +1450,19 @@ const numberedStart: UndoStart = { path: 0, started: true };
 
 // names() gives the names asked() lists, as strings
 expectType<string[]>(answers({ a: { result: 1 } }).names());
+
+// The flight recorder hands its sink why it kept each trace, and a sink written for one argument still fits.
+import { enableRecording } from '../flight-recorder.js';
+import type { KeptRun, RecordingOptions } from '../flight-recorder.js';
+enableRecording({
+    sink: (trace, kept) => {
+        expectType<KeptRun>(kept);
+        expectType<'undoFailed' | 'threw' | 'failed' | 'succeeded'>(kept.kind);
+        expectType<boolean>(kept.baseline);
+        expectType<string | undefined>(trace.flowName);
+    },
+    sample: { baseline: 10, flows: { report: { baseline: Infinity }, search: { baseline: false } } }
+});
+expectAssignable<RecordingOptions>({ sink: (trace: TraceLog) => void trace });
+// @ts-expect-error: a baseline is minutes, Infinity or false, never true
+enableRecording({ sample: { baseline: true } });

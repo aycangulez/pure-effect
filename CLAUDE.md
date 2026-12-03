@@ -166,6 +166,7 @@ Each was weighed and decided. Do not propose them again as improvements or rank 
 - A helper ships only when users would otherwise copy a library rule, as `commandName` does.
 - The conveniences stay: `recordEffect` and `timeTravel`.
 - Recording ships as its own entry point, `pure-effect/flight-recorder`, never in `index.js`.
+- The flight recorder keeps a baseline of successful runs by default, counted over time per flow, never a share of traffic.
 - `effectPipe` stops at 20 steps, and nesting is the workaround.
 - `index.js` stays one file, divided into sections, with no `utils.js` and no split into the core and recording and replay.
 - `runBranches` runs both modes through `settleBranches`.

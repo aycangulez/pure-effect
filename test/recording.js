@@ -2098,19 +2098,38 @@ describe('pure-effect/flight-recorder', function () {
         }
     });
 
-    it('should keep successful runs out of the sink by default', async function () {
+    it('should keep only a baseline of successful runs by default: the first of each flow, then one an hour', async function () {
+        // A bug that returns wrong data ends every run in a Success, so a default that kept none left nothing to
+        // debug it from.
         /** @type {any[]} */
         const written = [];
-        enableRecording({ sink: async (/** @type {any} */ t) => void written.push(t) });
-        const ok = (/** @type {any} */ i) =>
-            Command(
-                function cmdOk() {
-                    return i;
-                },
-                (/** @type {any} */ v) => Success(v)
-            );
-        assert.equal((await runEffect(ok({ id: 2 }))).type, 'Success');
-        assert.deepEqual(written, []);
+        const realNow = Date.now;
+        let now = 1_000_000;
+        Date.now = () => now;
+        try {
+            enableRecording({ sink: (t, kept) => void written.push([t.flowName, t.initialInput, kept]) });
+            const ok = (/** @type {any} */ input) =>
+                effectPipe(() =>
+                    Command(function cmdOk() {
+                        return input;
+                    })
+                )(input);
+            for (const flowName of ['checkout', 'checkout', 'search', 'checkout', 'search'])
+                await runEffect(ok(flowName), {}, { flowName });
+            const baseline = { kind: 'succeeded', baseline: true };
+            assert.deepEqual(written, [
+                ['checkout', 'checkout', baseline],
+                ['search', 'search', baseline]
+            ]);
+            now += 3_599_999;
+            await runEffect(ok('early'), {}, { flowName: 'checkout' });
+            assert.equal(written.length, 2, 'not yet an hour since the last');
+            now += 1;
+            await runEffect(ok('due'), {}, { flowName: 'checkout' });
+            assert.deepEqual(written[2], ['checkout', 'due', baseline]);
+        } finally {
+            Date.now = realNow;
+        }
     });
 
     it('should keep by default a run that succeeded after a Command threw', async function () {
@@ -2166,9 +2185,9 @@ describe('pure-effect/flight-recorder', function () {
             () => Parallel([item(true), item(false)], { settled: true }),
             (/** @type {any[]} */ outcomes) => Success({ failed: outcomes.filter((o) => o.type === 'Failure').length })
         );
-        enableRecording({ sink: async (/** @type {any} */ t) => void written.push(t) });
+        enableRecording({ sink: async (/** @type {any} */ t) => void written.push(t), sample: { baseline: false } });
         await runEffect(batch('by-default'));
-        assert.equal(written.length, 0, 'the default sees no Failure and no throw');
+        assert.equal(written.length, 0, "the default's shares see no Failure and no throw");
         configureEffect();
         enableRecording({
             sink: async (/** @type {any} */ t) => void written.push(t),
@@ -2515,7 +2534,7 @@ describe('pure-effect/flight-recorder', function () {
         assert.deepEqual(inputsOf('cmdCall'), [0, 1, 2], 'every run in which a Command threw, by default');
     });
 
-    it('should keep under sample what the default keep keeps when no share is given', async function () {
+    it('should keep under sample what the flight recorder keeps by default when no key is given', async function () {
         /** @type {any[]} */
         const written = [];
         enableRecording({ sink: (t) => void written.push(t), sample: {} });
@@ -2524,7 +2543,8 @@ describe('pure-effect/flight-recorder', function () {
         await runTimes(sampledBroken, 3, 'signup');
         assert.deepEqual(
             written.map((t) => t.trace[0].command),
-            ['cmdCheck', 'cmdCheck', 'cmdCheck', 'cmdCall', 'cmdCall', 'cmdCall']
+            ['cmdOk', 'cmdCheck', 'cmdCheck', 'cmdCheck', 'cmdCall', 'cmdCall', 'cmdCall'],
+            'every failure, and the first success as the baseline'
         );
     });
 
@@ -2533,7 +2553,7 @@ describe('pure-effect/flight-recorder', function () {
         const written = [];
         enableRecording({
             sink: (t) => void written.push(t),
-            sample: { threw: 1, failed: 0, succeeded: 0 }
+            sample: { threw: 1, failed: 0, succeeded: 0, baseline: false }
         });
         let calls = 0;
         const rescued = (/** @type {any} */ input) =>
@@ -2573,6 +2593,7 @@ describe('pure-effect/flight-recorder', function () {
             sample: {
                 failed: 0.5,
                 succeeded: 0,
+                baseline: false,
                 // `undefined` keeps the share every flow has, as an option set to undefined keeps its default.
                 flows: { checkout: { succeeded: 1, failed: undefined }, search: { failed: 0 } }
             }
@@ -2627,6 +2648,79 @@ describe('pure-effect/flight-recorder', function () {
         }
     });
 
+    it('should take baseline in minutes, per flow, with Infinity for the first run only and false for none', async function () {
+        /** @type {any[]} */
+        const written = [];
+        const realNow = Date.now;
+        let now = 1_000_000;
+        Date.now = () => now;
+        try {
+            enableRecording({
+                sink: (t) => void written.push(t),
+                sample: { baseline: 10, flows: { report: { baseline: Infinity }, search: { baseline: false } } }
+            });
+            const runAll = () =>
+                Promise.all(['checkout', 'report', 'search'].map((name) => runTimes(sampledOk, 2, name)));
+            await runAll();
+            now += 600_000;
+            await runAll();
+            assert.deepEqual(
+                written.map((t) => t.flowName),
+                ['checkout', 'report', 'checkout']
+            );
+        } finally {
+            Date.now = realNow;
+        }
+    });
+
+    it('should count a successful run a share stored as the baseline, and tell the sink why it kept each trace', async function () {
+        /** @type {any[]} */
+        const kept = [];
+        enableRecording({
+            sink: (t, why) => void kept.push([t.trace[0].command, t.initialInput, why]),
+            sample: { succeeded: 0.5 }
+        });
+        await runTimes(sampledOk, 3, 'checkout');
+        await runTimes(sampledRejected, 1, 'checkout');
+        await runTimes(sampledBroken, 1, 'checkout');
+        assert.deepEqual(kept, [
+            ['cmdOk', 0, { kind: 'succeeded', baseline: false }],
+            ['cmdOk', 2, { kind: 'succeeded', baseline: false }],
+            ['cmdCheck', 0, { kind: 'failed', baseline: false }],
+            ['cmdCall', 0, { kind: 'threw', baseline: false }]
+        ]);
+
+        // A keep written by hand decides alone, so it keeps no baseline, and the sink still learns the kind.
+        configureEffect();
+        /** @type {any[]} */
+        const keptByHand = [];
+        enableRecording({
+            sink: (t, why) => void keptByHand.push([t.trace[0].command, t.initialInput, why]),
+            keep: () => true
+        });
+        await runTimes(sampledOk, 1, 'checkout');
+        assert.deepEqual(keptByHand, [['cmdOk', 0, { kind: 'succeeded', baseline: false }]]);
+    });
+
+    it('should leave the baseline due when the perMinute cap refused it', async function () {
+        /** @type {any[]} */
+        const written = [];
+        const realNow = Date.now;
+        let now = 1_000_000;
+        Date.now = () => now;
+        try {
+            enableRecording({ sink: (t) => void written.push(t), sample: { perMinute: 1 } });
+            await runTimes(sampledRejected, 1, 'checkout');
+            await runTimes(sampledOk, 1, 'checkout');
+            assert.equal(written.length, 1, 'the cap took the failure, so the baseline waits');
+            now += 60_000;
+            await runTimes(sampledOk, 1, 'checkout');
+            assert.equal(written[1].trace[0].command, 'cmdOk', 'the next minute stores it');
+        } finally {
+            Date.now = realNow;
+        }
+    });
+
     it('should refuse a sample it cannot use as the hooks are built, naming the key', function () {
         const refused = (/** @type {any} */ options, /** @type {RegExp} */ message) =>
             assert.throws(() => recordingHooks(options), { name: 'TypeError', message });
@@ -2637,7 +2731,7 @@ describe('pure-effect/flight-recorder', function () {
         refused({ sample: { perMinute: 0 } }, /sample\.perMinute must be a positive integer, got the number 0\./);
         refused(
             { sample: { success: 1 } },
-            /sample has no key named 'success'; its keys are undoFailed, threw, failed, succeeded, perMinute, flows\./
+            /sample has no key named 'success'; its keys are undoFailed, threw, failed, succeeded, perMinute, baseline, flows\./
         );
         refused({ sample: { flows: [] } }, /sample\.flows must be an object, got an array\./);
         refused(
@@ -2653,6 +2747,16 @@ describe('pure-effect/flight-recorder', function () {
         refused({ sample: { flows: null } }, /sample\.flows must be an object, got null\./);
         refused({ sample: { failed: {} } }, /sample\.failed must be a number from 0 to 1, got an object\./);
         refused({ sample: { perMinute: () => 1 } }, /sample\.perMinute must be a positive integer, got a function\./);
+        for (const baseline of [0, 1.5, -60, true, '60', NaN]) {
+            refused(
+                { sample: { baseline } },
+                /sample\.baseline must be a whole number of minutes from 1, Infinity or false/
+            );
+        }
+        refused({ sample: { flows: { search: { baseline: null } } } }, /sample\.flows\.search\.baseline must be/);
+        for (const baseline of /** @type {(number | false | undefined)[]} */ ([1, 1440, Infinity, false, undefined])) {
+            assert.doesNotThrow(() => recordingHooks({ sample: { baseline } }));
+        }
         refused({ sample: {}, keep: () => true }, /takes sample or keep, not both/);
         // `undefined` is a key left out, so a sample read from configuration can sit beside no keep.
         assert.doesNotThrow(() => recordingHooks({ sample: undefined, keep: () => true }));

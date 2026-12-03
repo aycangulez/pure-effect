@@ -16,10 +16,11 @@ export function recordingHooks(options?: RecordingOptions): EffectConfiguration;
 export function enableRecording(options?: RecordingOptions): () => void;
 export type RecordingOptions = {
     /**
-     * - Receives each kept trace, to write to S3 or a
-     * database. Hand slow writes to a queue rather than awaiting them inside a request.
+     * - Receives each kept trace, to
+     * write to S3 or a database, and why it was kept. Hand slow writes to a queue rather than awaiting them
+     * inside a request.
      */
-    sink?: ((trace: TraceLog) => Promise<void> | void) | undefined;
+    sink?: ((trace: TraceLog, kept: KeptRun) => Promise<void> | void) | undefined;
     /**
      * - Scrubs every value before it enters the
      * trace: results, serialized errors, and the stored `initialInput` and `context`, told apart by `kind`.
@@ -47,10 +48,10 @@ export type RecordingOptions = {
     version?: string | undefined;
     /**
      * - Decides
-     * which runs reach the sink, from the outcome, the trace's entries, the run's name and its failed undos: by
-     * default a run that ended in a Failure, in which a Command threw, as a retried or dead-lettered one did, or
-     * in which an undo failed. Return `true` to keep everything. A run whose own code threw is offered as a Failure carrying the thrown error. Not given
-     * with `sample`.
+     * which runs reach the sink, from the outcome, the trace's entries, the run's name and its failed undos,
+     * in place of `sample`'s defaults, so it keeps no baseline unless it keeps successful runs itself. Return
+     * `true` to keep everything. A run whose own code threw is offered as a Failure carrying the thrown error.
+     * Not given with `sample`.
      */
     keep?:
         | ((
@@ -61,8 +62,10 @@ export type RecordingOptions = {
           ) => boolean)
         | undefined;
     /**
-     * - Keeps a share of each kind of run in place of `keep`, with a cap
-     * on how many traces a flow stores in a minute, and other shares for the flows `flows` names.
+     * - Keeps a share of each kind of run, and a baseline of successful
+     * runs, with a cap on how many traces a flow stores in a minute, and other shares for the flows `flows`
+     * names. Without `sample` or `keep`, its defaults decide: every run that failed, threw or had a failed
+     * undo, and a successful run of each flow an hour.
      */
     sample?: SampleOptions | undefined;
     /**
@@ -94,7 +97,15 @@ export type UndoFailure = {
     error: unknown;
 };
 /**
- * The share of each kind of run to keep, from 0 to 1, and a cap. Every run is one kind: `undoFailed` if an undo in it failed, else
+ * Why the flight recorder kept a trace: the run's kind, and whether it was kept as its flow's baseline of successful
+ * runs rather than by a share or by `keep`.
+ */
+export type KeptRun = {
+    kind: RunKind;
+    baseline: boolean;
+};
+/**
+ * The share of each kind of run to keep, from 0 to 1, a baseline of successful runs, and a cap. Every run is one kind: `undoFailed` if an undo in it failed, else
  * `threw` if a Command in it threw or its own code did, whatever it ended in, else `failed` or `succeeded` by its
  * outcome.
  */
@@ -120,6 +131,12 @@ export type SampleRates = {
      * No cap by default.
      */
     perMinute?: number | undefined;
+    /**
+     * - Also stores a successful run of each flow every this many
+     * minutes, the first one at once, so a bug that returns wrong data without failing leaves a trace. 60 by
+     * default; `Infinity` stores only the first, and `false` none.
+     */
+    baseline?: number | false | undefined;
 };
 /**
  * The shares for every flow, and under `flows` the ones a flow replaces, by its `flowName`. A flow's entry replaces

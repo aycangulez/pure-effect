@@ -11,10 +11,12 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 - `onUndoFailed(failure, context)` and `onUndoStart(start, context)`, hooks for `configureEffect` and `runEffect`'s call configuration, are called once for each undo that ends in a `Failure` and for each decision to start or refuse an undo. The core logs nothing, so wire `onUndoFailed` to your logger or pager.
 - The flight recorder keeps a run in which an undo failed, stores the failures in the trace's `undoFailed`, and reports them through its `onUndoFailed` option, by default to `console.error` as `redact` left them. Pass `sample.undoFailed`, or a `keep` that reads its new fourth argument, to keep fewer such runs.
 - `recorder()` returns `onUndoFailed` and `onUndoStart` hooks, which `recordEffect` installs, so a trace keeps the run's failed undos as `undoFailed` and each undo's start, which a replay follows. Where you wire a recorder by hand, install its new `hooks`, which holds all three.
+- The flight recorder's `sink` gets a second argument, `{ kind, baseline }`, saying why it kept the trace, so storage can file or expire baselines apart from failures.
 - `answers` in `pure-effect/testing` returns a Resolver with `asked()`, which lists every Command a replay asked for, undo steps included, and `names()`, which lists just their names.
 
 ### Changed
 
+- Breaking: the flight recorder also stores a baseline of successful runs by default, the first of each flow and then one an hour in each process, so a bug that returns wrong data without failing leaves a trace. Set `sample: { baseline: false }` to store no successful runs, as before; a `keep` of your own keeps none either.
 - Breaking: a `Retry` wait of 0 ms, as `delay: 0` gives, no longer runs in turn with your own `setTimeout` calls of 0 ms in Node, where it now takes `setImmediate`. A test that counted on that order should wait for the run's result instead.
 - Breaking: `onBeforeCommand` gets the step as its third argument, as `onStep` does, and the step has `undo: true` for a step an undo runs. In TypeScript, code that calls an `onBeforeCommand` hook itself must pass `context` and `step` on, as 0.24.0 required for `onStep`.
 - A walk over a flow's `type` now meets `'Undo'`, and a `Resolver`'s `step.type` now meets `'UndoStart'`, so give an exhaustive `switch` a case for each.
