@@ -16,7 +16,7 @@
 
 - **Getting started:** [Installation](#installation) · [The Core](#the-core) · [Quick Start](#quick-start) · [Coming from async/await](#coming-from-asyncawait) · [Writing Flows as Generators](#writing-flows-as-generators) · [Testing Without Mocks](#testing-without-mocks) · [Rules for Writing a Flow](#rules-for-writing-a-flow)
 - **Building flows:** [Passing Runtime Context](#passing-runtime-context) · [Retrying Transient Failures](#retrying-transient-failures) · [Undoing Work When a Flow Fails](#undoing-work-when-a-flow-fails) · [Running Effects in Parallel](#running-effects-in-parallel) · [Composing Larger Flows](#composing-larger-flows) · [Writing Loops](#writing-loops) · [Handling Failure](guides/failures.md) · [TypeScript](guides/typescript.md)
-- **Recording and replay:** [Time-Travel Debugging](guides/time-travel.md) · [Recording in Production](guides/recording.md) · [Hooks](guides/hooks.md) · [Tracing with OpenTelemetry](guides/hooks.md#tracing-with-opentelemetry)
+- **Recording and replay:** [Time-Travel Debugging](guides/time-travel.md) · [Recording in Production](guides/recording.md) · [Hooks](guides/hooks.md) · [Guardrails](guides/hooks.md#guardrails) · [Tracing with OpenTelemetry](guides/hooks.md#tracing-with-opentelemetry)
 - **Reference:** [Why Pure Effect](#why-pure-effect) · [Limitations](#limitations) · [REFERENCE.md](REFERENCE.md): the API and the exact rules
 
 The sections under Getting started are the core: enough to write and test a flow in an afternoon. Come back to the rest when a flow needs it. One exception: before a flow that charges a card or books something goes live, read [Undoing Work When a Flow Fails](#undoing-work-when-a-flow-fails), since its rules decide what a failed run leaves behind.
@@ -136,12 +136,14 @@ async function registerUser(input) {
 
 ```js
 import { recordEffect, replayEffect } from 'pure-effect';
+import { assertReproduced } from 'pure-effect/testing';
 
-// Keeps the password out of the trace, with a stand-in that still passes validation on replay.
-const redact = (value, name, kind) => (kind === 'initialInput' ? { ...value, password: '[redacted]' } : value);
-const { result: live, trace } = await recordEffect(registerUserFlow(input), { redact });
-const { result: replayed } = await replayEffect(registerUserFlow(trace.initialInput), trace);
-assert.deepEqual(replayed, live);
+// Keeps the password out of the trace, wherever it appears. A stand-in of the same length gets the same verdict from
+// validation on replay.
+const redact = (value) => (value?.password ? { ...value, password: '*'.repeat(value.password.length) } : value);
+const { trace } = await recordEffect(registerUserFlow(input), { redact });
+// Fails if the replay stopped, skipped a recorded step, or ended differently from the recorded run.
+assertReproduced(await replayEffect(registerUserFlow(trace.initialInput), trace));
 ```
 
 Record runs in production, and a failure replays on your machine and stays as a regression test; [Time-Travel Debugging](guides/time-travel.md#time-travel-debugging) shows how. A test that writes its answers by hand runs through the same replay; see [Testing a whole flow](#testing-a-whole-flow).
@@ -444,7 +446,7 @@ assert.deepEqual(await runEffect(findInFakeCatalog('xyz')), Failure('Product not
 
 A walk or a replay never runs a Command's function, so this is the test that catches one passing the wrong value.
 
-Check permissions in the flow too. Read them with `Ask` in a step that runs before the first Command that writes anything. A refused request then stops before anything is half done. A hook can also refuse a Command, but it stops the run wherever it happens; see [Hooks](guides/hooks.md#hooks).
+Check permissions in the flow too. Read them with `Ask` in a step that runs before the first Command that writes anything. A refused request then stops before anything is half done. A hook can also refuse a Command, but it stops the run wherever it happens. Use one for a rule every flow must keep: tag a Command with `meta`, such as `{ risk: 'high' }`, and an `onBeforeCommand` hook can refuse it at runtime, which turns a rule written in a README into one the code enforces. See [Guardrails](guides/hooks.md#guardrails).
 
 In TypeScript, [Typed context with `Ask`](guides/typescript.md#typed-context-with-ask) shows how to type the context.
 

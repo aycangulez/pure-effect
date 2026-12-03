@@ -23,11 +23,9 @@ enableRecording({
     sink: (trace) => putObject(`traces/${trace.flowName}/${randomUUID()}.json`, JSON.stringify(trace)),
     // Attached to each trace, so timeTravel(flow, trace, { version }) warns when it replays one against another build.
     version: process.env.BUILD_ID,
-    // A replay runs validation again on the stored input, so the stand-in keeps the password rule's verdict.
-    redact: (value, name, kind) =>
-        kind === 'initialInput' && typeof value?.password === 'string'
-            ? { ...value, password: value.password.length >= 8 ? '[redacted]' : '' }
-            : value,
+    // Keeps the password out of every value it appears in. A replay runs validation again on the stored input, and a
+    // stand-in of the same length gets the same verdict.
+    redact: (value) => (value?.password ? { ...value, password: '*'.repeat(value.password.length) } : value),
     maxEntries: 500,
     // The default: a run that failed, one in which a Command threw, and one in which an undo failed.
     keep: (result, entries, flowName, undoFailed) =>
