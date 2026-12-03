@@ -7,6 +7,8 @@ import {
     Command,
     Retry,
     Parallel,
+    Undo,
+    commandName,
     effectPipe,
     runEffect,
     configureEffect,
@@ -28,6 +30,29 @@ describe('configureEffect merging', function () {
             (/** @type {any} */ v) => Success(v)
         );
 
+    it("should call every layer's onUndoFailed, earliest first, and the per-call one last", async function () {
+        /** @type {string[]} */
+        const order = [];
+        configureEffect({ onUndoFailed: () => void order.push('outer') });
+        configureEffect({ onUndoFailed: async () => void order.push('inner') });
+        const flow = effectPipe(
+            () => Undo(work(), () => Failure('nope')),
+            () => Failure('stop')
+        );
+        await runEffect(flow(null), {}, { onUndoFailed: () => void order.push('call') });
+        assert.deepEqual(order, ['outer', 'inner', 'call']);
+    });
+    it('should leave out the global onUndoFailed under inherit: false', async function () {
+        /** @type {string[]} */
+        const order = [];
+        configureEffect({ onUndoFailed: () => void order.push('global') });
+        const flow = effectPipe(
+            () => Undo(work(), () => Failure('nope')),
+            () => Failure('stop')
+        );
+        await runEffect(flow(null), {}, { inherit: false });
+        assert.deepEqual(order, []);
+    });
     it('should nest onStep wrappers with the first config outermost', async function () {
         /** @type {string[]} */
         const order = [];
@@ -57,7 +82,7 @@ describe('configureEffect merging', function () {
             return await op();
         };
         const rec = recorder();
-        configureEffect({ onStep: telemetry }, { onStep: rec.onStep });
+        configureEffect({ onStep: telemetry }, { onStep: rec.onStep, onUndoStart: rec.onUndoStart });
         const result = await runEffect(work('ok'));
         assert.equal(valueOf(result), 'ok');
         assert.deepEqual(spans, ['cmdWork']);
@@ -81,7 +106,11 @@ describe('configureEffect merging', function () {
                 }
             };
         const rec = recorder();
-        configureEffect({ onStep: watcher('a') }, { onStep: rec.onStep }, { onStep: watcher('b') });
+        configureEffect(
+            { onStep: watcher('a') },
+            { onStep: rec.onStep, onUndoStart: rec.onUndoStart },
+            { onStep: watcher('b') }
+        );
         const result = await runEffect(
             Command(
                 function cmdBoom() {
@@ -375,6 +404,58 @@ describe('What onStep is told about a step', function () {
                 ['cmdCached@0rf/0', []]
             ]
         );
+    });
+
+    it('should mark a step run as part of an undo with undo: true', async function () {
+        const named = (/** @type {string} */ name) => Command(() => Promise.resolve(name), { name });
+        /** @type {Record<string, any>} */
+        const steps = {};
+        const flow = effectPipe(
+            () => Undo(named('hold'), () => named('release')),
+            () =>
+                Command(
+                    () => Promise.resolve('charge'),
+                    () => Failure('refused'),
+                    { name: 'charge' }
+                )
+        );
+        await runEffect(
+            flow(null),
+            {},
+            {
+                onStep: async (name, type, op, path, step) => {
+                    steps[path ?? ''] = step;
+                    return await op();
+                }
+            }
+        );
+        assert.equal(steps['0u/0']?.undo, true);
+        assert.ok(!('undo' in steps['0d/0']));
+        assert.ok(!('undo' in steps['1']));
+    });
+
+    it('should hand onBeforeCommand the same step as onStep', async function () {
+        const named = (/** @type {string} */ name) => Command(() => Promise.resolve(name), { name });
+        /** @type {any[]} */
+        const before = [];
+        /** @type {any[]} */
+        const during = [];
+        await runEffect(
+            Parallel([named('x'), Retry(named('y'), { retries: 1, delay: 0 })]),
+            {},
+            {
+                onBeforeCommand: (cmd, ctx, step) => {
+                    before.push([commandName(cmd), step]);
+                },
+                onStep: async (name, type, op, path, step) => {
+                    if (type === 'Command') during.push([name, step]);
+                    return await op();
+                }
+            }
+        );
+        assert.equal(before.length, 2);
+        assert.deepEqual(before, during);
+        assert.deepEqual(before[1][1], { attempts: [0], branches: [1], meta: { name: 'y' } });
     });
 
     it('should hand every layer and a per-call hook the same step', async function () {

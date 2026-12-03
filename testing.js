@@ -17,8 +17,10 @@ import { commandName } from './index.js';
  */
 
 /**
- * The Resolver `answers` returns, which also reports the answers a replay never asked for.
- * @typedef {Resolver & { unused: () => string[] }} AnswerResolver
+ * The Resolver `answers` returns, which also reports the answers a replay never asked for, and lists every Command
+ * it was asked about, in order, undo steps included. Inside a Parallel that order is the order steps finished in, so
+ * check membership or paths there. `names` gives just the names of `asked`, in its order.
+ * @typedef {Resolver & { unused: () => string[], asked: () => { name: string, path: string }[], names: () => string[] }} AnswerResolver
  */
 
 /**
@@ -154,9 +156,11 @@ export function assertReproduced(replay) {
 /**
  * Builds a Resolver for `replayEffect` from a table keyed by Command name. A Command the table does not name gets
  * `undefined`, which ends the replay with a `ReplayError`. A Parallel asks about its decision under the name
- * 'Parallel', which a table leaves out, so its branches run as written. The table is copied, so a list used up in one
- * test is whole in the next, and an entry of any other shape throws a `TypeError` here rather than surfacing later
- * as a confusing replay.
+ * 'Parallel', which a table leaves out, so its branches run as written. A boundary asks whether it starts an undo under
+ * the name 'Undo': outside every Parallel nothing is cancelled, so a table that does not name 'Undo' starts it, and
+ * inside one there is no default, since a cancelled branch may have refused it. The table is copied, so a list used
+ * up in one test is whole in the next, and an entry of any other shape throws a `TypeError` here rather than
+ * surfacing later as a confusing replay.
  * @param {Readonly<Record<string, Answer>>} table
  * @returns {AnswerResolver}
  */
@@ -180,10 +184,15 @@ export function answers(table) {
         entries.set(name, Array.isArray(entry) ? [...entry] : entry);
     }
     /** The names a replay asked for, so `unused` can report the rest. */
-    const asked = new Set();
+    const askedNames = new Set();
+    /** Every Command step a replay asked about, answered or not, for `asked`. @type {{ name: string, path: string }[]} */
+    const steps = [];
     /** @type {Resolver} */
     const resolve = (step) => {
-        asked.add(step.name);
+        if (step.type === 'UndoStart' && step.branches.length === 0 && !entries.has('Undo'))
+            return { result: 'started' };
+        askedNames.add(step.name);
+        if (step.type === 'Command') steps.push({ name: step.name, path: String(step.path) });
         const entry = entries.get(step.name);
         if (typeof entry === 'function') return entry(step);
         if (Array.isArray(entry)) return entry.shift();
@@ -192,9 +201,12 @@ export function answers(table) {
     /** Each answer the replay never asked for: an entry never reached, or a list not used up. */
     const unused = () =>
         [...entries].flatMap(([name, entry]) => {
-            if (!asked.has(name)) return [`${name}: never asked for`];
+            if (!askedNames.has(name)) return [`${name}: never asked for`];
             if (!Array.isArray(entry) || entry.length === 0) return [];
             return [`${name}: ${entry.length} of ${/** @type {unknown[]} */ (table[name]).length} answers left`];
         });
-    return Object.assign(resolve, { unused });
+    /** A fresh copy each time, so a test that changes what it got leaves the next call whole. */
+    const asked = () => steps.map((step) => ({ ...step }));
+    const names = () => steps.map((step) => step.name);
+    return Object.assign(resolve, { unused, asked, names });
 }

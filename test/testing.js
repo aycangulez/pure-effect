@@ -7,6 +7,7 @@ import {
     Command,
     Retry,
     Parallel,
+    Undo,
     effectPipe,
     effectGen,
     step,
@@ -179,6 +180,144 @@ describe('pure-effect/testing', function () {
             });
             await replayEffect(registerUserFlow(input), leftover);
             assert.deepEqual(leftover.unused(), ['cmdSaveUser: 1 of 2 answers left']);
+        });
+
+        it('should list every Command a replay asked for, undo steps included', async function () {
+            const booking = effectPipe(
+                () =>
+                    Undo(Command(unreachable('holdSeat'), { name: 'holdSeat' }), () =>
+                        Command(unreachable('releaseSeat'), { name: 'releaseSeat' })
+                    ),
+                () => Command(unreachable('charge'), { name: 'charge' })
+            );
+            const answer = answers({
+                holdSeat: { result: 'seat-1' },
+                charge: { error: new Error('card declined') },
+                releaseSeat: { result: undefined }
+            });
+            const { result } = await replayEffect(booking(undefined), answer);
+            assert.equal(errorOf(result).message, 'card declined');
+            const expected = [
+                { name: 'holdSeat', path: '0d/0' },
+                { name: 'charge', path: '1' },
+                { name: 'releaseSeat', path: '0u/0' }
+            ];
+            const asked = answer.asked();
+            assert.deepEqual(asked, expected);
+            asked.pop();
+            asked[0].name = 'changed';
+            assert.deepEqual(answer.asked(), expected, 'each call returns a fresh copy');
+        });
+
+        it('should return the asked names in order from names(), as a fresh array', async function () {
+            const booking = effectPipe(
+                () =>
+                    Undo(Command(unreachable('holdSeat'), { name: 'holdSeat' }), () =>
+                        Command(unreachable('releaseSeat'), { name: 'releaseSeat' })
+                    ),
+                () => Command(unreachable('charge'), { name: 'charge' })
+            );
+            const answer = answers({
+                holdSeat: { result: 'seat' },
+                charge: { error: new Error('card declined') },
+                releaseSeat: { result: undefined }
+            });
+            await replayEffect(booking(undefined), answer);
+            const expected = answer.asked().map((s) => s.name);
+            assert.deepEqual(answer.names(), expected);
+            assert.deepEqual(expected, ['holdSeat', 'charge', 'releaseSeat'], 'the undo step is included');
+            const names = answer.names();
+            names.pop();
+            names[0] = 'changed';
+            assert.deepEqual(answer.names(), expected);
+        });
+
+        it('should start an undo outside a Parallel by default, and leave the decision out of asked() and unused()', async function () {
+            const booking = effectPipe(
+                () =>
+                    Undo(Command(unreachable('holdSeat'), { name: 'holdSeat' }), () =>
+                        Command(unreachable('releaseSeat'), { name: 'releaseSeat' })
+                    ),
+                () => Command(unreachable('charge'), { name: 'charge' })
+            );
+            /** @type {string[]} */
+            const decisions = [];
+            const answer = answers({
+                holdSeat: { result: 'seat-1' },
+                charge: { error: new Error('card declined') },
+                releaseSeat: { result: undefined }
+            });
+            const { result } = await replayEffect(booking(undefined), (step) => {
+                if (step.type === 'UndoStart') decisions.push(String(step.path));
+                return answer(step);
+            });
+            assert.equal(errorOf(result).message, 'card declined');
+            assert.deepEqual(decisions, ['0s0'], 'the table names no Undo, and the undo starts');
+            assert.deepEqual(
+                answer.asked().map((asked) => asked.name),
+                ['holdSeat', 'charge', 'releaseSeat']
+            );
+            assert.deepEqual(answer.unused(), []);
+        });
+
+        it("should answer an undo's start outside a Parallel from the table when it names 'Undo'", async function () {
+            const booking = effectPipe(
+                () =>
+                    Undo(Command(unreachable('holdSeat'), { name: 'holdSeat' }), () =>
+                        Command(unreachable('releaseSeat'), { name: 'releaseSeat' })
+                    ),
+                () => Command(unreachable('charge'), { name: 'charge' })
+            );
+            const answer = answers({
+                holdSeat: { result: 'seat-1' },
+                charge: { error: new Error('card declined') },
+                Undo: { result: 'refused' }
+            });
+            const { result } = await replayEffect(booking(undefined), answer);
+            assert.equal(errorOf(result).message, 'card declined');
+            assert.deepEqual(answer.names(), ['holdSeat', 'charge'], 'the table refused the undo, so it never ran');
+            assert.deepEqual(answer.unused(), []);
+        });
+
+        it("should give an undo's start inside a Parallel no default, so a table names 'Undo' there", async function () {
+            // Branch 0 fails first and cancels branch 1, whose Undo then fails, so the branch refuses ub and the run
+            // starts it.
+            const flow = () =>
+                Parallel([
+                    Command(unreachable('a'), () => Failure('a refused'), { name: 'a' }),
+                    Undo(
+                        Command(unreachable('b'), () => Failure('b refused'), { name: 'b' }),
+                        () => Command(unreachable('ub'), { name: 'ub' })
+                    )
+                ]);
+            const table = { a: { result: 'a' }, b: { result: 'b' }, ub: { result: 'ub' } };
+            const stopped = await replayEffect(flow(), answers(table));
+            assert.deepEqual(
+                { name: errorOf(stopped.result).name, path: errorOf(stopped.result).path },
+                { name: 'ReplayError', path: '0p1/0s0' },
+                'with no default, the decision the run made to start ub has no answer'
+            );
+            const answer = answers({ ...table, Undo: [{ result: 'refused' }, { result: 'started' }] });
+            const { result } = await replayEffect(flow(), answer);
+            assert.deepEqual(result, Failure('a refused'));
+            assert.deepEqual(
+                answer.asked().filter((asked) => asked.name === 'ub'),
+                [{ name: 'ub', path: '0p1/0u/0' }]
+            );
+            assert.deepEqual(answer.unused(), []);
+        });
+
+        it("should leave a Parallel's own step out of asked(), which lists Commands only", async function () {
+            const answer = answers({
+                cmdLoadZones: { result: ['north'] },
+                cmdFetchForecast: { result: [1, 2] },
+                cmdStoreForecast: { result: undefined }
+            });
+            await replayEffect(forecastFlow(undefined), answer);
+            assert.deepEqual(
+                answer.asked().map((asked) => asked.name),
+                ['cmdLoadZones', 'cmdFetchForecast', 'cmdStoreForecast']
+            );
         });
 
         it('should answer a generator flow, whose for loop leaves branches empty', async function () {

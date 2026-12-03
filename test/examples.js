@@ -7,6 +7,7 @@ import {
     Command,
     Ask,
     Parallel,
+    Undo,
     Retry,
     effectPipe,
     runEffect,
@@ -19,6 +20,8 @@ import { recordingHooks } from '../flight-recorder.js';
 import { importCopiedExample, jsTypeErrors, consumerTypeErrors, consumerFilesTypeErrors } from './helpers.js';
 import { jsDeclarations } from '../scripts/js-declarations.js';
 import { readFileSync } from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { context, ROOT_CONTEXT } from '@opentelemetry/api';
 
 describe('The generated declaration files', function () {
     // The examples shipped as JavaScript alone, so a TypeScript project that copied one needed allowJs, which also
@@ -323,5 +326,138 @@ describe('examples/opentelemetry-example.js', function () {
             written[0].trace.map((/** @type {any} */ e) => e.command),
             ['cmdWork']
         );
+    });
+});
+
+describe('examples/opentelemetry-example.js and a failed undo', function () {
+    beforeEach(() => configureEffect());
+    afterEach(() => {
+        configureEffect();
+        context.disable();
+    });
+
+    /** A fake tracer whose spans are active for the callback, through a minimal context manager. */
+    const contextTracer = () => {
+        const storage = new AsyncLocalStorage();
+        context.setGlobalContextManager(
+            /** @type {any} */ ({
+                active: () => storage.getStore() ?? ROOT_CONTEXT,
+                with: (
+                    /** @type {any} */ ctx,
+                    /** @type {any} */ fn,
+                    /** @type {any} */ thisArg,
+                    /** @type {any[]} */ ...args
+                ) => storage.run(ctx, () => fn.call(thisArg, ...args)),
+                bind: (/** @type {any} */ ctx, /** @type {any} */ target) => target,
+                enable() {
+                    return this;
+                },
+                disable() {
+                    return this;
+                }
+            })
+        );
+        /** @type {any[]} */
+        const spans = [];
+        const tracer = /** @type {any} */ ({
+            startActiveSpan: (/** @type {string} */ name, /** @type {any} */ fn) => {
+                const span = {
+                    name,
+                    /** @type {Record<string, any>} */ attributes: {},
+                    setAttribute(/** @type {string} */ k, /** @type {any} */ v) {
+                        this.attributes[k] = v;
+                    },
+                    setStatus() {},
+                    recordException() {},
+                    end() {}
+                };
+                spans.push(span);
+                return fn(span);
+            }
+        });
+        return { spans, tracer };
+    };
+
+    const named = (/** @type {string} */ name) => Command(() => name, { name });
+    const failing = (/** @type {string} */ name) =>
+        Command(
+            () => {
+                throw new Error(name);
+            },
+            { name }
+        );
+    const refusing = (/** @type {string} */ name) =>
+        Command(
+            () => name,
+            () => Failure(`${name} refused`),
+            { name }
+        );
+
+    it('should mark the root span of a run whose undo failed', async function () {
+        const { spans, tracer } = contextTracer();
+        configureEffect(telemetryHooks({ tracer }));
+        const result = await runEffect(
+            effectPipe(
+                () => Undo(named('a'), () => failing('ua')),
+                () => refusing('b')
+            )(null),
+            {},
+            { flowName: 'booking' }
+        );
+        assert.deepEqual(result, Failure('b refused'));
+        assert.equal(spans[0].attributes['pure_effect.undo_failed'], true);
+        assert.ok(spans.slice(1).every((s) => !('pure_effect.undo_failed' in s.attributes)));
+    });
+
+    it('should open no span for an undo decision', async function () {
+        const { spans, tracer } = contextTracer();
+        configureEffect(telemetryHooks({ tracer }));
+        const result = await runEffect(
+            effectPipe(
+                () => Undo(named('a'), () => named('ua')),
+                () => Parallel([named('c'), named('d')]),
+                () => refusing('b')
+            )(null),
+            {},
+            { flowName: 'booking' }
+        );
+        assert.deepEqual(result, Failure('b refused'));
+        assert.deepEqual(
+            spans.slice(1).map((s) => s.name),
+            ['a', 'Parallel', 'c', 'd', 'b', 'ua']
+        );
+    });
+
+    it("should mark the run's span when the failed undo's step came before a Parallel", async function () {
+        const { spans, tracer } = contextTracer();
+        configureEffect(telemetryHooks({ tracer }));
+        const result = await runEffect(
+            effectPipe(
+                () => Undo(named('a'), () => failing('ua')),
+                () => Parallel([named('c'), refusing('d')]),
+                () => refusing('b')
+            )(null),
+            {},
+            { flowName: 'booking' }
+        );
+        assert.equal(result.type, 'Failure');
+        assert.equal(spans[0].attributes['pure_effect.undo_failed'], true);
+        assert.ok(spans.slice(1).every((s) => !('pure_effect.undo_failed' in s.attributes)));
+    });
+
+    it("should mark the run's span, not the Parallel's, when an undo fails inside a branch", async function () {
+        const { spans, tracer } = contextTracer();
+        configureEffect(telemetryHooks({ tracer }));
+        const result = await runEffect(
+            Parallel([Undo(refusing('a'), () => failing('ua')), named('b')]),
+            {},
+            {
+                flowName: 'booking'
+            }
+        );
+        assert.deepEqual(result, Failure('a refused'));
+        assert.equal(spans[0].attributes['pure_effect.undo_failed'], true);
+        assert.equal(spans[1].name, 'Parallel');
+        assert.ok(spans.slice(1).every((s) => !('pure_effect.undo_failed' in s.attributes)));
     });
 });

@@ -79,6 +79,17 @@ export type RetryExhaustedError<Thrown = unknown> = {
     retries: number;
 };
 
+// `U` is the undo's own return, so a test walking the node calls `undo` with no cast.
+/**
+ * A step and the step that undoes it. `E` is what the step can fail with, and `undo` gets how it failed, or `undefined`.
+ */
+export type UndoState<T, E = unknown, Ctx = unknown, U extends AnyEffect = AnyEffect> = {
+    type: 'Undo';
+    effect: Effect<T, E, Ctx>;
+    undo(value: T | undefined, failure: FailureState<E | Error> | undefined): U;
+    next(value: T): Effect<T, E, Ctx>;
+};
+
 export type ParallelOptions = {
     /** Most branches in flight at once. Results and paths stay in array order regardless. */
     limit?: number | undefined;
@@ -108,11 +119,12 @@ export type Effect<T, E = unknown, Ctx = unknown> =
     | CommandState<any, T, E, Ctx>
     | AskState<T, E, Ctx>
     | RetryState<T, E, Ctx, any>
+    | UndoState<T, E, Ctx, any>
     | ParallelState<any, T, E, Ctx, any, any>;
 
 // No type parameters, so as the constraint on a callback's return it gives a call written inline there nothing to infer.
-/** Any Effect: a `Success`, `Failure`, `Command`, `Ask`, `Retry` or `Parallel`. */
-export type AnyEffect = { readonly type: 'Success' | 'Failure' | 'Command' | 'Ask' | 'Retry' | 'Parallel' };
+/** Any Effect: a `Success`, `Failure`, `Command`, `Ask`, `Retry`, `Parallel` or `Undo`. */
+export type AnyEffect = { readonly type: 'Success' | 'Failure' | 'Command' | 'Ask' | 'Retry' | 'Parallel' | 'Undo' };
 
 /** The value an Effect succeeds with. */
 export type EffectValue<X> =
@@ -126,7 +138,9 @@ export type EffectValue<X> =
               ? T
               : X extends ParallelState<any, infer T, any, any, any, any>
                 ? T
-                : never;
+                : X extends UndoState<infer T, any, any, any>
+                  ? T
+                  : never;
 
 /** The error an Effect can fail with: what it returns as a `Failure`, not what a Command's function throws. */
 export type EffectError<X> =
@@ -140,7 +154,9 @@ export type EffectError<X> =
               ? E
               : X extends ParallelState<any, any, infer E, any, any, any>
                 ? E
-                : never;
+                : X extends UndoState<any, infer E, any, any>
+                  ? E
+                  : never;
 
 type NodeContext<X> =
     X extends CommandState<any, any, any, infer C>
@@ -151,7 +167,9 @@ type NodeContext<X> =
             ? C
             : X extends ParallelState<any, any, any, infer C, any, any>
               ? C
-              : unknown;
+              : X extends UndoState<any, any, infer C, any>
+                ? C
+                : unknown;
 // A node that reads no context gives `unknown`, which would erase the others in an intersection, so it is dropped. Each
 // context is boxed, so one that is itself a union is intersected whole rather than member by member.
 type ContextNeeds<X> = X extends unknown
@@ -256,6 +274,22 @@ export declare function Retry<T, E = never, Ctx = unknown, N extends AnyEffect =
     effect: Effect<T, E, Ctx>,
     options?: RetryOptions & { onExhausted?: ((error: RetryExhaustedError) => N) | undefined }
 ): RetryState<T | EffectValue<N>, E | EffectError<N> | RetryExhaustedError, Ctx & EffectContext<N>>;
+
+/**
+ * Runs `effect`, then passes its value on. `undo` builds the step that undoes it.
+ */
+export declare function Undo<N extends AnyEffect, U extends AnyEffect>(
+    effect: N,
+    undo: (value: EffectValue<N> | undefined, failure: FailureState<EffectError<N> | Error> | undefined) => U
+): UndoState<EffectValue<N>, EffectError<N>, EffectContext<N> & EffectContext<U>, U>;
+
+/**
+ * Makes `effect` final where it is used: if it fails, its own undos run, and once it has succeeded, nothing later in the
+ * run undoes it. The same node as `Undo(effect, () => Success(null))`.
+ */
+export declare function Final<N extends AnyEffect>(
+    effect: N
+): UndoState<EffectValue<N>, EffectError<N>, EffectContext<N> & EffectContext<SuccessState<null>>, SuccessState<null>>;
 
 // `settled?: false | undefined` keeps a `settled` typed boolean from matching; `| []` infers tuples on TypeScript 5.1.
 // `N` defaults to an Effect rather than `never`, so a call no overload matches reports its options, not `next`.
@@ -1340,6 +1374,8 @@ export type StepInfo = {
     branches: readonly number[];
     /** The Command's `meta`, and `undefined` for one that has none and for a `Parallel`. */
     meta: CommandMeta | undefined;
+    /** `true` for a step run as part of an undo, and absent for every other step. */
+    undo?: true | undefined;
 };
 
 /**
@@ -1382,15 +1418,37 @@ export type RunWrapper = (
 ) => Promise<SuccessState<unknown> | FailureState<unknown>>;
 
 // A union, so a JSDoc `@type` on an async function fits it too.
-/** Runs before each Command; throw to stop it. It need not be async. */
+/**
+ * Runs before each Command; throw to stop it. It need not be async. `step` is what `onStep` is told about the same
+ * Command, so a hook can let an undo through by checking `step.undo`. A hook that calls another passes `context` and
+ * `step` on.
+ */
 export type CommandInterceptor =
-    | ((command: CommandState<unknown, unknown>, context?: any) => Promise<void>)
-    | ((command: CommandState<unknown, unknown>, context?: any) => void);
+    | ((command: CommandState<unknown, unknown>, context: any, step: StepInfo) => Promise<void>)
+    | ((command: CommandState<unknown, unknown>, context: any, step: StepInfo) => void);
+
+/** An undo that ended in a Failure: the Command that failed in it (else the last it ran, else `'undo'`), its path, and its error. */
+export type UndoFailure = { name: string; path: string; error: unknown };
+
+/** Called once for each undo that ends in a Failure; it need not be async. */
+export type UndoFailureListener =
+    ((failure: UndoFailure, context?: any) => Promise<void>) | ((failure: UndoFailure, context?: any) => void);
+
+/** A decision to start or refuse an undo: the decision's path, `<n>s<depth>`, and whether the undo started. */
+export type UndoStart = { path: string; started: boolean };
+
+/**
+ * Called with each decision to start or refuse an undo, before a started undo begins. It must be synchronous: what it
+ * returns is ignored, a returned promise rejects the run, and so does a throw.
+ */
+export type UndoStartListener = (start: UndoStart, context?: any) => void;
 
 export interface EffectConfiguration {
     onStep?: StepRunner | undefined;
     onRun?: RunWrapper | undefined;
     onBeforeCommand?: CommandInterceptor | undefined;
+    onUndoFailed?: UndoFailureListener | undefined;
+    onUndoStart?: UndoStartListener | undefined;
 }
 
 /** Adds a layer of hooks and returns a function that removes it. With no arguments, removes every layer. */
@@ -1423,10 +1481,13 @@ export declare function runEffect<T, E = unknown, Ctx = unknown>(
 export type ReplayStep = {
     /** Position in completion order, which varies with a `Parallel`; prefer `path`. */
     index: number;
-    /** `meta.name`, `cmd.name`, or 'anonymous'; 'Parallel' for a `Parallel`'s step. */
+    /** `meta.name`, `cmd.name`, or 'anonymous'; 'Parallel' for a `Parallel`'s step, 'Undo' for an undo's start. */
     name: string;
-    /** `'Command'`, or `'Parallel'` for a `Parallel`'s decision. */
-    type: 'Command' | 'Parallel';
+    /**
+     * `'Command'`, `'Parallel'` for a `Parallel`'s decision, or `'UndoStart'` for whether an undo started, answered
+     * `{ result: 'started' }` or `{ result: 'refused' }`.
+     */
+    type: 'Command' | 'Parallel' | 'UndoStart';
     /** The step's position in the flow, the same in every run; a Resolver should key off it. */
     path: string;
     /** The branch taken at each `Parallel` on the path, outermost first: `[2]` is the third effect given to one `Parallel`. */
@@ -1442,7 +1503,7 @@ export type ReplayOutcome = { result: unknown } | { error: unknown };
 /** Answers a step from a recording. Any other answer than an outcome or `undefined`, or a throw, rejects the replay. */
 export type Resolver = (step: ReplayStep) => ReplayOutcome | undefined;
 
-/** One recorded step: a Command's result or error, or a `Parallel`'s decision. */
+/** One recorded step: a Command's result or error, a `Parallel`'s decision, or an undo's start decision (`command: 'Undo'`, `result: 'started' | 'refused'`). */
 export type TraceEntry = {
     command: string;
     /** The step's position in the flow, which a replay matches on. */
@@ -1467,6 +1528,8 @@ export type TraceLog<I = unknown, C = unknown> = {
     outcome?: RecordedOutcome;
     /** Why the trace holds no `initialInput`, `context` or `outcome`, as an entry's `unrecorded` says it for a step. */
     unrecorded?: { initialInput?: string; context?: string; outcome?: string };
+    /** Each undo that ended in a Failure: its Command's name or `'undo'`, its path, and its error after `redact`. Data only; a replay ignores it. */
+    undoFailed?: { name: string; path: string; error?: unknown; unrecorded?: string }[] | undefined;
     dropped?: number;
     trace: TraceEntry[];
 };
@@ -1503,6 +1566,12 @@ export interface TraceMeta<I = unknown, C = unknown> {
 /** An `onStep` hook that records each step, and `toTrace` to package the recording as a trace. */
 export declare function recorder(options?: RecorderOptions): {
     onStep: StepRunner;
+    /** Install it as an `onUndoFailed` hook so the trace keeps the run's failed undos. */
+    onUndoFailed: UndoFailureListener;
+    /** Install it as an `onUndoStart` hook so the trace keeps each decision to start or refuse an undo. */
+    onUndoStart: UndoStartListener;
+    /** The three hooks together, for `configureEffect` or `runEffect`'s call configuration, so none is left out. */
+    hooks: { onStep: StepRunner; onUndoFailed: UndoFailureListener; onUndoStart: UndoStartListener };
     entries: TraceEntry[];
     toTrace<I = unknown, C = unknown>(meta?: TraceMeta<I, C>): TraceLog<I, C>;
 };

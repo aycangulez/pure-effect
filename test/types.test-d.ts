@@ -6,6 +6,8 @@ import {
     Ask,
     Retry,
     Parallel,
+    Undo,
+    Final,
     effectPipe,
     runEffect,
     configureEffect,
@@ -25,6 +27,12 @@ import type {
     AskState,
     RetryState,
     ParallelState,
+    UndoState,
+    UndoFailureListener,
+    UndoStart,
+    UndoStartListener,
+    EffectValue,
+    EffectError,
     ParallelOutcomes,
     ParallelOptions,
     ParallelDecision,
@@ -32,6 +40,7 @@ import type {
     Effect,
     EffectContext,
     EffectConfiguration,
+    CallConfiguration,
     StepRunner,
     StepInfo,
     CommandMeta,
@@ -937,6 +946,10 @@ const myInterceptor: CommandInterceptor = async (cmd, _ctx) => {
 // the runtime always passes a path and a flow name, so a hook may declare them as present
 const pathStep: StepRunner = async (name, type, op, path: string) => op();
 const namedRun: RunWrapper = async (op, flowName: string) => op();
+// an interceptor reads whether the step is part of an undo from its third argument
+const undoAware: CommandInterceptor = (cmd, ctx, step) => {
+    const u: true | undefined = step?.undo;
+};
 // a guard that throws to abort needs no async
 const syncGuard: CommandInterceptor = (cmd, ctx) => {
     if (!ctx) throw new Error('no context');
@@ -1013,6 +1026,9 @@ const packaged = rec.toTrace({ initialInput: 1, flowName: 'f', context: { tenant
 expectType<TraceLog<number, { tenant: string }>>(packaged);
 const typedHead: TraceLog<{ id: string }> = rec.toTrace({ initialInput: { id: 'a' } });
 expectAssignable<EffectConfiguration>({ onStep: rec.onStep });
+// hooks installs every hook a recorder has, alone or beside a run's name
+expectAssignable<EffectConfiguration>(rec.hooks);
+expectAssignable<CallConfiguration>({ ...rec.hooks, flowName: 'f' });
 expectAssignable<TraceMeta>({ version: 'abc' });
 // toTrace records how a run ended when given it, and recordEffect does when asked
 expectType<TraceLog>(rec.toTrace({ outcome: Success(1) }));
@@ -1089,7 +1105,7 @@ recordEffect(typedFlow, { version: 'v1' });
 const resolver: Resolver = (step) => {
     expectType<ReplayStep>(step);
     expectType<string>(step.name);
-    expectType<'Command' | 'Parallel'>(step.type);
+    expectType<'Command' | 'Parallel' | 'UndoStart'>(step.type);
     expectType<string>(step.path);
     expectType<readonly number[]>(step.branches);
     return step.index === 0 ? { result: 1 } : undefined;
@@ -1186,7 +1202,7 @@ expectType<ParallelState<[number], number, never>>(
 );
 // @ts-expect-error a settled flag that may be true still matches no overload
 Parallel([Success(42)], { settled: fromConfig.flag });
-configureEffect({ onStep: fromConfig.hook, onRun: undefined, onBeforeCommand: undefined });
+configureEffect({ onStep: fromConfig.hook, onRun: undefined, onBeforeCommand: undefined, onUndoFailed: undefined });
 runEffect(configured, undefined, { onStep: fromConfig.hook, inherit: fromConfig.flag, flowName: fromConfig.name });
 const configuredRecorder = recorder({ redact: undefined, maxEntries: fromConfig.count, stack: fromConfig.flag });
 configuredRecorder.toTrace({ flowName: fromConfig.name, version: fromConfig.name });
@@ -1312,6 +1328,7 @@ expectType<Effect<any, 'DB_DOWN', unknown>>(returnsAny('a@b.c'));
 import type { GenValue } from '../index.js';
 // @ts-expect-error CheckedContext is not exported
 import type { CheckedContext } from '../index.js';
+import { answers } from '../testing.js';
 
 // Two steps whose types differ only in how much context they read: TypeScript merges such members of a generator's
 // yield type, and the flow must still require the wider context.
@@ -1347,3 +1364,105 @@ const auditThen = <T>(value: T) =>
         return value;
     });
 expectType<Effect<number, never, unknown>>(auditThen(42)(undefined));
+
+// --- Undo ---
+
+const holdSeatCmd = Command(
+    () => Promise.resolve('seat'),
+    (seat) => (seat === 'seat' ? Success(seat) : Failure('gone' as const))
+);
+const releaseSeatCmd = Command(() => Promise.resolve(1));
+const undoNode = Undo(holdSeatCmd, (v, f) => {
+    expectType<string | undefined>(v);
+    expectType<FailureState<'gone' | Error> | undefined>(f);
+    return releaseSeatCmd;
+});
+expectAssignable<Effect<string, 'gone', {}>>(undoNode);
+expectType<string>(null as unknown as EffectValue<typeof undoNode>);
+// The undo's own return type is kept, so a walk calls it with no cast.
+expectType<typeof releaseSeatCmd>(undoNode.undo(undefined, undefined));
+// EffectError reads an Undo as the step it wraps: an undo's own failure never reaches the result.
+expectType<'gone'>(null as unknown as EffectError<typeof undoNode>);
+// EffectContext reads an Undo as its step's context and the undo's, as Retry adds onExhausted's.
+const releaseInDb = Ask((ctx: { db: string }) => releaseSeatCmd);
+const undoReadingDb = Undo(
+    Ask((ctx: { tenant: string }) => holdSeatCmd),
+    () => releaseInDb
+);
+expectType<{ tenant: string } & { db: string }>(null as unknown as EffectContext<typeof undoReadingDb>);
+runEffect(undoReadingDb, { tenant: 't', db: 'conn' });
+// @ts-expect-error the undo reads a db, so the run's context needs one
+runEffect(Undo(holdSeatCmd, () => releaseInDb));
+
+// Final builds the node Undo(effect, () => Success(null)) builds, and reads as the unit it wraps.
+const finalNode = Final(holdSeatCmd);
+expectType<typeof finalNode>(Undo(holdSeatCmd, () => Success(null)));
+expectType<string>(null as unknown as EffectValue<typeof finalNode>);
+expectType<'gone'>(null as unknown as EffectError<typeof finalNode>);
+const finalReadingTenant = Final(Ask((ctx: { tenant: string }) => holdSeatCmd));
+runEffect(finalReadingTenant, { tenant: 't' });
+// @ts-expect-error the unit reads a tenant, so the run's context needs one
+runEffect(finalReadingTenant);
+// @ts-expect-error Final takes only the unit; an undo goes to Undo
+Final(holdSeatCmd, () => releaseSeatCmd);
+
+// onBeforeCommand is called with the step, so a kill switch reads step.undo without a check.
+const killSwitch: CommandInterceptor = (command, context, step) => {
+    if (command.meta?.payment && !step.undo) throw new Error('payments are off');
+};
+killSwitch(releaseSeatCmd, {}, { attempts: [], branches: [], meta: undefined });
+// @ts-expect-error code that calls a hook itself passes step on, or a veto would stop every undo
+killSwitch(releaseSeatCmd, {});
+
+// onUndoFailed is typed from its failure, and undefined is accepted under exactOptionalPropertyTypes.
+configureEffect({
+    onUndoFailed: (f) => {
+        const n: string = f.name;
+    }
+});
+runEffect(Success(1), undefined, {
+    onUndoFailed: async (f) => {
+        const n: string = f.name;
+        const p: string = f.path;
+    }
+});
+configureEffect({ onUndoFailed: undefined });
+
+// A failed undo is kept in the trace as data
+expectType<string | undefined>(rec.toTrace().undoFailed?.[0]?.name);
+expectType<UndoFailureListener>(rec.onUndoFailed);
+
+// onUndoStart hears each decision as a path and whether the undo started, and undefined is accepted under
+// exactOptionalPropertyTypes.
+configureEffect({
+    onUndoStart: (start) => {
+        expectType<UndoStart>(start);
+        expectType<string>(start.path);
+        expectType<boolean>(start.started);
+    }
+});
+runEffect(Success(1), undefined, { onUndoStart: (start, context) => void [start.path, context] });
+configureEffect({ onUndoStart: undefined });
+runEffect(Success(1), undefined, { onUndoStart: undefined });
+expectAssignable<UndoStartListener>((start: UndoStart) => void start.started);
+// @ts-expect-error a decision's path is a string, not the undo's step number
+const numberedStart: UndoStart = { path: 0, started: true };
+
+// names() gives the names asked() lists, as strings
+expectType<string[]>(answers({ a: { result: 1 } }).names());
+
+// The flight recorder hands its sink why it kept each trace, and a sink written for one argument still fits.
+import { enableRecording } from '../flight-recorder.js';
+import type { KeptRun, RecordingOptions } from '../flight-recorder.js';
+enableRecording({
+    sink: (trace, kept) => {
+        expectType<KeptRun>(kept);
+        expectType<'undoFailed' | 'threw' | 'failed' | 'succeeded'>(kept.kind);
+        expectType<boolean>(kept.baseline);
+        expectType<string | undefined>(trace.flowName);
+    },
+    sample: { baseline: 10, flows: { report: { baseline: Infinity }, search: { baseline: false } } }
+});
+expectAssignable<RecordingOptions>({ sink: (trace: TraceLog) => void trace });
+// @ts-expect-error: a baseline is minutes, Infinity or false, never true
+enableRecording({ sample: { baseline: true } });

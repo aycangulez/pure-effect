@@ -457,6 +457,11 @@ describe('Malformed flows', function () {
         assert.equal(e?.name, 'EffectTypeError');
         assert.match(e.message, /Step 'validateRegistration' returned a plain object/);
         assert.match(e.message, /Success\(value\)/, 'the message says what to do about it');
+        assert.match(
+            e.message,
+            /Return Success, Failure, Command, Ask, Retry, Parallel, or Undo:/,
+            'and names every node'
+        );
     });
 
     it('should name a step that returned null', async function () {

@@ -56,9 +56,11 @@ export function assertReproduced<T, E>(replay: Replay<T, E>): Replay<T, E>['resu
 /**
  * Builds a Resolver for `replayEffect` from a table keyed by Command name. A Command the table does not name gets
  * `undefined`, which ends the replay with a `ReplayError`. A Parallel asks about its decision under the name
- * 'Parallel', which a table leaves out, so its branches run as written. The table is copied, so a list used up in one
- * test is whole in the next, and an entry of any other shape throws a `TypeError` here rather than surfacing later
- * as a confusing replay.
+ * 'Parallel', which a table leaves out, so its branches run as written. A boundary asks whether it starts an undo under
+ * the name 'Undo': outside every Parallel nothing is cancelled, so a table that does not name 'Undo' starts it, and
+ * inside one there is no default, since a cancelled branch may have refused it. The table is copied, so a list used
+ * up in one test is whole in the next, and an entry of any other shape throws a `TypeError` here rather than
+ * surfacing later as a confusing replay.
  * @param {Readonly<Record<string, Answer>>} table
  * @returns {AnswerResolver}
  */
@@ -69,10 +71,17 @@ export function answers(table: Readonly<Record<string, Answer>>): AnswerResolver
  */
 export type Answer = ReplayOutcome | ReplayOutcome[] | ((step: ReplayStep) => ReplayOutcome | undefined);
 /**
- * The Resolver `answers` returns, which also reports the answers a replay never asked for.
+ * The Resolver `answers` returns, which also reports the answers a replay never asked for, and lists every Command
+ * it was asked about, in order, undo steps included. Inside a Parallel that order is the order steps finished in, so
+ * check membership or paths there. `names` gives just the names of `asked`, in its order.
  */
 export type AnswerResolver = Resolver & {
     unused: () => string[];
+    asked: () => {
+        name: string;
+        path: string;
+    }[];
+    names: () => string[];
 };
 import type { Replay } from './index.js';
 import type { ReplayOutcome } from './index.js';
