@@ -1392,7 +1392,9 @@ So a gap gets a sentence or two, shown as exact wording before anything is rewri
 
 The maintainer's choice, made in October 2026. In a DX round, all four agents that built from the published package named the README's length, and read it by jumping to the section they needed. What they missed had been stated once, in a section about something else: reading an operator's switch in a Command rather than vetoing it, under errors no branch returned in `REFERENCE.md`, and the recording example taking the context at the first Command, stated only in its comment. Rules repeated where they apply, such as wrapping only the Command in `Retry`, were followed.
 
-So a section works on its own. It says where its code comes from, and it reminds the reader of each hazard that applies to it, in a sentence or a code comment that links to the full statement in `REFERENCE.md`, which still lives there once. Cutting length is not the goal; a reminder at the point of use is worth its sentence. Prose is written in short sentences, one idea each, since dense sentences were what the maintainer kept asking to have rewritten.
+So a section works on its own. It says where its code comes from, and it reminds the reader of each hazard that applies to it, in a sentence or a code comment that links to the full statement in `REFERENCE.md`, which still lives there once. Cutting length is not the goal; a reminder at the point of use is worth its sentence. Prose is written in short sentences, since dense sentences were what the maintainer kept asking to have rewritten.
+
+In December 2026 the maintainer found that the README read as if it were written for agents rather than people. Under the old wording, one idea per sentence, it had become a string of bare statements, each a rule, with nothing joining one to the next. So a sentence may now carry its reason or consequence, joined by a word such as because, so or but, and a paragraph uses connecting words to read top to bottom; a sentence that carries three ideas is still split. The repetition stays: a reminder at the point of use is for the reader who skims, and the maintainer kept it when asked.
 
 ### No em dashes
 
