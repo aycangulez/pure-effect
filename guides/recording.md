@@ -139,3 +139,58 @@ A replay rebuilds the flow from the redacted input and context. So a field a ste
 Some checks have no such stand-in. A webhook's signature check needs the real signature and the secret. Make that check a Command, as in `const cmdVerifySignature = () => verifySignature(event, secret)`. The trace then records its verdict, and a replay uses the recorded verdict instead of checking the redacted field again.
 
 Exact rules: [what `redact` gets](../REFERENCE.md#what-redact-gets).
+
+## Keeping traces small
+
+A trace stores every value a Command returned, whole. One call to an API that answers with a large JSON document puts all of it in the trace, once per branch and once per attempt, so a batch of a hundred lookups can store megabytes. `maxEntries` does not help here, because it caps how many entries a trace holds, not how big they are.
+
+Most of each response is never read. `redact`, the option that keeps secrets out of a trace, gets each Command's name as its second argument, so it can trim one Command's result down to the fields the flow reads. The example uses `recordEffect` and `replayEffect` from `pure-effect` and `assertReproduced` from `pure-effect/testing`, and `catalog` stands for your API client:
+
+```js
+import { Success, Command, effectPipe, recordEffect, replayEffect } from 'pure-effect';
+import { assertReproduced } from 'pure-effect/testing';
+
+// The catalog answers with the whole work: its title and authors, and a description, covers, subjects and links.
+const fetchWork = (key) => {
+    const cmdFetchWork = () => catalog.getWork(key);
+    return Command(cmdFetchWork);
+};
+
+// The flow reads only the key, the title and the authors.
+const toListing = (work) => Success({ key: work.key, title: work.title, authors: work.authors.length });
+const listWork = (key) => effectPipe(fetchWork, toListing)(key);
+
+// Keeps the three fields the flow reads from cmdFetchWork's result, and passes every other value through. A lookup
+// that found nothing records null, so the value is checked before its fields are read.
+const redact = (value, name, kind) =>
+    kind === 'result' && name === 'cmdFetchWork' && value
+        ? { key: value.key, title: value.title, authors: value.authors }
+        : value;
+
+// In a test: record a run with the trim, then replay it. A field toListing reads that the trim dropped fails here.
+const { trace } = await recordEffect(listWork('/works/OL45804W'), { redact });
+assertReproduced(await replayEffect(listWork(trace.initialInput), trace));
+```
+
+Three things to get right:
+
+- **Keep every field a later step reads.** A replay hands each step the trimmed value in place of the real one. If the trim dropped a field a step reads, the step does something else or throws, and the replay no longer matches the run. The test in the example catches that, so keep one for each flow you trim, and run it again when a step starts reading a new field.
+- **Trim the outcome too when the flow returns the value.** A trace also stores how the run ended, through `redact` under the name `'outcome'`. A flow that returns the fetched value records the whole value as its outcome, but its replay ends with the trimmed one, so `assertReproduced` reports the difference. Trim `'outcome'` the same way, as the `redact` in [Keeping secrets out of a trace](#keeping-secrets-out-of-a-trace) masks it.
+- **Trim in `redact`, not in the Command's function.** Tests never run a Command's function, so code added there goes untested. Trimming there would also hand the live run less than the API returned, while `redact` changes only what the trace keeps.
+
+A flow has one `redact`, so the same function masks secrets and trims results.
+
+A trace is JSON, which compresses well, so a sink can also compress each trace before storing it:
+
+```js
+import { gzipSync } from 'node:zlib';
+import { enableRecording } from 'pure-effect/flight-recorder';
+
+enableRecording({
+    // Read a trace back with JSON.parse(gunzipSync(stored)) before handing it to replayEffect or timeTravel.
+    sink: (trace) => putObject(`traces/${trace.flowName}/${randomUUID()}.json.gz`, gzipSync(JSON.stringify(trace))),
+    redact
+});
+```
+
+Exact rules: [the flight recorder](../REFERENCE.md#pure-effectflight-recorder) and [what `redact` gets](../REFERENCE.md#what-redact-gets).

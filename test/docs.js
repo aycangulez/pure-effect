@@ -233,6 +233,17 @@ describe('README examples', function () {
         // The onUndoFailed example's record and alert; no undo in a later example fails, so neither is called.
         recovery: { record: async () => {} },
         pager: { alert: async () => {} },
+        // The work the recording guide's trimming example fetches: three fields its flow reads, and more it does not.
+        catalog: {
+            getWork: async (/** @type {string} */ key) => ({
+                key,
+                title: 'Dune',
+                authors: [{ key: '/authors/OL79034A' }],
+                description: 'A desert planet. '.repeat(200),
+                covers: [11481354, 8231856],
+                subjects: ['Science fiction', 'Ecology', 'Politics']
+            })
+        },
         sku: 'sku_1',
         summarize: (/** @type {any} */ outcome) => outcome.type,
         sink: () => {},

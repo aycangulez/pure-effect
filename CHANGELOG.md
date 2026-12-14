@@ -2,7 +2,7 @@
 
 All notable changes to Pure Effect are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and from 1.0.0 the project follows [Semantic Versioning](https://semver.org/). Before 1.0.0 a minor version could change behaviour; each such change is marked below.
 
-## [Unreleased]
+## [0.26.0] - 2026-12-14
 
 ### Added
 
@@ -411,6 +411,7 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 
 - Initial release: `Success`, `Failure`, `Command`, `effectPipe`, and `runEffect`.
 
+[0.26.0]: https://github.com/aycangulez/pure-effect/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/aycangulez/pure-effect/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/aycangulez/pure-effect/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/aycangulez/pure-effect/compare/v0.22.0...v0.23.0

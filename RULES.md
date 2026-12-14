@@ -36,6 +36,7 @@ The rules for writing a correct flow, and where the README and the guides cover 
 - End a flow early with a result that isn't an error: [Ending a flow early without an error](README.md#ending-a-flow-early-without-an-error)
 - Record every run in production: [Recording in Production](guides/recording.md#recording-in-production)
 - Keep secrets out of a trace: [Keeping secrets out of a trace](guides/recording.md#keeping-secrets-out-of-a-trace)
+- Keep traces small: [Keeping traces small](guides/recording.md#keeping-traces-small)
 - Turn a production incident into a test: [Time-Travel Debugging](guides/time-travel.md#time-travel-debugging)
 - Prove a fix with a recorded trace: [Proving a fix that changes the flow's shape](guides/time-travel.md#proving-a-fix-that-changes-the-flows-shape)
 - Check that a replay decides what the recorded run decided: [Checking that a replay ends the same way](guides/time-travel.md#checking-that-a-replay-ends-the-same-way)
