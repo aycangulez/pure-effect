@@ -36,12 +36,9 @@ runEffect(flow(input))
 
 Neither the telemetry example nor the flight recorder has an `onBeforeCommand` hook. One you add runs before `onStep` for each Command. If several layers have one, they run in the order the layers were installed. The flight recorder has an `onUndoFailed` and an `onUndoStart`, and the telemetry example marks the run's span when an undo fails.
 
-**Knowing which request a step belongs to.** `onRun` gets the run's context, but `onStep` does not, so a hook that logs each step per request finds the request the way the rest of your logging does. An `AsyncLocalStorage` scope entered around `runEffect` reaches every hook the run calls, and the flight recorder uses one to give each run its own recorder:
+**Knowing which request a step belongs to.** Every hook gets the run's context: `onRun` and `onBeforeCommand` as an argument, and `onStep` as `step.context`. So put the request's ID in the context where you call `runEffect`, and a hook that logs each step reads it from there:
 
 ```js
-import { AsyncLocalStorage } from 'node:async_hooks';
-
-const requestScope = new AsyncLocalStorage();
 const stepLog = [];
 
 // Logs each step with its request and duration, and returns what the step returned.
@@ -51,7 +48,7 @@ const removeStepLog = configureEffect({
         try {
             return await op();
         } finally {
-            const { requestId } = requestScope.getStore() ?? {};
+            const { requestId } = step.context;
             // The attempt at the nearest Retry: 0 for a first try, and for a step no Retry wraps.
             const attempt = step.attempts.at(-1) ?? 0;
             stepLog.push({ requestId, name, path, attempt, ms: performance.now() - started });
@@ -59,7 +56,7 @@ const removeStepLog = configureEffect({
     }
 });
 
-await requestScope.run({ requestId: 'req_1' }, () => runEffect(registerUserFlow(input)));
+await runEffect(registerUserFlow(input), { requestId: 'req_1' });
 assert.deepEqual(
     stepLog.map((line) => [line.requestId, line.name]),
     [
@@ -69,6 +66,8 @@ assert.deepEqual(
 );
 removeStepLog();
 ```
+
+A trace records the context, so a log line and the run's trace share the request's ID, and a replay with `hooks: true` hands its hooks the same one. Keep the context to plain values, since recording copies it into every trace. For anything that is not one, such as a logger made for each request, enter an `AsyncLocalStorage` scope around `runEffect`: it reaches every hook the run calls, and the flight recorder uses one to give each run its own recorder.
 
 **Knowing which try a step is, and what it calls.** The fifth argument, `step`, holds what the name does not say, so a hook never has to read it out of `path`:
 

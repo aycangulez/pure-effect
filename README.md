@@ -457,6 +457,8 @@ Keep the context to plain values such as IDs, flags and settings. Recording copi
 
 The context is also where permissions come from. Check them with `Ask` in a step that runs before the first Command that writes anything, so a refused request stops before anything is half done. A hook can refuse a Command too, but it stops the run wherever that Command happens to be, so save hooks for a rule every flow must keep. Tag a Command with `meta`, such as `{ risk: 'high' }`, and an `onBeforeCommand` hook can refuse it at runtime, turning a rule written in a README into one the code enforces; see [Guardrails](guides/hooks.md#guardrails).
 
+Hooks see the context too, so a log line can carry the request's ID; see [Hooks](guides/hooks.md#hooks).
+
 In TypeScript, [Typed context with `Ask`](guides/typescript.md#typed-context-with-ask) shows how to type the context.
 
 Exact rules: [the context](REFERENCE.md#the-context).

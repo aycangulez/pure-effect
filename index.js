@@ -1231,8 +1231,9 @@ const effectGen = (body) => {
 
 /**
  * What a step hook is told about its step beyond the name: the attempt at each Retry and the branch at each Parallel
- * on its path, outermost first, a Command's `meta`, and `undo: true` for a step run as part of an undo.
- * @typedef {{ attempts: number[], branches: number[], meta: any, undo?: true }} StepInfo
+ * on its path, outermost first, a Command's `meta`, the run's context, and `undo: true` for a step run as part of an
+ * undo.
+ * @typedef {{ attempts: number[], branches: number[], meta: any, context: any, undo?: true }} StepInfo
  */
 /**
  * Wraps one Command, or one Parallel, whose `op` runs the branches and returns the decision, so a hook must call it.
@@ -1665,14 +1666,15 @@ const insideUndo = (path) => segmentsOf(path).some((segment) => segment.kind ===
 
 /**
  * What a step hook is told about the step at `path`: the attempt at each Retry along it, outermost first and 0 for a
- * first try, from the `r` segments `runRetry` opens, the branches, the Command's `meta`, and `undo: true` inside an
- * undo (the key is absent otherwise).
+ * first try, from the `r` segments `runRetry` opens, the branches, the Command's `meta`, the run's context, so a hook
+ * can tell which request a step belongs to, and `undo: true` inside an undo (the key is absent otherwise).
  * @param {string} path
+ * @param {any} context
  * @param {any} [meta]
  * @returns {StepInfo}
  */
-const stepInfo = (path, meta) => {
-    const info = { attempts: numbersAlong(path, 'Attempt'), branches: branchesOf(path), meta };
+const stepInfo = (path, context, meta) => {
+    const info = { attempts: numbersAlong(path, 'Attempt'), branches: branchesOf(path), meta, context };
     return insideUndo(path) ? { ...info, undo: true } : info;
 };
 
@@ -2182,7 +2184,7 @@ const runParallel = async (runtime, parallel, signal, stepPath, undos) => {
         return branchRun.decision;
     };
     try {
-        await runtime.onStep('Parallel', 'Parallel', op, branchPath, stepInfo(branchPath));
+        await runtime.onStep('Parallel', 'Parallel', op, branchPath, stepInfo(branchPath, runtime.context));
     } catch (e) {
         // A cut from `fromTrace`: production had already stopped the branch this Parallel is in, so it skipped this
         // Parallel, and `stopSkipped` tells the flows built in its branches, as production's cancellation did.
@@ -2440,7 +2442,7 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
     const takesSignal = signal !== undefined && cmd.length > 0;
     const calls = trackCalls(() => (takesSignal ? cmd(signal) : cmd()));
     noteUndoStep(runtime, cmdPath, cmdName, 'started');
-    const step = stepInfo(cmdPath, command.meta);
+    const step = stepInfo(cmdPath, runtime.context, command.meta);
     try {
         await runtime.onBeforeCommand(command, runtime.context, step);
     } catch (e) {

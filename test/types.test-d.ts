@@ -962,6 +962,8 @@ const infoStep: StepRunner = async (name, type, op, path, step) => {
     expectType<readonly number[]>(step.attempts);
     expectType<readonly number[]>(step.branches);
     expectType<CommandMeta | undefined>(step.meta);
+    // the context is any, as onRun and onBeforeCommand get it, since hooks are installed for every flow
+    const requestId: string = step.context.requestId;
     return myStep(name, type, op, path, step);
 };
 // @ts-expect-error a wrapper has to pass step on, or the hook inside it reads attempts off undefined
@@ -1411,6 +1413,8 @@ const killSwitch: CommandInterceptor = (command, context, step) => {
     if (command.meta?.payment && !step.undo) throw new Error('payments are off');
 };
 killSwitch(releaseSeatCmd, {}, { attempts: [], branches: [], meta: undefined });
+// a test that builds the step itself, as one written before step.context did, can leave the context out
+killSwitch(releaseSeatCmd, {}, { attempts: [], branches: [], meta: undefined, context: { tenant: 't' } });
 // @ts-expect-error code that calls a hook itself passes step on, or a veto would stop every undo
 killSwitch(releaseSeatCmd, {});
 

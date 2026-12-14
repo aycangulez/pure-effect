@@ -1374,6 +1374,9 @@ export type StepInfo = {
     branches: readonly number[];
     /** The Command's `meta`, and `undefined` for one that has none and for a `Parallel`. */
     meta: CommandMeta | undefined;
+    // Optional, so a test that calls a hook with a step it builds itself still compiles; the runtime always passes it.
+    /** The run's context, as `Ask` reads it and `{}` for a run given none, so a hook can tell which request a step is in. */
+    context?: any;
     /** `true` for a step run as part of an undo, and absent for every other step. */
     undo?: true | undefined;
 };

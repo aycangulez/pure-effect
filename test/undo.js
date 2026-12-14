@@ -695,7 +695,7 @@ describe('Undo: hooks', function () {
             { onBeforeCommand: (cmd, ctx, step) => void seen.push(step) }
         );
         assert.equal(seen.length, 2);
-        assert.deepEqual(seen[0], { attempts: [], branches: [], meta: { name: 'a' } });
+        assert.deepEqual(seen[0], { attempts: [], branches: [], meta: { name: 'a' }, context: {} });
         assert.deepEqual(seen[1], seen[0]);
     });
 });

@@ -370,12 +370,13 @@ describe('What onStep is told about a step', function () {
         const { steps, onStep } = watch();
         const result = await runEffect(Parallel([plain, Retry(flaky, { retries: 2, delay: 0 })]), {}, { onStep });
         assert.deepEqual(result, Success([1, 'up']));
+        const flakyMeta = { name: 'cmdFlaky', external: true };
         assert.deepEqual(steps, {
-            'Parallel@0p': { attempts: [], branches: [], meta: undefined },
-            'cmdPlain@0p0/0': { attempts: [], branches: [0], meta: undefined },
-            'cmdFlaky@0p1/0r0/0': { attempts: [0], branches: [1], meta: { name: 'cmdFlaky', external: true } },
-            'cmdFlaky@0p1/0r1/0': { attempts: [1], branches: [1], meta: { name: 'cmdFlaky', external: true } },
-            'cmdFlaky@0p1/0r2/0': { attempts: [2], branches: [1], meta: { name: 'cmdFlaky', external: true } }
+            'Parallel@0p': { attempts: [], branches: [], meta: undefined, context: {} },
+            'cmdPlain@0p0/0': { attempts: [], branches: [0], meta: undefined, context: {} },
+            'cmdFlaky@0p1/0r0/0': { attempts: [0], branches: [1], meta: flakyMeta, context: {} },
+            'cmdFlaky@0p1/0r1/0': { attempts: [1], branches: [1], meta: flakyMeta, context: {} },
+            'cmdFlaky@0p1/0r2/0': { attempts: [2], branches: [1], meta: flakyMeta, context: {} }
         });
     });
 
@@ -455,7 +456,7 @@ describe('What onStep is told about a step', function () {
         );
         assert.equal(before.length, 2);
         assert.deepEqual(before, during);
-        assert.deepEqual(before[1][1], { attempts: [0], branches: [1], meta: { name: 'y' } });
+        assert.deepEqual(before[1][1], { attempts: [0], branches: [1], meta: { name: 'y' }, context: {} });
     });
 
     it('should hand every layer and a per-call hook the same step', async function () {
@@ -476,7 +477,68 @@ describe('What onStep is told about a step', function () {
         );
         await runEffect(tagged, {}, { onStep });
         assert.equal(seen.length, 3);
-        for (const step of seen) assert.deepEqual(step, { attempts: [], branches: [], meta: { tenant: 't1' } });
+        for (const step of seen)
+            assert.deepEqual(step, { attempts: [], branches: [], meta: { tenant: 't1' }, context: {} });
+    });
+
+    it("should hand every step the run's own context, in a branch, a retry and an undo", async function () {
+        const named = (/** @type {string} */ name) => Command(() => Promise.resolve(name), { name });
+        let charges = 0;
+        const charge = Command(
+            () => (++charges < 2 ? Promise.reject(new Error('timeout')) : Promise.resolve('charged')),
+            () => Failure('refused'),
+            { name: 'charge' }
+        );
+        const flow = effectPipe(
+            () => Undo(Parallel([named('hold'), named('price')]), () => named('release')),
+            () => Retry(charge, { retries: 1, delay: 0 })
+        );
+        const context = { requestId: 'req-7' };
+        const { steps, onStep } = watch();
+        const result = await runEffect(flow(null), context, { onStep });
+        assert.deepEqual(result, Failure('refused'));
+        assert.deepEqual(Object.keys(steps), [
+            'Parallel@0d/0p',
+            'hold@0d/0p0/0',
+            'price@0d/0p1/0',
+            'charge@1r0/0',
+            'charge@1r1/0',
+            'release@0u/0'
+        ]);
+        // The object the run was given, not a copy, as onRun and onBeforeCommand get it.
+        for (const step of Object.values(steps)) assert.equal(step.context, context);
+    });
+
+    it('should hand onBeforeCommand a step holding the context it gets as its second argument', async function () {
+        /** @type {any[]} */
+        const pairs = [];
+        await runEffect(
+            Command(function cmdOne() {
+                return Promise.resolve(1);
+            }),
+            { tenant: 'acme' },
+            { onBeforeCommand: (cmd, ctx, step) => void pairs.push([ctx, step.context]) }
+        );
+        assert.equal(pairs.length, 1);
+        assert.equal(pairs[0][0], pairs[0][1]);
+        assert.deepEqual(pairs[0][1], { tenant: 'acme' });
+    });
+
+    it("should hand a replay's steps the context the replay runs with", async function () {
+        const cmdLoad = () => Promise.resolve('loaded');
+        const flow = () => effectPipe(() => Command(cmdLoad))(null);
+        const { trace } = await recordEffect(flow(), { context: { requestId: 'req-live' } });
+        /** @type {any[]} */
+        const seen = [];
+        configureEffect({
+            onStep: async (name, type, op, path, step) => {
+                seen.push(step.context);
+                return await op();
+            }
+        });
+        await replayEffect(flow(), trace, { hooks: true });
+        await replayEffect(flow(), trace, { hooks: true, context: { requestId: 'req-local' } });
+        assert.deepEqual(seen, [{ requestId: 'req-live' }, { requestId: 'req-local' }]);
     });
 });
 
