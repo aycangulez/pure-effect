@@ -9,7 +9,7 @@
 - Built-in retry, and parallel execution that cancels the other branches on the first failure
 - Undo earlier steps when a later one fails, with `Undo` and `Final`
 - OpenTelemetry-ready via lifecycle hooks, with a reference integration to copy
-- Zero dependencies, about 16 KB minified and gzipped
+- Zero dependencies, about 17 KB minified and gzipped
 - Works in JavaScript on Node 22 or later, and in TypeScript 5.1 or later (full generics, bundled `.d.ts`)
 
 ## Table of Contents
@@ -720,27 +720,30 @@ Parallel(work, (outcomes) => Success(outcomes.map((o) => (o.type === 'Success' ?
 
 In TypeScript, each outcome is a `SuccessState<T> | FailureState<E>`. Both types are exported, for a function that reads the outcomes.
 
-**Collecting some failures and stopping on others.** `settled` decides for every failure at once, but sometimes a batch should note a missing record and go on, yet stop everything when its credentials expire. For that, leave `settled` off and decide in each branch: return what should be collected as a value inside a `Success`, and return what should stop the batch as a `Failure`, which cancels the other branches:
+**Collecting some failures and stopping on others.** Sometimes a batch should note a missing record and go on, yet stop everything when its credentials expire. For that, add `stopIf` beside `settled: true`. It gets each failure's error and the branch's index, and when it returns `true` the batch stops as one without `settled` does: the other branches are cancelled, `next` is skipped, and that `Failure` is the result. When it returns `false`, the failure is collected with the rest:
 
 ```js
-// A missing user is counted; an expired token stops the batch.
+// A missing user is collected; an expired token stops the batch.
 const fetchProfile = (userId) => {
     const cmdFetchProfile = () => api.getProfile(userId); // resolves to { status, body }
     return Command(cmdFetchProfile, (response) => {
         if (response.status === 401) return Failure('auth_expired');
-        if (response.status === 404) return Success({ userId, found: false });
-        return Success({ userId, found: true, profile: response.body });
+        if (response.status === 404) return Failure('not_found');
+        return Success(response.body);
     });
 };
 
-const fetchProfiles = (userIds) => Parallel(userIds.map(fetchProfile), { limit: 4 });
+const stopsBatch = (error) => error === 'auth_expired';
+
+const fetchProfiles = (userIds) => Parallel(userIds.map(fetchProfile), { limit: 4, settled: true, stopIf: stopsBatch });
 
 const profiles = fetchProfiles(['u1', 'u2']);
-assert.deepEqual(profiles.effects[0].next({ status: 404 }), Success({ userId: 'u1', found: false }));
-assert.deepEqual(profiles.effects[1].next({ status: 401 }), Failure('auth_expired'));
+assert.deepEqual(profiles.effects[0].next({ status: 401 }), Failure('auth_expired'));
+assert.equal(stopsBatch('auth_expired'), true);
+assert.equal(stopsBatch('not_found'), false);
 ```
 
-A Command whose function throws, such as on a network error, also stops the batch. Wrap it in `Retry` if the error is likely to pass, or catch it in the function and return it as data if it should be counted; see [Which Errors Are Data](guides/failures.md#which-errors-are-data).
+A Command whose function throws, such as on a network error, fails its branch too, so `stopIf` gets what it threw. Decide on the error's fields, such as `status` or `code`, rather than its class, because a replay hands `stopIf` the error as the trace stored it. A throw from `stopIf` itself, or an answer other than `true` or `false`, rejects the run, as a bug in a step does.
 
 **Cancelling is a request, not a guarantee.** A cancelled branch starts no new Commands, but it doesn't interrupt the one already running: a three-step branch whose first step is running when a sibling fails finishes that step, then stops. To stop the running step itself, its function has to take the `AbortSignal` as a parameter, written without a default value, and pass it on to the I/O:
 
@@ -967,7 +970,7 @@ Exact rules: [loops](REFERENCE.md#loops).
 - **An undo runs when anything later in the run fails, not only its own step.** A step after the point of no return, such as publishing an event once a booking is saved, undoes the booking if it fails the run. Give it an `onExhausted` that returns a `Success`, or run it in a second `runEffect`; see [when undos run](REFERENCE.md#when-undos-run).
 - **A run that rejects, or that a crash stopped, undoes nothing more.** A bug in a step or an undo rejects the run and stops the rollback where it is, so a saved booking stands. Undo such runs from a recovery job, with the same undo steps; see [A recovery job for runs that rejected](guides/failures.md#a-recovery-job-for-runs-that-rejected).
 - **Replay checks the path, not the values.** Every result comes from the recording, so a replay cannot check a fix that changes what a flow computes. See [What a replay cannot check](guides/time-travel.md#what-a-replay-cannot-check).
-- **A trace keeps data, not objects.** A replayed value is what JSON stores: a class instance loses its methods, a `Date` becomes a string, and a thrown error comes back as a plain `Error`, so check `error.name` rather than `instanceof`. A `retryIf` that decides by class gives up in a replay where the run tried again, and an undo that decides by class can ask in a replay for a step the run skipped. See [what a trace keeps](REFERENCE.md#what-a-trace-keeps).
+- **A trace keeps data, not objects.** A replayed value is what JSON stores: a class instance loses its methods, a `Date` becomes a string, and a thrown error comes back as a plain `Error`, so check `error.name` rather than `instanceof`. A `retryIf` that decides by class gives up in a replay where the run tried again, a `stopIf` that decides by class stops a replay with a `TimeParadox` where the run stopped its batch, and an undo that decides by class can ask in a replay for a step the run skipped. See [what a trace keeps](REFERENCE.md#what-a-trace-keeps).
 - **A trace records the input as the run starts, and a step before the first Command has already run by then.** That step runs as the flow is built, so one that changes its input, as `input.count++` does, leaves the trace holding the changed input. Return a new value rather than change the one a step receives.
 - **A replay reproduces what one flow saw, not when it happened.** See [timing](REFERENCE.md#timing).
 - **Configuration and recording belong to one copy of the library.** Two copies in one process, such as two versions in the dependency tree, a linked package beside an installed one, or a worker thread, do not share hooks, and a flow built with one copy and run with another records no input, so its trace cannot be replayed. `import` and `require()` load the same copy.

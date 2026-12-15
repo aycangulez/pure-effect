@@ -88,9 +88,9 @@
  */
 
 /**
- * `settled` hands branch outcomes to `next` instead of failing on the first one; `limit` caps how many
- * branches run at once.
- * @typedef {{ limit?: number, settled?: boolean }} ParallelOptions
+ * `settled` hands branch outcomes to `next` instead of failing on the first one, except a failure `stopIf` stops the
+ * batch on; `limit` caps how many branches run at once.
+ * @typedef {{ limit?: number, settled?: boolean, stopIf?: (error: any, index: number) => boolean }} ParallelOptions
  */
 
 /**
@@ -315,7 +315,8 @@ const Final = (effect, ...extra) => {
  * A cancelled branch starts no further Commands, but one already in flight stops only if its function passes on
  * the `AbortSignal` it receives.
  *
- * `settled: true` runs every branch to completion and hands `next` each outcome as a `Success` or `Failure`.
+ * `settled: true` runs every branch to completion and hands `next` each outcome as a `Success` or `Failure`. Beside it,
+ * `stopIf(error, index)` names the failures that stop the batch anyway, as one that is not settled stops.
  * `limit: n` keeps at most `n` branches in flight. Results and paths follow array order either way.
  *
  * The second argument is `next` or the options, whichever it looks like. `undefined` or `null` there is a skipped
@@ -361,6 +362,12 @@ const Parallel = (effects, nextOrOptions, maybeOptions, ...extra) => {
     }
     const options = optionsSecond ? nextOrOptions : maybeOptions;
     checkOptions(options, 'Parallel', parallelOptionRules, malformed);
+    if (options?.stopIf !== undefined && options.settled !== true) {
+        throw malformed(
+            "Parallel's stopIf needs settled: true. Without settled, every failure already stops the batch.",
+            options.stopIf
+        );
+    }
     return {
         type: 'Parallel',
         effects,
@@ -496,7 +503,8 @@ const retryOptionRules = {
  */
 const parallelOptionRules = {
     limit: [isPositiveInteger, 'a positive integer'],
-    settled: [isBoolean, 'true or false']
+    settled: [isBoolean, 'true or false'],
+    stopIf: [isFunction, 'a function that returns whether a failure stops the batch']
 };
 
 /**
@@ -2092,6 +2100,25 @@ const retriesAfter = (retryIf, lastError, attempt) => {
 };
 
 /**
+ * Whether a settled Parallel stops on a branch's failure: what its `stopIf` says, and no without one. As with
+ * `retryIf`, a throw from it rejects the run, as an answer that is neither true nor false does.
+ * @param {((error: any, index: number) => boolean) | undefined} stopIf
+ * @param {any} error
+ * @param {number} index - The branch that failed
+ * @returns {boolean}
+ */
+const stopsBatch = (stopIf, error, index) => {
+    if (typeof stopIf !== 'function') return false;
+    const stop = stopIf(error, index);
+    if (typeof stop === 'boolean') return stop;
+    throw malformed(
+        `Parallel's stopIf must return true or false for branch ${index}'s failure, and it returned ` +
+            `${describeValue(stop)}.`,
+        stop
+    );
+};
+
+/**
  * Runs a Retry's wrapped tree until it succeeds, runs out of attempts or its `retryIf` gives up, then its fallback if
  * it has one.
  * Each attempt opens its own path prefix, and so does the fallback.
@@ -2205,15 +2232,17 @@ const runParallel = async (runtime, parallel, signal, stepPath, undos) => {
         );
     }
     const { results, decision, thrown } = branchRun;
+    // A settled Parallel its `stopIf` stopped ends as one that is not settled does, its undos handed on with the failure.
+    const stopped = settled && decision.cancelled && decision.branch !== null;
     // Before the rethrow, which then rejects the run, so nothing handed on runs.
     for (const [i, own] of branchUndos.entries()) {
-        if (settled && !thrown && results[i].type !== 'Success') {
+        if (settled && !stopped && !thrown && results[i].type !== 'Success') {
             await rollback(runtime, own, signal, undos, `${branchPath}${i}/`);
         } else undos.push(...own);
     }
     // Rethrown only now, after the step has returned its decision, so the decision is recorded.
     if (thrown) throw thrown.error;
-    if (settled) return Success(results.map(asOutcome));
+    if (settled && !stopped) return Success(results.map(asOutcome));
     const failure =
         decision.cancelled && decision.branch !== null
             ? results[decision.branch]
@@ -2238,7 +2267,7 @@ const runParallel = async (runtime, parallel, signal, stepPath, undos) => {
  * @returns {Promise<BranchRun>}
  */
 const runBranches = async (runtime, effects, options, signal, branchPath, recorded, branchUndos) => {
-    const { limit, settled } = options;
+    const { limit, settled, stopIf } = options;
     // A recorded branch past the end means the flow changed shape. A negative one is not a decision, and
     // replays by timing.
     const recordedBranch = recorded?.cancelled === true ? recorded.branch : undefined;
@@ -2275,15 +2304,19 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
     }
     const forced = asDecision(recorded, effects.length);
     const reproducing = forced !== undefined && forced.cancelled;
-    // Live, a throw cancels the others, and so does a failure unless `settled`. Reproducing, nothing does,
-    // since the recording already says where each branch stops.
+    // Live, a throw cancels the others, and so does a failure, under `settled` only one `stopIf` stops on and that a
+    // cancellation did not cause. Reproducing, nothing does, since the recording already says where each branch stops.
     const { results, thrown, trigger, cancelled } = await settleBranches(
         runtime,
         effects,
         limit,
         signal,
         branchPath,
-        reproducing ? () => false : (threw, result) => threw || (!settled && result.type !== 'Success'),
+        reproducing
+            ? () => false
+            : (threw, result, i, aborted) =>
+                  threw ||
+                  (result.type !== 'Success' && (!settled || (!aborted && stopsBatch(stopIf, result.error, i)))),
         reproducing ? forced : undefined,
         branchUndos
     );
@@ -2297,7 +2330,26 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
                 { path: branchPath, branch: forced.branch }
             );
         }
+        // A settled Parallel cancelled by its own branch with no throw was stopped by `stopIf`, which must still stop.
+        const { branch } = forced;
+        const recordedStop = settled && !thrown && !forced.threw && branch !== null;
+        if (recordedStop && !stopsBatch(stopIf, /** @type {any} */ (results[branch]).error, branch)) {
+            throw timeParadoxAt(
+                `path '${branchPath}'`,
+                `the recorded run was stopped by branch ${branch}, whose failure this Parallel's stopIf no longer ` +
+                    'stops on.',
+                { path: branchPath, expected: branch, actual: null }
+            );
+        }
         return { results, decision: forced, thrown };
+    }
+    // And a replay that stops a settled Parallel whose recording collected every failure.
+    if (forced !== undefined && settled && !thrown && trigger >= 0) {
+        throw timeParadoxAt(
+            `path '${branchPath}'`,
+            `the recorded run collected every failure, and this Parallel's stopIf now stops on branch ${trigger}'s.`,
+            { path: branchPath, expected: null, actual: trigger }
+        );
     }
     const branches = effects.length;
     const isSettled = Boolean(settled);
@@ -2323,7 +2375,9 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
  * @param {number | undefined} limit
  * @param {AbortSignal | undefined} signal
  * @param {string} branchPath
- * @param {(threw: boolean, result: SuccessState | FailureState | IoFaultState) => boolean} cancelsOthers
+ * @param {(threw: boolean, result: any, index: number, aborted: boolean) => boolean} cancelsOthers - Whether a branch
+ *        that has settled cancels the others, from whether it threw, its result, its index, and whether the scope was
+ *        already cancelled
  * @param {Extract<ParallelDecision, { cancelled: true }> | undefined} reproduced - The recorded cancellation a replay
  *        reproduces: a recorded throw means no generator flow stops
  * @param {UndoEntry[][]} branchUndos - Each branch's undo list, in array order
@@ -2350,8 +2404,15 @@ const settleBranches = async (runtime, effects, limit, signal, branchPath, cance
         } catch (error) {
             thrown[i] = { error };
         }
+        let cancels = true;
+        try {
+            cancels = cancelsOthers(thrown[i] !== undefined, results[i], i, scope.signal.aborted);
+        } catch (error) {
+            // A throw from `stopIf` is the caller's bug, so it is held as the branch's throw.
+            thrown[i] = { error };
+        }
         // Read-then-abort is atomic here, so exactly one branch is the trigger.
-        if (cancelsOthers(thrown[i] !== undefined, results[i])) {
+        if (cancels) {
             if (!scope.signal.aborted) triggered[i] = true;
             if (thrown[i] !== undefined) thrownScopes.add(scope.signal);
             scope.abort();

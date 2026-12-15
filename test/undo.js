@@ -874,6 +874,28 @@ describe('Undo: Parallel', function () {
         }
     });
 
+    it("should hand a stopped settled batch's undos on, a collected failure's included, for the run to undo", async () => {
+        const t = track();
+        const branches = () => [
+            Undo(t.ok('a'), () => t.ok('ua')),
+            effectPipe(
+                () => Undo(t.ok('b'), () => t.ok('ub')),
+                () => t.refuses('b2')
+            )(null),
+            t.refuses('c')
+        ];
+        const stopIf = (/** @type {any} */ error) => error === 'c refused';
+        // Collected, branch 1's failure is undone in the branch at once, and the run goes on.
+        const collected = await runEffect(Parallel(branches(), { limit: 1, settled: true }));
+        assert.equal(collected.type, 'Success');
+        assert.deepEqual(t.log, ['a', 'b', 'b2', 'c', 'ub']);
+        t.log.length = 0;
+        // Stopped, the batch ends as one that is not settled does: everything is handed on and the run undoes it.
+        const stopped = await runEffect(Parallel(branches(), { limit: 1, settled: true, stopIf }));
+        assert.deepEqual(stopped, Failure('c refused'));
+        assert.deepEqual(t.log, ['a', 'b', 'b2', 'c', 'ub', 'ua']);
+    });
+
     it("should hand every branch's undos on in array order", async () => {
         const t = track();
         const second = gate();

@@ -6,6 +6,7 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 
 ### Added
 
+- `Parallel` takes `stopIf` beside `settled: true`: a failure it returns `true` for stops the batch as a `Parallel` without `settled` stops, and the rest are collected.
 - `onStep` and `onBeforeCommand` hooks get the run's context as `step.context`, so a hook can log which request a step belongs to without an `AsyncLocalStorage` scope.
 - A Resolver's `'UndoStart'` step has `live`, what a live run would decide there: `'started'`, or `'refused'` in a branch already cancelled.
 

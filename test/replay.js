@@ -1111,6 +1111,56 @@ describe('Replay', function () {
             }
         });
 
+        describe('a settled Parallel whose stopIf changed', function () {
+            const failing = (/** @type {string} */ name, /** @type {string} */ code) =>
+                Command(
+                    () => name,
+                    () => Failure({ code }),
+                    { name }
+                );
+            const stopsOn = (/** @type {string[]} */ codes) => (/** @type {any} */ error) => codes.includes(error.code);
+            const flow = (/** @type {((error: any) => boolean) | undefined} */ stopIf) =>
+                flowOf(() =>
+                    Parallel([failing('cmdA', 'not_found'), failing('cmdB', 'auth_expired')], {
+                        limit: 1,
+                        settled: true,
+                        // Either form, so the overloads cannot pick one.
+                        stopIf: /** @type {any} */ (stopIf)
+                    })
+                );
+
+            it('should raise a TimeParadox when stopIf no longer stops on the branch that stopped the batch', async function () {
+                // Handed back as recorded, the stop would replay as the run's Failure, and a replay that matched
+                // the outcome would hide a flow that now carries on.
+                const { trace } = await recordEffect(flow(stopsOn(['auth_expired']))('in'));
+                for (const stopIf of [stopsOn([]), undefined]) {
+                    const { result } = await replayEffect(flow(stopIf)('in'), trace);
+                    assert.deepEqual(paradox(result), { name: 'TimeParadox', path: '0p', expected: 1, actual: null });
+                    assert.match(
+                        /** @type {any} */ (errorOf(result)).message,
+                        /Time paradox at path '0p': the recorded run was stopped by branch 1, whose failure this Parallel's stopIf no longer stops on\.$/
+                    );
+                }
+            });
+
+            it('should raise a TimeParadox when stopIf now stops on a failure the run collected', async function () {
+                const { trace } = await recordEffect(flow(stopsOn([]))('in'));
+                const { result } = await replayEffect(flow(stopsOn(['not_found']))('in'), trace);
+                assert.deepEqual(paradox(result), { name: 'TimeParadox', path: '0p', expected: null, actual: 0 });
+                assert.match(
+                    /** @type {any} */ (errorOf(result)).message,
+                    /Time paradox at path '0p': the recorded run collected every failure, and this Parallel's stopIf now stops on branch 0's\.$/
+                );
+            });
+
+            it('should replay a stop that still holds', async function () {
+                const { result, trace } = await recordEffect(flow(stopsOn(['auth_expired']))('in'));
+                const replay = await replayEffect(flow(stopsOn(['auth_expired', 'other']))('in'), trace);
+                assert.deepEqual(replay.result, result);
+                assert.equal(replay.changed, null);
+            });
+        });
+
         it('should not judge a decision recorded without settled by it', async function () {
             // A trace recorded before decisions carried settled still replays.
             const { trace } = await recordEffect(flowOf(() => Parallel([step('cmdA'), step('cmdB')]))('in'));

@@ -740,6 +740,42 @@ if (settledBatchResult.type === 'Failure') {
     expectType<'all_failed' | Error>(settledBatchResult.error);
 }
 
+// stopIf gets any branch's error, or what a Command threw, and a failure it stops on escapes, so the branches' errors
+// come back into the Parallel's error, with or without a next
+const stoppable = Parallel([failsA, failsB], {
+    settled: true,
+    stopIf: (error, index) => {
+        expectType<'a' | 'b' | Error>(error);
+        expectType<number>(index);
+        return error === 'b';
+    }
+});
+expectType<
+    ParallelState<
+        [number, string],
+        ParallelOutcomes<[typeof failsA, typeof failsB]>,
+        'a' | 'b',
+        unknown,
+        ParallelOutcomes<[typeof failsA, typeof failsB]>,
+        'a' | 'b'
+    >
+>(stoppable);
+const stoppableNext = Parallel([failsA, failsB], () => Failure('all_failed' as const), {
+    limit: 1,
+    settled: true,
+    stopIf: (error) => error === 'b'
+});
+const stoppableResult = await runEffect(stoppableNext);
+if (stoppableResult.type === 'Failure') {
+    expectType<'a' | 'b' | 'all_failed' | Error>(stoppableResult.error);
+}
+// @ts-expect-error stopIf needs settled: true, since without it every failure stops the batch
+Parallel([failsA], { stopIf: () => true });
+// @ts-expect-error the same with settled: false
+Parallel([failsA], (values) => Success(values), { settled: false, stopIf: () => true });
+// @ts-expect-error stopIf returns a boolean
+Parallel([failsA], { settled: true, stopIf: () => 'yes' });
+
 // Branches built with map, as the README writes a loop, keep their error, and so does a pipeline holding one
 const chargeOne = (id: number) =>
     Command(

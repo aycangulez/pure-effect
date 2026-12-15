@@ -95,6 +95,8 @@ export type ParallelOptions = {
     limit?: number | undefined;
     /** Hand every branch's outcome to `next` instead of failing on the first one. */
     settled?: boolean | undefined;
+    /** Beside `settled: true`, whether a branch's failure stops the batch anyway, as a `Parallel` that is not settled stops. */
+    stopIf?: ((error: any, index: number) => boolean) | undefined;
 };
 
 /** `V` is what `next` receives: the branch values, or their outcomes under `settled`. `BranchError` types `effects`. */
@@ -291,15 +293,48 @@ export declare function Final<N extends AnyEffect>(
     effect: N
 ): UndoState<EffectValue<N>, EffectError<N>, EffectContext<N> & EffectContext<SuccessState<null>>, SuccessState<null>>;
 
+/** A settled `Parallel`'s options with a `stopIf`, which gets a branch's error or what its Command threw. */
+type StopOptions<B extends readonly unknown[]> = {
+    limit?: number | undefined;
+    settled: true;
+    stopIf: (error: EffectError<B[number]> | Error, index: number) => boolean;
+};
+
 // `settled?: false | undefined` keeps a `settled` typed boolean from matching; `| []` infers tuples on TypeScript 5.1.
 // `N` defaults to an Effect rather than `never`, so a call no overload matches reports its options, not `next`.
 /**
  * Runs the branches at the same time and hands `next` their values in order. The first to fail cancels the rest, unless
  * `settled`, which hands `next` every outcome. Write `settled` as `true` or `false`; to choose at runtime, branch.
+ * Beside `settled: true`, `stopIf` names the failures that still stop the batch.
  */
 export declare function Parallel<B extends readonly unknown[] | []>(
     effects: ParallelBranches<B>,
-    options: ParallelOptions & { settled: true }
+    options: StopOptions<B>
+): ParallelState<
+    ParallelValues<B>,
+    ParallelOutcomes<B>,
+    EffectError<B[number]>,
+    ParallelContext<B>,
+    ParallelOutcomes<B>,
+    EffectError<B[number]>
+>;
+
+export declare function Parallel<B extends readonly unknown[] | [], N extends AnyEffect = Effect<any, never, unknown>>(
+    effects: ParallelBranches<B>,
+    next: (outcomes: ParallelOutcomes<B>) => N,
+    options: StopOptions<B>
+): ParallelState<
+    ParallelValues<B>,
+    EffectValue<N>,
+    EffectError<B[number]> | EffectError<N>,
+    ParallelContext<B> & EffectContext<N>,
+    ParallelOutcomes<B>,
+    EffectError<B[number]>
+>;
+
+export declare function Parallel<B extends readonly unknown[] | []>(
+    effects: ParallelBranches<B>,
+    options: ParallelOptions & { settled: true; stopIf?: undefined }
 ): ParallelState<
     ParallelValues<B>,
     ParallelOutcomes<B>,
@@ -312,7 +347,7 @@ export declare function Parallel<B extends readonly unknown[] | []>(
 export declare function Parallel<B extends readonly unknown[] | [], N extends AnyEffect = Effect<any, never, unknown>>(
     effects: ParallelBranches<B>,
     next: (outcomes: ParallelOutcomes<B>) => N,
-    options: ParallelOptions & { settled: true }
+    options: ParallelOptions & { settled: true; stopIf?: undefined }
 ): ParallelState<
     ParallelValues<B>,
     EffectValue<N>,
@@ -324,13 +359,13 @@ export declare function Parallel<B extends readonly unknown[] | [], N extends An
 
 export declare function Parallel<B extends readonly unknown[] | []>(
     effects: ParallelBranches<B>,
-    options?: ParallelOptions & { settled?: false | undefined }
+    options?: ParallelOptions & { settled?: false | undefined; stopIf?: undefined }
 ): ParallelState<ParallelValues<B>, ParallelValues<B>, EffectError<B[number]>, ParallelContext<B>>;
 
 export declare function Parallel<B extends readonly unknown[] | [], N extends AnyEffect = Effect<any, never, unknown>>(
     effects: ParallelBranches<B>,
     next: (values: ParallelValues<B>) => N,
-    options?: ParallelOptions & { settled?: false | undefined }
+    options?: ParallelOptions & { settled?: false | undefined; stopIf?: undefined }
 ): ParallelState<
     ParallelValues<B>,
     EffectValue<N>,
@@ -343,7 +378,9 @@ export declare function Parallel<B extends readonly unknown[] | [], N extends An
 // leaves a three-argument call reported against the overloads above.
 export declare function Parallel<
     B extends readonly unknown[] | [],
-    S extends ((values: ParallelValues<B>) => AnyEffect) | (ParallelOptions & { settled?: false | undefined })
+    S extends
+        | ((values: ParallelValues<B>) => AnyEffect)
+        | (ParallelOptions & { settled?: false | undefined; stopIf?: undefined })
 >(
     effects: ParallelBranches<B>,
     nextOrOptions: S

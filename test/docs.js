@@ -745,6 +745,35 @@ describe('Documented sharp edges', function () {
         assert.deepEqual((await replayEffect(flow(byMessage), trace)).result, Success('up'));
     });
 
+    it('should stop a replay at a TimeParadox where the run stopped its batch, when stopIf decides by the class of the error', async function () {
+        // Pinned deliberately: a replay hands `stopIf` the error as the trace holds it, a plain Error, so a stop the run
+        // made no longer holds. The docs say to decide on the error's fields.
+        class Unauthorized extends Error {}
+        const flow = (/** @type {(error: any) => boolean} */ stopIf) =>
+            Parallel(
+                [
+                    Command(function cmdFetchA() {
+                        return Promise.reject(new Unauthorized('expired'));
+                    }),
+                    Command(function cmdFetchB() {
+                        return Promise.resolve('b');
+                    })
+                ],
+                { limit: 1, settled: true, stopIf }
+            );
+        const byClass = (/** @type {any} */ error) => error instanceof Unauthorized;
+        const { result, trace } = await recordEffect(flow(byClass));
+        assert.equal(result.type, 'Failure', 'the run stopped its batch');
+        const replay = await replayEffect(flow(byClass), trace);
+        assert.equal(/** @type {any} */ (errorOf(replay.result)).name, 'TimeParadox');
+        // Deciding on a field the trace keeps makes the same decision both times.
+        const byMessage = (/** @type {any} */ error) => error.message === 'expired';
+        const fields = await recordEffect(flow(byMessage));
+        const replayed = await replayEffect(flow(byMessage), fields.trace);
+        assert.equal(/** @type {any} */ (errorOf(replayed.result)).message, 'expired');
+        assert.equal(replayed.changed, null);
+    });
+
     it('should lose an error passing through a body whose finally step a cancellation skips', async function () {
         // Pinned deliberately: a step in a body's finally is unsupported. Here a nested flow's refusal is passing
         // through the outer body when its finally yields a step; the cancellation reaches the body before that step

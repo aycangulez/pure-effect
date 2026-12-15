@@ -42,7 +42,8 @@ import {
  *   | { kind: 'seq', id: number, children: Spec[], useGen: boolean, ending: 'vals' | 'returnLast' | 'retFail',
  *       body: 'rethrow' | 'swallow' | 'cleanup', cleanup?: CmdSpec }
  *   | { kind: 'retry', id: number, child: Spec, retries: number, fallback: Spec | null, marked?: true }
- *   | { kind: 'par', id: number, children: Spec[], settled: boolean, limit: number | undefined, marked?: true }
+ *   | { kind: 'par', id: number, children: Spec[], settled: boolean, limit: number | undefined, marked?: true,
+ *       stopIf?: true }
  *   | { kind: 'undo', id: number, child: Spec, outcomes: ('ok' | 'throw' | 'fail')[] }} Spec
  */
 
@@ -187,7 +188,16 @@ const randomSpec = (rand, mode) => {
         const children = Array.from({ length: int(1, 4) }, () => node(depth + 1));
         const settled = rand() < 0.35;
         const limit = rand() < 0.35 ? int(1, 3) : undefined;
-        return { kind: 'par', id, children, settled, limit, ...(mode.undo && settled && { marked: true }) };
+        // Every other settled Parallel stops on a returned Failure, chosen by id so the seeds build the flows they did.
+        return {
+            kind: 'par',
+            id,
+            children,
+            settled,
+            limit,
+            ...(mode.undo && settled && { marked: true }),
+            ...(settled && id % 2 === 0 && { stopIf: /** @type {const} */ (true) })
+        };
     };
     const flow = node(0);
     if (!(mode.harness && mode.unsafe)) return flow;
@@ -396,8 +406,15 @@ const parallelOf = (spec, build, log) =>
     Parallel(
         spec.children.map((child) => (spec.marked ? marked(build(child, log), spec.id, log) : build(child, log))),
         parallelNext(spec),
-        /** @type {any} */ ({ settled: spec.settled, limit: spec.limit })
+        /** @type {any} */ ({
+            settled: spec.settled,
+            limit: spec.limit,
+            stopIf: spec.stopIf ? stopsOnReturned : undefined
+        })
     );
+
+/** A settled Parallel's `stopIf`: it stops on a Failure a step returned, and collects what a Command threw. */
+const stopsOnReturned = (/** @type {unknown} */ error) => typeof error === 'string';
 
 /** @param {Extract<Spec, { kind: 'par' }>} spec */
 const parallelNext = (spec) => (/** @type {any[]} */ xs) =>
@@ -652,8 +669,11 @@ const ruleBreakers = (spec, ids = new Map()) => {
  */
 const watchSteps = (log) => async (name, type, op, path, step) => {
     if (type === 'Parallel') {
-        const decision = /** @type {{ settled?: boolean }} */ (await op());
-        log.trail.push({ at: 'settled', scope: path, isSettled: decision.settled === true });
+        const decision =
+            /** @type {{ settled?: boolean, cancelled: boolean, branch?: number | null, threw?: true }} */ (await op());
+        // A settled Parallel its stopIf stopped hands its undos on, as one that is not settled does.
+        const stopped = decision.cancelled && decision.branch !== null && decision.threw !== true;
+        log.trail.push({ at: 'settled', scope: path, isSettled: decision.settled === true && !stopped });
         return decision;
     }
     const { token, succeeded, failed } = step.meta ?? {};

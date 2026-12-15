@@ -864,7 +864,7 @@ describe('Constructor arguments', function () {
         const effects = [Success(1)];
         assert.match(
             messageFrom(() => Parallel(effects, /** @type {any} */ ({ concurrency: 4 }))),
-            /Parallel has no option named 'concurrency'; its options are limit and settled\./
+            /Parallel has no option named 'concurrency'; its options are limit, settled and stopIf\./
         );
         // Cast: the declarations take a next function second whenever options come third.
         const parallel = /** @type {any} */ (Parallel);

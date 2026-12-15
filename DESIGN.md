@@ -235,6 +235,7 @@ Failure:
 
 - By default, the first branch to fail, or to throw, cancels the others, and `next` is skipped. A failing branch's `Failure` is the result; a throw rejects the run once every branch has settled.
 - Under `settled`, a failing branch cancels nothing, and `next` receives every branch's outcome as a plain `Success` or `Failure`, in array order. A throw still cancels the others and rejects the run: `settled` catches outcomes that were always possible, not mistakes.
+- A failure `stopIf` stops on cancels the others as it would without `settled`, and `runParallel` then ends the `Parallel` as one without `settled`: every branch hands its undos on and the trigger's failure is the result. Its recorded decision is the one a fail-fast `Parallel` records, `{ cancelled: true, branch, branches, settled: true }` with no `threw`, which no other settled run produces, so a replay reads a stop from it with no new field. See [`stopIf` stops a settled batch](#stopif-stops-a-settled-batch).
 - `limit` and `settled` are per-use, since they describe the resource and the batch rather than the process. A limit never reaches a trace, since paths come from array index.
 
 The step and its decision:
@@ -928,6 +929,23 @@ Not `Promise.allSettled`'s `{ status, value }`, since the library already has a 
 
 `settled` exists because a batch of independent records was the one shape nothing could express: one bad record cancelled the rest mid-flow, which in a billing job meant a charge with no invoice.
 
+### `stopIf` stops a settled batch
+
+The maintainer's choice, made in December 2026. `settled` decided for every failure at once, and the README's way to stop on some failures and collect others left `settled` off and turned each collected failure into a `Success` in its Command's `next`. That works only when the decision sits in one `next`: a branch of several steps whose later step fails cannot turn that `Failure` back into data, since there is no catch. In that month's third DX round, two of four agents named this the thing they hated most. One wrote a check for the fatal condition at the top of every branch and a `next` that failed the batch, which left the branches already running going after the config had expired. The other hit the related rule that a bug in one branch rejects even a settled batch.
+
+How it works:
+
+- `stopIf(error, index)` is asked about each branch that fails, with what a `next` returned or what a Command threw, and the branch's index. `true` stops the batch exactly as a `Parallel` without `settled` stops, and `false` collects the failure. So a stop adds no new behaviour to learn: the others are cancelled, `next` is skipped, the undos are handed on, and an I/O fault is retried by an enclosing `Retry`.
+- It needs `settled: true`, refused when the `Parallel` is built otherwise, since without `settled` every failure already stops the batch. In TypeScript the overloads with a `stopIf` add the branches' errors to the `Parallel`'s error, which a settled one without it leaves out.
+- It is not asked about a branch that fails after the batch was cancelled, whose failure is usually the cancellation itself.
+- A throw from it, or an answer that is neither `true` nor `false`, rejects the run, as with `retryIf`. It is held as that branch's throw, so the other branches are cancelled and settle before the rejection, as with any throw in a branch.
+- A replay asks it too, unlike the timing it otherwise replaces, since it decides what the flow does. A recorded stop it no longer agrees with, and a recorded collected failure it now stops on, are each a `TimeParadox`. Handed back as recorded, the first would replay as the run's `Failure` and hide a flow that now carries on. It gets the error as the trace holds it, so one that decides by class is a sharp edge, as `retryIf`'s is.
+- A throw from your own code in a branch still rejects a settled batch, since `settled` collects outcomes, not mistakes.
+
+It is named `stopIf`, not the `stopOn` the agents proposed, because it is the counterpart of `retryIf`: a predicate on an error that decides what a node does next. Two alternatives were rejected. Teaching the check-first pattern in the docs leaves the branches already running going. Letting `settled` take a function would cost the typing that reads `settled: true` as a literal to type what `next` receives.
+
+The fuzz test gives every other settled `Parallel` a `stopIf`, chosen by its id rather than by a draw, so every seed still builds the flow it did.
+
 ### A `Parallel`'s trigger is the first failure to finish
 
 Not the first by array order. Either is a true answer, and a replay returns the recorded one. The docs once promised array order, and were corrected rather than the code.
@@ -1177,12 +1195,13 @@ Two alternatives were weighed. Dropping the input only from a settled `Parallel`
 
 ### Sharp edges are documented, not guarded
 
-Eight sharp edges are pinned by the `Documented sharp edges` suite, and each has a README Limitations entry:
+Nine sharp edges are pinned by the `Documented sharp edges` suite, and each has a README Limitations entry:
 
 - `Retry` repeating its whole wrapped tree.
 - A `Parallel` branch whose Command ignores its signal running to completion.
 - A function passed by name taking the signal for a plain first parameter it treats as optional.
 - A `retryIf` that decides by an error's class, which gives up in a replay where the run tried again, since a trace keeps an error as data.
+- A `stopIf` that decides by an error's class, which stops a replay with a `TimeParadox` where the run stopped its batch, for the same reason.
 - An undo set off by a later step: any `Failure` after an `Undo` in the run undoes it, so a step after the point of no return that fails the run undoes the work before it. It is bounded by the run and has two ways out, a step that cannot fail the run and a second `runEffect`, and a check could not tell a step meant to be final from any other.
 - A later step inside an `Undo`'s tree. What an `Undo` wraps is the tree, `next` included, as with `Retry`, so `Undo(Command(cmd, (seat) => holdRoom(seat)), undo)` puts the room inside the seat's unit, and once that unit succeeds a later failure runs only the unit's undo. The worst case is a step undone with the unit rather than one repeated.
 - An undo that decides by an error's class, which decides differently in a replay, since a trace keeps an error as data, as `retryIf`'s edge does.
