@@ -2,11 +2,17 @@
 
 All notable changes to Pure Effect are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and from 1.0.0 the project follows [Semantic Versioning](https://semver.org/). Before 1.0.0 a minor version could change behaviour; each such change is marked below.
 
-## [0.26.0] - 2026-12-14
+## [0.26.0] - 2026-12-15
 
 ### Added
 
 - `onStep` and `onBeforeCommand` hooks get the run's context as `step.context`, so a hook can log which request a step belongs to without an `AsyncLocalStorage` scope.
+- A Resolver's `'UndoStart'` step has `live`, what a live run would decide there: `'started'`, or `'refused'` in a branch already cancelled.
+
+### Changed
+
+- `answers` decides whether an undo starts as a live run would when its table does not name `'Undo'`, inside a `Parallel` too, so a table no longer needs an `'Undo'` entry to test a rollback in a branch.
+- `assertStep(result, 'Failure')` throws when the `Failure` holds a `ReplayError` or a `TimeParadox`, so a table missing an answer is no longer taken for the flow's own failure.
 
 ## [0.25.0] - 2026-12-03
 

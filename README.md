@@ -348,7 +348,7 @@ const { result } = await replayEffect(saveUserWithRetry(input), answer);
 assert.deepEqual(result, Success({ id: 1, ...input }));
 ```
 
-`assertStep(result, 'Success')` returns the result when the run succeeded. When it failed, it throws an error that names the `Failure`, which tells you far more than a bare `assert.equal(result.type, 'Success')` does.
+`assertStep(result, 'Success')` returns the result when the run succeeded. When it failed, it throws an error that names the `Failure`, which tells you far more than a bare `assert.equal(result.type, 'Success')` does. For a run you expect to fail, use `assertStep(result, 'Failure')`: it also throws when the replay stopped before the flow ended, as it does at a Command the table has no answer for, so a gap in the table is not taken for the flow's own failure.
 
 If the flow asks for a Command the table doesn't name, the replay ends in a `Failure` holding a `ReplayError`. The opposite mistake, an answer the flow never asked for, passes silently unless the test checks for it. `answer.unused()` lists each such answer, as `'cmdSaveUser: never asked for'` or `'cmdSaveUser: 1 of 2 answers left'`, and returns `[]` when the replay used the whole table. An answer left in a list usually means a planned retry never happened, while an entry never asked for means the flow stopped earlier than the test expected. Check `unused()` only in a test that owns its whole table, though: a test that spreads a shared table into its own will see the shared entries its scenario never reached.
 
@@ -367,7 +367,7 @@ const answerByZone = answers({
 });
 ```
 
-`answers` returns an ordinary `Resolver`, so a test can also write one by hand: a function that gets each step, with its `name`, `path` and `branches`, and returns `{ result }`, `{ error }`, or `undefined`. Two names besides your Commands may come up. A `Parallel` asks about its own decision under the name `'Parallel'`; a table leaves that name out, so the branches run as written. A flow that undoes work asks whether each undo starts under the name `'Undo'`; a table can leave that out too unless the undo is inside a `Parallel`, and [`pure-effect/testing`](REFERENCE.md#pure-effecttesting) says when to answer it.
+`answers` returns an ordinary `Resolver`, so a test can also write one by hand: a function that gets each step, with its `name`, `path` and `branches`, and returns `{ result }`, `{ error }`, or `undefined`. Two names besides your Commands may come up. A `Parallel` asks about its own decision under the name `'Parallel'`; a table leaves that name out, so the branches run as written. A flow that undoes work asks whether each undo starts under the name `'Undo'`. A table leaves that out too, and the replay then decides as a live run would: it starts the undo, except in a branch already cancelled. Name `'Undo'` only to test one outcome on purpose, such as an undo a cancelled branch refused; see [`pure-effect/testing`](REFERENCE.md#pure-effecttesting).
 
 ### Testing what a Command sends
 
@@ -596,7 +596,7 @@ Two rules decide when an undo runs:
 
 ```js
 import { Undo, configureEffect } from 'pure-effect';
-import { answers } from 'pure-effect/testing';
+import { answers, assertStep } from 'pure-effect/testing';
 
 // Once, at startup. A failed undo leaves something in place, such as a held seat, and it is not in the run's
 // result, so send it to whatever reaches a person.
@@ -637,7 +637,8 @@ const answer = answers({
 const booking = { id: 'bk_1', flight: 'TK1', total: 500 };
 // Pass the booking's ID in the context, so a report of a failed undo can say which booking it was.
 const { result } = await replayEffect(bookSeat(booking), answer, { context: { bookingId: booking.id } });
-assert.equal(result.error.code, 'card_declined');
+// assertStep, not result.error alone, so a table missing an answer fails here rather than passing as a Failure.
+assert.equal(assertStep(result, 'Failure').error.code, 'card_declined');
 assert.deepEqual(answer.names(), ['cmdHoldSeat', 'cmdChargeCard', 'cmdReleaseSeat']);
 ```
 

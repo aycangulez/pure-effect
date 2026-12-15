@@ -85,6 +85,32 @@ describe('pure-effect/testing', function () {
             });
             assertCommand(assertStep(retry, 'Retry').effect, 'cmdSaveUser');
         });
+
+        it("should refuse a Failure that holds a stopped replay, so it is not taken for the flow's own", async function () {
+            // The table has no answer for cmdSaveUser, so the replay stops there with a ReplayError.
+            const { result } = await replayEffect(registerUserFlow(input), answers({ cmdFindUser: { result: null } }));
+            assert.equal(errorOf(result).name, 'ReplayError');
+            assert.throws(() => assertStep(result, 'Failure'), {
+                name: 'AssertionError',
+                message: /^Expected the flow's own Failure, but the replay stopped first: ReplayError: /
+            });
+            // The flow's own Failure passes, and so does one holding nothing.
+            const taken = await replayEffect(registerUserFlow(input), answers({ cmdFindUser: { result: { id: 9 } } }));
+            assert.deepEqual(assertStep(taken.result, 'Failure'), Failure('Email already in use.'));
+            assert.deepEqual(assertStep(Failure(null), 'Failure'), Failure(null));
+            assert.deepEqual(assertStep(Failure(undefined), 'Failure'), Failure(undefined));
+        });
+
+        it('should refuse a Failure that holds a TimeParadox, a replay of a flow that changed shape', async function () {
+            const cmdOne = () => 1;
+            const cmdTwo = () => 2;
+            const { trace } = await recordEffect(effectPipe(() => Command(cmdOne))(null));
+            const { result } = await replayEffect(effectPipe(() => Command(cmdTwo))(null), trace);
+            assert.equal(errorOf(result).name, 'TimeParadox');
+            assert.throws(() => assertStep(result, 'Failure'), {
+                message: /^Expected the flow's own Failure, but the replay stopped first: TimeParadox: /
+            });
+        });
     });
 
     describe('answers', function () {
@@ -279,7 +305,7 @@ describe('pure-effect/testing', function () {
             assert.deepEqual(answer.unused(), []);
         });
 
-        it("should give an undo's start inside a Parallel no default, so a table names 'Undo' there", async function () {
+        it("should decide an undo's start inside a Parallel as a live run would, when the table does not name 'Undo'", async function () {
             // Branch 0 fails first and cancels branch 1, whose Undo then fails, so the branch refuses ub and the run
             // starts it.
             const flow = () =>
@@ -291,19 +317,78 @@ describe('pure-effect/testing', function () {
                     )
                 ]);
             const table = { a: { result: 'a' }, b: { result: 'b' }, ub: { result: 'ub' } };
-            const stopped = await replayEffect(flow(), answers(table));
-            assert.deepEqual(
-                { name: errorOf(stopped.result).name, path: errorOf(stopped.result).path },
-                { name: 'ReplayError', path: '0p1/0s0' },
-                'with no default, the decision the run made to start ub has no answer'
-            );
-            const answer = answers({ ...table, Undo: [{ result: 'refused' }, { result: 'started' }] });
-            const { result } = await replayEffect(flow(), answer);
+            const answer = answers(table);
+            /** @type {[string, string | undefined][]} */
+            const decisions = [];
+            const { result } = await replayEffect(flow(), (step) => {
+                if (step.type === 'UndoStart') decisions.push([String(step.path), step.live]);
+                return answer(step);
+            });
             assert.deepEqual(result, Failure('a refused'));
+            assert.deepEqual(
+                decisions,
+                [
+                    ['0p1/0s2', 'refused'],
+                    ['0p1/0s0', 'started']
+                ],
+                'the cancelled branch refuses, as a live run does, and the run starts the undo'
+            );
             assert.deepEqual(
                 answer.asked().filter((asked) => asked.name === 'ub'),
                 [{ name: 'ub', path: '0p1/0u/0' }]
             );
+            assert.deepEqual(answer.unused(), []);
+        });
+
+        it("should answer an undo's start inside a Parallel from the table when it names 'Undo'", async function () {
+            const flow = () =>
+                Parallel([
+                    Command(unreachable('a'), () => Failure('a refused'), { name: 'a' }),
+                    Undo(
+                        Command(unreachable('b'), () => Failure('b refused'), { name: 'b' }),
+                        () => Command(unreachable('ub'), { name: 'ub' })
+                    )
+                ]);
+            const answer = answers({
+                a: { result: 'a' },
+                b: { result: 'b' },
+                ub: { result: 'ub' },
+                Undo: { result: 'refused' }
+            });
+            const { result } = await replayEffect(flow(), answer);
+            assert.deepEqual(result, Failure('a refused'));
+            assert.deepEqual(answer.names(), ['a', 'b'], 'the table refused every start, so ub never ran');
+        });
+
+        it('should roll back every branch of a failed Parallel from a table that names no Undo', async function () {
+            // A reading list: each entry added in its own branch, one at a time, and the third refused.
+            const named = (/** @type {string} */ name) => Command(unreachable(name), { name });
+            const curate = effectPipe(
+                () => Undo(named('cmdCreateList'), () => named('cmdDeleteList')),
+                (/** @type {unknown} */ list) =>
+                    Parallel(
+                        ['a', 'b', 'c'].map(() => Undo(named('cmdAddEntry'), () => named('cmdRemoveEntry'))),
+                        { limit: 1 }
+                    )
+            );
+            const answer = answers({
+                cmdCreateList: { result: 'L1' },
+                cmdAddEntry: [{ result: 'a' }, { result: 'b' }, { error: new Error('unknown work') }],
+                cmdRemoveEntry: { result: 1 },
+                cmdDeleteList: { result: 1 }
+            });
+            const { result } = await replayEffect(curate(undefined), answer);
+            assert.equal(errorOf(result).message, 'unknown work');
+            assert.deepEqual(answer.names(), [
+                'cmdCreateList',
+                'cmdAddEntry',
+                'cmdAddEntry',
+                'cmdAddEntry',
+                'cmdRemoveEntry',
+                'cmdRemoveEntry',
+                'cmdRemoveEntry',
+                'cmdDeleteList'
+            ]);
             assert.deepEqual(answer.unused(), []);
         });
 

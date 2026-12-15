@@ -160,22 +160,28 @@ const fetchWork = (key) => {
 const toListing = (work) => Success({ key: work.key, title: work.title, authors: work.authors.length });
 const listWork = (key) => effectPipe(fetchWork, toListing)(key);
 
-// Keeps the three fields the flow reads from cmdFetchWork's result, and passes every other value through. A lookup
-// that found nothing records null, so the value is checked before its fields are read.
-const redact = (value, name, kind) =>
-    kind === 'result' && name === 'cmdFetchWork' && value
-        ? { key: value.key, title: value.title, authors: value.authors }
-        : value;
+// Keeps the three fields the flow reads, and each author's key. A value of any other shape, such as null for a lookup
+// that found nothing, is kept whole: a redact that throws leaves the value out of the trace, so its replay stops there.
+const trimWork = (work) =>
+    work !== null && typeof work === 'object' && Array.isArray(work.authors)
+        ? { key: work.key, title: work.title, authors: work.authors.map((author) => ({ key: author?.key })) }
+        : work;
+const redact = (value, name, kind) => (kind === 'result' && name === 'cmdFetchWork' ? trimWork(value) : value);
+
+// The records worth replaying most are the malformed ones, so the trim copes with them.
+assert.equal(trimWork(null), null);
+assert.deepEqual(trimWork({ key: 'w1', authors: [null] }).authors, [{ key: undefined }]);
 
 // In a test: record a run with the trim, then replay it. A field toListing reads that the trim dropped fails here.
 const { trace } = await recordEffect(listWork('/works/OL45804W'), { redact });
 assertReproduced(await replayEffect(listWork(trace.initialInput), trace));
 ```
 
-Three things to get right:
+Four things to get right:
 
 - **Keep every field a later step reads.** A replay hands each step the trimmed value in place of the real one. If the trim dropped a field a step reads, the step does something else or throws, and the replay no longer matches the run. The test in the example catches that, so keep one for each flow you trim, and run it again when a step starts reading a new field.
 - **Trim the outcome too when the flow returns the value.** A trace also stores how the run ended, through `redact` under the name `'outcome'`. A flow that returns the fetched value records the whole value as its outcome, but its replay ends with the trimmed one, so `assertReproduced` reports the difference. Trim `'outcome'` the same way, as the `redact` in [Keeping secrets out of a trace](#keeping-secrets-out-of-a-trace) masks it.
+- **Never throw from the trim.** A value `redact` throws on is left out of the trace, and a replay stops at it. The run most worth replaying is often one with a malformed record, a `null` where an object belongs, so check each shape before reading from it, and keep whole any value the trim does not expect, as `trimWork` does.
 - **Trim in `redact`, not in the Command's function.** Tests never run a Command's function, so code added there goes untested. Trimming there would also hand the live run less than the API returned, while `redact` changes only what the trace keeps.
 
 A flow has one `redact`, so the same function masks secrets and trims results.

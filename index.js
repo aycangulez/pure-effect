@@ -1916,7 +1916,10 @@ const decideStart = (runtime, signal, entry, boundary) => {
     const path = `${entry.path.slice(0, -'u/'.length)}s${boundary.split('/').length - 1}`;
     const live = mayStartUndo(signal);
     const started = runtime.undoDecision
-        ? runtime.undoDecision({ name: 'Undo', type: 'UndoStart', path, branches: branchesOf(path) }, live)
+        ? runtime.undoDecision(
+              { name: 'Undo', type: 'UndoStart', path, branches: branchesOf(path), live: live ? 'started' : 'refused' },
+              live
+          )
         : live;
     runtime.onUndoStart?.({ path, started }, runtime.context);
     return started;
@@ -2529,15 +2532,16 @@ const runEffect = (effect, context, callConfig) => interpret(effect, context, ca
  * position in completion order, which is not stable for a flow with a `Parallel`. A step whose `type` is 'Parallel'
  * asks for the recorded decision and does not advance `index`; an answer that holds no decision replays that
  * Parallel by timing. A step whose `type` is 'UndoStart', named 'Undo', asks whether a boundary started an undo, which
- * `{ result: 'started' }` or `{ result: 'refused' }` answers; it does not advance `index` either. `branches` is the
- * branch taken at each Parallel along `path`, outermost first, so a Resolver can answer each branch without reading
- * the path's format.
+ * `{ result: 'started' }` or `{ result: 'refused' }` answers; it does not advance `index` either, and its `live` is
+ * what a live run would decide there, from the replay's own cancellations. `branches` is the branch taken at each
+ * Parallel along `path`, outermost first, so a Resolver can answer each branch without reading the path's format.
  * @typedef {{
  *   index: number,
  *   name: string,
  *   type: 'Command' | 'Parallel' | 'UndoStart',
  *   path?: string,
- *   branches: number[]
+ *   branches: number[],
+ *   live?: 'started' | 'refused'
  * }} ReplayStep
  */
 

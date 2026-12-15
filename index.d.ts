@@ -1495,6 +1495,8 @@ export type ReplayStep = {
     path: string;
     /** The branch taken at each `Parallel` on the path, outermost first: `[2]` is the third effect given to one `Parallel`. */
     branches: readonly number[];
+    /** For an `'UndoStart'` step, what a live run would decide there: `'refused'` in a branch already cancelled. */
+    live?: 'started' | 'refused' | undefined;
 };
 
 /**

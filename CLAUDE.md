@@ -126,7 +126,7 @@ Pure Effect is a zero-dependency effect system for "Functional Core, Imperative 
 ### Reference integrations
 
 - `examples/opentelemetry-example.js` ships as reference code, `flight-recorder.js` as `pure-effect/flight-recorder`; edit either only with `npm test`. Each exports a function returning a configuration and one installing it; nothing happens on import. The example imports `'pure-effect'`, so a copy runs as is; the flight recorder imports `'./index.js'`. `npm run generate` writes each `.d.ts` from JSDoc; never edit one by hand. Observing a run never decides it.
-- `testing.js` ships as `pure-effect/testing`, imports `'./index.js'`, and is for tests only. `answers` keeps the outcome wrappers, copies its table, and starts an undo by default only outside every `Parallel`; `assertReproduced` fails a trace with no outcome; `branches` is read in `index.js`, which owns the path format.
+- `testing.js` ships as `pure-effect/testing`, imports `'./index.js'`, and is for tests only. `answers` keeps the outcome wrappers, copies its table, and decides an undo's start as a live run would (`step.live`) unless its table names `'Undo'`; `assertStep` refuses a `Failure` that holds a stopped replay; `assertReproduced` fails a trace with no outcome; `branches` is read in `index.js`, which owns the path format.
 - Telemetry spans carry names, timings and status, never values, and nothing ahead of a run may throw. The flight recorder keeps one recorder per run in an `AsyncLocalStorage` scope; an error from `keep` or the sink goes to `onSinkError`; a field the recorder cannot copy is marked, not reported, since `toTrace` never throws; each warning fires once per flow.
 
 ## Proposing changes

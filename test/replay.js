@@ -3126,7 +3126,7 @@ describe('The steps a Resolver is asked about', function () {
         assert.deepEqual(asked, [
             { index: 0, name: 'cmdA', type: 'Command', path: '0d/0', branches: [] },
             { index: 1, name: 'cmdB', type: 'Command', path: '1', branches: [] },
-            { index: 2, name: 'Undo', type: 'UndoStart', path: '0s0', branches: [] },
+            { index: 2, name: 'Undo', type: 'UndoStart', path: '0s0', branches: [], live: 'started' },
             { index: 2, name: 'cmdUndoA', type: 'Command', path: '0u/0', branches: [] }
         ]);
         assert.deepEqual(resolved, ['0d/0', '1', '0u/0'], 'onResolved sees Commands only');

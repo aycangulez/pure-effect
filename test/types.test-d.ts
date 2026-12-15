@@ -1110,6 +1110,9 @@ const resolver: Resolver = (step) => {
     expectType<'Command' | 'Parallel' | 'UndoStart'>(step.type);
     expectType<string>(step.path);
     expectType<readonly number[]>(step.branches);
+    // an undo's start carries what a live run would decide, so a Resolver can answer with it
+    if (step.type === 'UndoStart') return { result: step.live };
+    expectType<'started' | 'refused' | undefined>(step.live);
     return step.index === 0 ? { result: 1 } : undefined;
 };
 expectAssignable<ReplayOutcome>({ error: new Error('x') });
