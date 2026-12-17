@@ -56,13 +56,13 @@ describe('configureEffect merging', function () {
     it('should nest onStep wrappers with the first config outermost', async function () {
         /** @type {string[]} */
         const order = [];
-        const outer = async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => {
+        const outer = async (/** @type {any} */ op) => {
             order.push('outer:in');
             const r = await op();
             order.push('outer:out');
             return r;
         };
-        const inner = async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => {
+        const inner = async (/** @type {any} */ op) => {
             order.push('inner:in');
             const r = await op();
             order.push('inner:out');
@@ -77,12 +77,12 @@ describe('configureEffect merging', function () {
     it('should let recording and telemetry share the single onStep slot', async function () {
         /** @type {string[]} */
         const spans = [];
-        const telemetry = async (/** @type {any} */ name, /** @type {any} */ t, /** @type {any} */ op) => {
-            spans.push(name);
+        const telemetry = async (/** @type {any} */ op, /** @type {any} */ step) => {
+            spans.push(step.name);
             return await op();
         };
         const rec = recorder();
-        configureEffect({ onStep: telemetry }, { onStep: rec.onStep, onUndoStart: rec.onUndoStart });
+        configureEffect({ onStep: telemetry }, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart });
         const result = await runEffect(work('ok'));
         assert.equal(valueOf(result), 'ok');
         assert.deepEqual(spans, ['cmdWork']);
@@ -95,20 +95,18 @@ describe('configureEffect merging', function () {
     it('should propagate a thrown Command through every wrapper', async function () {
         /** @type {string[]} */
         const saw = [];
-        const watcher =
-            (/** @type {string} */ label) =>
-            async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => {
-                try {
-                    return await op();
-                } catch (e) {
-                    saw.push(label);
-                    throw e;
-                }
-            };
+        const watcher = (/** @type {string} */ label) => async (/** @type {any} */ op) => {
+            try {
+                return await op();
+            } catch (e) {
+                saw.push(label);
+                throw e;
+            }
+        };
         const rec = recorder();
         configureEffect(
             { onStep: watcher('a') },
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart },
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart },
             { onStep: watcher('b') }
         );
         const result = await runEffect(
@@ -125,20 +123,23 @@ describe('configureEffect merging', function () {
         assert.ok('error' in rec.entries[0]);
     });
 
-    it('should nest onRun wrappers and preserve flowName and the result', async function () {
+    it('should nest onRun wrappers and hand each the flowName, initialInput and context, and the result', async function () {
         /** @type {any[]} */
         const seen = [];
-        const wrap = (/** @type {string} */ label) => async (/** @type {any} */ op, /** @type {any} */ flowName) => {
-            seen.push([label, flowName]);
+        const wrap = (/** @type {string} */ label) => async (/** @type {any} */ op, /** @type {any} */ run) => {
+            seen.push([label, run.flowName, run.initialInput, run.context]);
             return await op();
         };
         configureEffect({ onRun: wrap('a') }, { onRun: wrap('b') });
-        const result = await runEffect(work('ok'), undefined, { flowName: 'checkout' });
+        const context = { tenant: 'acme' };
+        const flow = effectPipe((/** @type {string} */ input) => work(input));
+        const result = await runEffect(flow('ok'), context, { flowName: 'checkout' });
         assert.equal(valueOf(result), 'ok');
         assert.deepEqual(seen, [
-            ['a', 'checkout'],
-            ['b', 'checkout']
+            ['a', 'checkout', 'ok', context],
+            ['b', 'checkout', 'ok', context]
         ]);
+        assert.equal(seen[1][3], context, 'the object the run was given, passed on by the outer layer');
     });
 
     it('should pass onRun an empty flowName when the run names none, whatever the context holds', async function () {
@@ -146,8 +147,8 @@ describe('configureEffect merging', function () {
         /** @type {any[]} */
         const seen = [];
         configureEffect({
-            onRun: async (/** @type {any} */ op, /** @type {any} */ flowName) => {
-                seen.push(flowName);
+            onRun: async (/** @type {any} */ op, /** @type {any} */ run) => {
+                seen.push(run.flowName);
                 return await op();
             }
         });
@@ -169,6 +170,64 @@ describe('configureEffect merging', function () {
         );
     });
 
+    it('should refuse an onStep, onRun or onBeforeCommand that declares more than two parameters', async function () {
+        // Each is called with two arguments, so a third parameter, as a hook written for the older positional shape
+        // declares, would always be undefined.
+        const cases = /** @type {[string, any, string][]} */ ([
+            [
+                'onStep',
+                async (
+                    /** @type {any} */ n,
+                    /** @type {any} */ t,
+                    /** @type {any} */ op,
+                    /** @type {any} */ p,
+                    /** @type {any} */ s
+                ) => await op(),
+                '5 parameters, and it is called with two: (op, step), and step holds its name, type and path.'
+            ],
+            [
+                'onRun',
+                async (/** @type {any} */ op, /** @type {any} */ flowName, /** @type {any} */ input) => await op(),
+                '3 parameters, and it is called with two: (op, run), and run holds its flowName, initialInput and context.'
+            ],
+            [
+                'onBeforeCommand',
+                (/** @type {any} */ command, /** @type {any} */ context, /** @type {any} */ step) => {},
+                '3 parameters, and it is called with two: (command, step), and step holds the context as step.context.'
+            ]
+        ]);
+        for (const [name, hook, rest] of cases) {
+            assert.throws(
+                () => configureEffect({ [name]: hook }),
+                (/** @type {any} */ e) =>
+                    e instanceof TypeError && e.message === `configureEffect's ${name} declares ${rest}`
+                        ? true
+                        : assert.fail(e.message)
+            );
+            await assert.rejects(runEffect(work('ok'), {}, { [name]: hook }), (/** @type {any} */ e) =>
+                e instanceof TypeError && e.message === `callConfig.${name} declares ${rest}`
+                    ? true
+                    : assert.fail(e.message)
+            );
+        }
+        // Two parameters, or fewer, pass.
+        configureEffect({
+            onStep: async (/** @type {any} */ op, /** @type {any} */ step) => await op(),
+            onRun: async (/** @type {any} */ op) => await op(),
+            onBeforeCommand: () => {}
+        });
+        assert.equal(valueOf(await runEffect(work('ok'))), 'ok');
+    });
+
+    it('should not count the parameters of an onUndoFailed or onUndoStart listener', async function () {
+        // Only the three wrapping hooks changed shape; a listener declaring a spare parameter is left alone.
+        const spare = /** @type {any} */ (
+            (/** @type {any} */ event, /** @type {any} */ context, /** @type {any} */ extra) => {}
+        );
+        configureEffect({ onUndoFailed: spare, onUndoStart: spare });
+        assert.equal(valueOf(await runEffect(work('ok'), {}, { onUndoFailed: spare, onUndoStart: spare })), 'ok');
+    });
+
     it('should run every onBeforeCommand interceptor in order', async function () {
         /** @type {string[]} */
         const calls = [];
@@ -187,11 +246,7 @@ describe('configureEffect merging', function () {
 
         // A second layer naming only onStep adds to the first rather than displacing it, the undefined
         // and empty configurations are ignored, and onRun, which no layer names, stays at its default.
-        configureEffect(
-            { onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => await op() },
-            undefined,
-            {}
-        );
+        configureEffect({ onStep: async (/** @type {any} */ op) => await op() }, undefined, {});
         assert.equal(valueOf(await runEffect(work('ok'))), 'ok');
         assert.deepEqual(intercepted, ['cmdWork'], 'the earlier layer still runs');
     });
@@ -202,16 +257,10 @@ describe('configureEffect merging', function () {
         /** @type {string[]} */
         const order = [];
         configureEffect({
-            onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => (
-                order.push('first'),
-                await op()
-            )
+            onStep: async (/** @type {any} */ op) => (order.push('first'), await op())
         });
         const remove = configureEffect({
-            onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => (
-                order.push('second'),
-                await op()
-            )
+            onStep: async (/** @type {any} */ op) => (order.push('second'), await op())
         });
         await runEffect(work('ok'));
         assert.deepEqual(order, ['first', 'second'], 'both ran, the earlier layer outermost');
@@ -229,7 +278,7 @@ describe('configureEffect merging', function () {
         const viaTwo = [];
         /** @param {string[]} log @param {string} label */
         const tag = (log, label) => ({
-            onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => {
+            onStep: async (/** @type {any} */ op) => {
                 log.push(`${label}>`);
                 const r = await op();
                 log.push(`<${label}`);
@@ -253,16 +302,10 @@ describe('configureEffect merging', function () {
         /** @type {string[]} */
         const seen = [];
         const removeA = configureEffect({
-            onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => (
-                seen.push('a'),
-                await op()
-            )
+            onStep: async (/** @type {any} */ op) => (seen.push('a'), await op())
         });
         configureEffect({
-            onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => (
-                seen.push('b'),
-                await op()
-            )
+            onStep: async (/** @type {any} */ op) => (seen.push('b'), await op())
         });
         removeA();
         removeA();
@@ -274,10 +317,7 @@ describe('configureEffect merging', function () {
         /** @type {string[]} */
         const seen = [];
         const remove = configureEffect({
-            onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => (
-                seen.push(n),
-                await op()
-            )
+            onStep: async (/** @type {any} */ op, /** @type {any} */ step) => (seen.push(step.name), await op())
         });
         await runEffect(work('ok'));
         remove();
@@ -291,10 +331,10 @@ describe('configureEffect merging', function () {
         /** @type {string[]} */
         const b = [];
         const removeA = configureEffect({
-            onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => (a.push(n), await op())
+            onStep: async (/** @type {any} */ op, /** @type {any} */ step) => (a.push(step.name), await op())
         });
         configureEffect({
-            onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => (b.push(n), await op())
+            onStep: async (/** @type {any} */ op, /** @type {any} */ step) => (b.push(step.name), await op())
         });
 
         removeA();
@@ -307,10 +347,7 @@ describe('configureEffect merging', function () {
         /** @type {string[]} */
         const seen = [];
         configureEffect({
-            onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => (
-                seen.push(n),
-                await op()
-            )
+            onStep: async (/** @type {any} */ op, /** @type {any} */ step) => (seen.push(step.name), await op())
         });
         await runEffect(work('ok'));
         configureEffect();
@@ -325,10 +362,7 @@ describe('configureEffect merging', function () {
         /** @type {string[]} */
         const seen = [];
         configureEffect({
-            onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => (
-                seen.push(n),
-                await op()
-            )
+            onStep: async (/** @type {any} */ op, /** @type {any} */ step) => (seen.push(step.name), await op())
         });
         const remove = configureEffect(undefined);
         await runEffect(work('ok'));
@@ -343,13 +377,13 @@ describe('configureEffect merging', function () {
 describe('What onStep is told about a step', function () {
     beforeEach(() => configureEffect());
 
-    /** Collects each step's name, path and the fifth argument a hook gets. */
+    /** Collects each step a hook is told about, keyed by its name and path. */
     const watch = () => {
         /** @type {Record<string, any>} */
         const steps = {};
         /** @type {import('../index.js').StepRunner} */
-        const onStep = async (name, type, op, path, step) => {
-            steps[`${name}@${path}`] = step;
+        const onStep = async (op, step) => {
+            steps[`${step.name}@${step.path}`] = step;
             return await op();
         };
         return { steps, onStep };
@@ -372,11 +406,51 @@ describe('What onStep is told about a step', function () {
         assert.deepEqual(result, Success([1, 'up']));
         const flakyMeta = { name: 'cmdFlaky', external: true };
         assert.deepEqual(steps, {
-            'Parallel@0p': { attempts: [], branches: [], meta: undefined, context: {} },
-            'cmdPlain@0p0/0': { attempts: [], branches: [0], meta: undefined, context: {} },
-            'cmdFlaky@0p1/0r0/0': { attempts: [0], branches: [1], meta: flakyMeta, context: {} },
-            'cmdFlaky@0p1/0r1/0': { attempts: [1], branches: [1], meta: flakyMeta, context: {} },
-            'cmdFlaky@0p1/0r2/0': { attempts: [2], branches: [1], meta: flakyMeta, context: {} }
+            'Parallel@0p': {
+                name: 'Parallel',
+                type: 'Parallel',
+                path: '0p',
+                attempts: [],
+                branches: [],
+                meta: undefined,
+                context: {}
+            },
+            'cmdPlain@0p0/0': {
+                name: 'cmdPlain',
+                type: 'Command',
+                path: '0p0/0',
+                attempts: [],
+                branches: [0],
+                meta: undefined,
+                context: {}
+            },
+            'cmdFlaky@0p1/0r0/0': {
+                name: 'cmdFlaky',
+                type: 'Command',
+                path: '0p1/0r0/0',
+                attempts: [0],
+                branches: [1],
+                meta: flakyMeta,
+                context: {}
+            },
+            'cmdFlaky@0p1/0r1/0': {
+                name: 'cmdFlaky',
+                type: 'Command',
+                path: '0p1/0r1/0',
+                attempts: [1],
+                branches: [1],
+                meta: flakyMeta,
+                context: {}
+            },
+            'cmdFlaky@0p1/0r2/0': {
+                name: 'cmdFlaky',
+                type: 'Command',
+                path: '0p1/0r2/0',
+                attempts: [2],
+                branches: [1],
+                meta: flakyMeta,
+                context: {}
+            }
         });
     });
 
@@ -424,8 +498,8 @@ describe('What onStep is told about a step', function () {
             flow(null),
             {},
             {
-                onStep: async (name, type, op, path, step) => {
-                    steps[path ?? ''] = step;
+                onStep: async (op, step) => {
+                    steps[step.path] = step;
                     return await op();
                 }
             }
@@ -445,25 +519,33 @@ describe('What onStep is told about a step', function () {
             Parallel([named('x'), Retry(named('y'), { retries: 1, delay: 0 })]),
             {},
             {
-                onBeforeCommand: (cmd, ctx, step) => {
+                onBeforeCommand: (cmd, step) => {
                     before.push([commandName(cmd), step]);
                 },
-                onStep: async (name, type, op, path, step) => {
-                    if (type === 'Command') during.push([name, step]);
+                onStep: async (op, step) => {
+                    if (step.type === 'Command') during.push([step.name, step]);
                     return await op();
                 }
             }
         );
         assert.equal(before.length, 2);
         assert.deepEqual(before, during);
-        assert.deepEqual(before[1][1], { attempts: [0], branches: [1], meta: { name: 'y' }, context: {} });
+        assert.deepEqual(before[1][1], {
+            name: 'y',
+            type: 'Command',
+            path: '0p1/0r0/0',
+            attempts: [0],
+            branches: [1],
+            meta: { name: 'y' },
+            context: {}
+        });
     });
 
     it('should hand every layer and a per-call hook the same step', async function () {
         /** @type {any[]} */
         const seen = [];
         /** @type {import('../index.js').StepRunner} */
-        const onStep = async (name, type, op, path, step) => {
+        const onStep = async (op, step) => {
             seen.push(step);
             return await op();
         };
@@ -478,7 +560,15 @@ describe('What onStep is told about a step', function () {
         await runEffect(tagged, {}, { onStep });
         assert.equal(seen.length, 3);
         for (const step of seen)
-            assert.deepEqual(step, { attempts: [], branches: [], meta: { tenant: 't1' }, context: {} });
+            assert.deepEqual(step, {
+                name: 'cmdTagged',
+                type: 'Command',
+                path: '0',
+                attempts: [],
+                branches: [],
+                meta: { tenant: 't1' },
+                context: {}
+            });
     });
 
     it("should hand every step the run's own context, in a branch, a retry and an undo", async function () {
@@ -509,19 +599,21 @@ describe('What onStep is told about a step', function () {
         for (const step of Object.values(steps)) assert.equal(step.context, context);
     });
 
-    it('should hand onBeforeCommand a step holding the context it gets as its second argument', async function () {
+    it("should hand onBeforeCommand the run's own context as step.context, and {} for a run given none", async function () {
         /** @type {any[]} */
-        const pairs = [];
-        await runEffect(
+        const contexts = [];
+        const one = () =>
             Command(function cmdOne() {
                 return Promise.resolve(1);
-            }),
-            { tenant: 'acme' },
-            { onBeforeCommand: (cmd, ctx, step) => void pairs.push([ctx, step.context]) }
-        );
-        assert.equal(pairs.length, 1);
-        assert.equal(pairs[0][0], pairs[0][1]);
-        assert.deepEqual(pairs[0][1], { tenant: 'acme' });
+            });
+        /** @type {import('../index.js').CommandInterceptor} */
+        const onBeforeCommand = (cmd, step) => void contexts.push(step.context);
+        const context = { tenant: 'acme' };
+        await runEffect(one(), context, { onBeforeCommand });
+        await runEffect(one(), undefined, { onBeforeCommand });
+        assert.equal(contexts.length, 2);
+        assert.equal(contexts[0], context, 'the object the run was given, not a copy');
+        assert.deepEqual(contexts[1], {});
     });
 
     it("should hand a replay's steps the context the replay runs with", async function () {
@@ -531,7 +623,7 @@ describe('What onStep is told about a step', function () {
         /** @type {any[]} */
         const seen = [];
         configureEffect({
-            onStep: async (name, type, op, path, step) => {
+            onStep: async (op, step) => {
                 seen.push(step.context);
                 return await op();
             }
@@ -555,7 +647,7 @@ describe('Per-call inherit', function () {
         );
 
     /** @param {string[]} log @param {string} label */
-    const tagStep = (log, label) => async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => {
+    const tagStep = (log, label) => async (/** @type {any} */ op) => {
         log.push(`${label}:before`);
         try {
             return await op();
@@ -861,7 +953,7 @@ describe('Where a throw comes from', function () {
         let charges = 0;
         const exporterFull = new Error('exporter queue full');
         configureEffect({
-            onStep: async (name, type, op) => {
+            onStep: async (op) => {
                 await op();
                 throw exporterFull;
             }
@@ -882,7 +974,7 @@ describe('Where a throw comes from', function () {
         // saved a duplicate account while a recorder inside the hook kept the real answer.
         let saves = 0;
         configureEffect({
-            onStep: async (name, type, op) => {
+            onStep: async (op) => {
                 await op();
             }
         });
@@ -914,7 +1006,7 @@ describe('Where a throw comes from', function () {
         // time was still running, so the found user still became undefined and the duplicate was saved.
         let saves = 0;
         configureEffect({
-            onStep: async (name, type, op) => {
+            onStep: async (op) => {
                 op();
             }
         });
@@ -983,7 +1075,7 @@ describe('Where a throw comes from', function () {
         // otherwise left unobserved, so the step passed as a success and the rejection went unhandled.
         let calls = 0;
         configureEffect({
-            onStep: async (name, type, op) => {
+            onStep: async (op) => {
                 op();
             }
         });
@@ -1012,7 +1104,7 @@ describe('Where a throw comes from', function () {
             });
         });
         configureEffect({
-            onStep: async (name, type, op) => {
+            onStep: async (op) => {
                 op();
                 return 'fallback';
             }
@@ -1036,7 +1128,7 @@ describe('Where a throw comes from', function () {
             return undefined;
         });
         const forgetful = {
-            onStep: /** @type {import('../index.js').StepRunner} */ (async (n, t, op) => void (await op()))
+            onStep: /** @type {import('../index.js').StepRunner} */ (async (op) => void (await op()))
         };
         assert.deepEqual(await runEffect(nothing, {}, forgetful), Success(undefined));
 
@@ -1044,13 +1136,13 @@ describe('Where a throw comes from', function () {
             await new Promise((r) => setTimeout(r, 5));
             return undefined;
         });
-        const unwaiting = { onStep: /** @type {import('../index.js').StepRunner} */ (async (n, t, op) => void op()) };
+        const unwaiting = { onStep: /** @type {import('../index.js').StepRunner} */ (async (op) => void op()) };
         assert.deepEqual(await runEffect(slowNothing, {}, unwaiting), Success(undefined));
 
         /** @type {import('../index.js').StepRunner} */
-        const dropsOnlyParallel = async (name, type, op) => {
+        const dropsOnlyParallel = async (op, step) => {
             const result = await op();
-            return type === 'Parallel' ? undefined : result;
+            return step.type === 'Parallel' ? undefined : result;
         };
         assert.deepEqual(await runEffect(Parallel([one()]), {}, { onStep: dropsOnlyParallel }), Success([1]));
     });
@@ -1082,11 +1174,11 @@ describe('Where a throw comes from', function () {
     it('should still retry when a hook rethrows the Command error as a different error', async function () {
         let calls = 0;
         configureEffect({
-            onStep: async (name, type, op) => {
+            onStep: async (op, step) => {
                 try {
                     return await op();
                 } catch (e) {
-                    throw new Error(`${name} failed`, { cause: e });
+                    throw new Error(`${step.name} failed`, { cause: e });
                 }
             }
         });
@@ -1108,7 +1200,7 @@ describe('Where a throw comes from', function () {
         // back a synchronous function's value as it was, so a hook written as op().then(...) compiled and then
         // rejected every run with a synchronous Command, such as the Date.now() the README says to wrap.
         configureEffect({
-            onStep: (name, type, op) => op().then((/** @type {any} */ value) => value)
+            onStep: (op) => op().then((/** @type {any} */ value) => value)
         });
         const result = await runEffect(
             Command(function cmdNow() {

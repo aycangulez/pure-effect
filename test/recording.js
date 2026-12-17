@@ -377,7 +377,7 @@ describe('Recording', function () {
                 (/** @type {any} */ v) => Success(v)
             ),
             {},
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
         );
         assert.equal(result.type, 'Success', "a redaction bug is not the flow's problem");
         assert.equal(valueOf(result), 'ok');
@@ -1023,7 +1023,7 @@ describe('Recording', function () {
     it('should cap a runaway trace and report how many steps were dropped', async function () {
         const { flow } = makeFlow();
         const rec = recorder({ maxEntries: 1 });
-        await runEffect(flow({ id: 'x' }), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart });
+        await runEffect(flow({ id: 'x' }), {}, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart });
         const trace = rec.toTrace({ initialInput: { id: 'x' } });
         assert.equal(trace.trace.length, 1);
         assert.equal(trace.dropped, 1);
@@ -1034,8 +1034,8 @@ describe('Recording', function () {
         const first = recorder();
         const second = recorder();
         await Promise.all([
-            runEffect(flow({ id: 'a' }), {}, { onStep: first.onStep, onUndoStart: first.onUndoStart }),
-            runEffect(flow({ id: 'b' }), {}, { onStep: second.onStep, onUndoStart: second.onUndoStart })
+            runEffect(flow({ id: 'a' }), {}, { onStep: first.hooks.onStep, onUndoStart: first.hooks.onUndoStart }),
+            runEffect(flow({ id: 'b' }), {}, { onStep: second.hooks.onStep, onUndoStart: second.hooks.onUndoStart })
         ]);
         assert.equal(first.entries.length, 2);
         assert.equal(second.entries.length, 2);
@@ -1201,8 +1201,8 @@ describe('Recording how a run ended', function () {
     it("should record the outcome a recorder's toTrace is given", async function () {
         const rec = recorder();
         const result = await runEffect(flow({ id: 1 }), undefined, {
-            onStep: rec.onStep,
-            onUndoStart: rec.onUndoStart
+            onStep: rec.hooks.onStep,
+            onUndoStart: rec.hooks.onUndoStart
         });
         assert.deepEqual(rec.toTrace({ outcome: result }).outcome, { type: 'Success', value: valueOf(result) });
         assert.equal('outcome' in rec.toTrace(), false);
@@ -1263,7 +1263,7 @@ describe('Recorded values are snapshots', function () {
                 (/** @type {any} */ r) => Success(r)
             ),
             {},
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
         );
         row.tags.push('b');
         row.id = 99;
@@ -1294,7 +1294,7 @@ describe('Recorded values are snapshots', function () {
                 (/** @type {any} */ r) => Success(r)
             ),
             {},
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
         );
         assert.equal(result.type, 'Success', 'an uncloneable result must not fail the run');
         row.ok = false;
@@ -1375,7 +1375,7 @@ describe('Recorded values are snapshots', function () {
                 (/** @type {any} */ r) => Success(r.response.status)
             ),
             {},
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
         );
         assert.deepEqual(rec.entries[0].result, {
             method: 'POST',
@@ -1653,7 +1653,7 @@ describe('Recorded step timings', function () {
     it('should record how long each Command took', async function () {
         const rec = recorder();
         const started = performance.now();
-        await runEffect(slow(15), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart });
+        await runEffect(slow(15), {}, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart });
         const wall = performance.now() - started;
         assert.equal(rec.entries.length, 1);
         const { durationMs } = rec.entries[0];
@@ -1681,7 +1681,7 @@ describe('Recorded step timings', function () {
                 (/** @type {any} */ v) => Success(v)
             ),
             {},
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
         );
         const wall = performance.now() - started;
         assert.equal(result.type, 'Failure');
@@ -1720,7 +1720,7 @@ describe('Recorded step timings', function () {
                 (/** @type {any} */ v) => Success(v)
             ),
             {},
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
         );
         assert.equal(result.type, 'Success');
         assert.equal(valueOf(result), 'ok');
@@ -2416,10 +2416,8 @@ describe('pure-effect/flight-recorder', function () {
         const written = [];
         configureEffect(
             {
-                onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => (
-                    spans.push(n),
-                    await op()
-                )
+                /** @type {import('../index.js').StepRunner} */
+                onStep: async (op, step) => (spans.push(step.name), await op())
             },
             recordingHooks({ sink: async (/** @type {any} */ t) => void written.push(t) })
         );
@@ -2441,7 +2439,7 @@ describe('pure-effect/flight-recorder', function () {
     });
 
     it('should record paths so a Parallel flow replays from the trace it ships', async function () {
-        // A hand-rolled `onStep` wrapper that calls the inner hook with three arguments drops the fourth,
+        // A hand-rolled `onStep` wrapper that calls the inner hook without passing `step` on drops the step's
         // `path`, and the trace it ships carries none. Such a trace replays positionally, which cannot
         // tell Parallel branches apart, so the positional resolver refuses it. This is the hazard the
         // hook contract in CLAUDE.md names, and the reference wiring is the first place it has to be right.

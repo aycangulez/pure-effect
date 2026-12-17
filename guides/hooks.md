@@ -36,18 +36,19 @@ runEffect(flow(input))
 
 Neither the telemetry example nor the flight recorder has an `onBeforeCommand` hook. One you add runs before `onStep` for each Command. If several layers have one, they run in the order the layers were installed. The flight recorder has an `onUndoFailed` and an `onUndoStart`, and the telemetry example marks the run's span when an undo fails.
 
-**Knowing which request a step belongs to.** Every hook gets the run's context: `onRun` and `onBeforeCommand` as an argument, and `onStep` as `step.context`. So put the request's ID in the context where you call `runEffect`, and a hook that logs each step reads it from there:
+**Knowing which request a step belongs to.** Every hook gets the run's context: `onRun` as `run.context`, `onStep` and `onBeforeCommand` as `step.context`, and the undo listeners as an argument. So put the request's ID in the context where you call `runEffect`, and a hook that logs each step reads it from there:
 
 ```js
 const stepLog = [];
 
 // Logs each step with its request and duration, and returns what the step returned.
 const removeStepLog = configureEffect({
-    onStep: async (name, type, op, path, step) => {
+    onStep: async (op, step) => {
         const started = performance.now();
         try {
             return await op();
         } finally {
+            const { name, path } = step;
             const { requestId } = step.context;
             // The attempt at the nearest Retry: 0 for a first try, and for a step no Retry wraps.
             const attempt = step.attempts.at(-1) ?? 0;
@@ -69,14 +70,14 @@ removeStepLog();
 
 A trace records the context, so a log line and the run's trace share the request's ID, and a replay with `hooks: true` hands its hooks the same one. Keep the context to plain values, since recording copies it into every trace. For anything that is not one, such as a logger made for each request, enter an `AsyncLocalStorage` scope around `runEffect`: it reaches every hook the run calls, and the flight recorder uses one to give each run its own recorder.
 
-**Knowing which try a step is, and what it calls.** The fifth argument, `step`, holds what the name does not say, so a hook never has to read it out of `path`:
+**Knowing which try a step is, and what it calls.** `onStep` gets two arguments: `op`, which runs the step, and `step`, which describes it. Besides `step.name`, `step.type` (`'Command'` or `'Parallel'`), `step.path` and `step.context`, it holds what the name does not say, so a hook never has to read it out of the path:
 
 - `step.attempts` is the attempt at each `Retry` around the step, outermost first. `0` is a first try, so `step.attempts.at(-1) > 0` means a retry. A step no `Retry` wraps has `[]`, and so does a step in an `onExhausted` fallback.
 - `step.branches` is the branch at each `Parallel` around the step, outermost first.
 - `step.meta` is the Command's `meta`. A Command built as `Command(cmdCharge, { external: true })` can be picked out by `step.meta?.external`, without matching its name. [Guardrails](#guardrails) builds rules on it.
 - `step.undo` is `true` for a step run as part of an undo, and absent for every other step.
 
-`onBeforeCommand` gets the same `step` as its third argument. A hook that calls another hook itself passes `path` and `step` on, and one that calls another `onBeforeCommand` passes `step` on.
+`onBeforeCommand(command, step)` gets the same `step`. A hook that calls another hook itself passes `step` on, and an `onRun` that calls another passes `run` on.
 
 **Hearing about a failed undo.** `onUndoFailed(failure, context)` is called once for each undo that ends in a `Failure`, with `{ name, path, error }`, and the run's context. It has no default, so outside the flight recorder nothing reports a failed undo until you add one. A failed undo is not in the run's result, so wire this hook once, at startup, to whatever reaches a person; [Undoing work when a flow fails](failures.md#undoing-work-when-a-flow-fails) shows one. Every layer's `onUndoFailed` is called, earliest first, and a throw from one rejects the run.
 
@@ -110,8 +111,9 @@ const refuse = (message, code) => {
 
 // Checks every Command before it runs. An undo goes through: it puts back what the run did, and refusing it would
 // leave that half done.
-const appGuardrails = (command, context, step) => {
+const appGuardrails = (command, step) => {
     if (step.undo) return;
+    const { context } = step;
     const meta = command.meta ?? {};
     if (!meta.domain) refuse(`${commandName(command)} has no domain, so no rule can check it.`, 'UNTAGGED');
     if (context.env === 'development' && meta.action === Action.SEND_SMS)
@@ -156,15 +158,14 @@ removeGuardrails();
 
 **Let undos through.** Return early for `step.undo`. A refusal sets off the run's undos, and a rule that refused them too would leave the work half done.
 
-**Test a rule as a function.** A guardrail is a plain function of the Command, the context and the step, so a test calls it with no run:
+**Test a rule as a function.** A guardrail is a plain function of the Command and the step, so a test calls it with no run, passing a step that holds only what the rule reads:
 
 ```js
 const suspend = suspendUser(invoice);
-const firstTry = { attempts: [], branches: [], meta: suspend.meta };
 const admin = { ...support, user: { role: 'admin' } };
-assert.equal(appGuardrails(suspend, admin, firstTry), undefined);
-assert.throws(() => appGuardrails(suspend, support, firstTry), { code: 'FORBIDDEN' });
-assert.equal(appGuardrails(suspend, support, { ...firstTry, undo: true }), undefined); // an undo goes through
+assert.equal(appGuardrails(suspend, { context: admin }), undefined);
+assert.throws(() => appGuardrails(suspend, { context: support }), { code: 'FORBIDDEN' });
+assert.equal(appGuardrails(suspend, { context: support, undo: true }), undefined); // an undo goes through
 ```
 
 **Keep it cheap.** The hook runs before every Command. Keep it to plain checks on the Command and the context; it need not be async.
@@ -175,14 +176,14 @@ assert.equal(appGuardrails(suspend, support, { ...firstTry, undo: true }), undef
 
 ```js
 // Installed while payments are halted: refuses each Command marked as a payment, but never an undo, which puts money back.
-const haltPayments = (command, context, step) => {
+const haltPayments = (command, step) => {
     if (command.meta?.payment && !step.undo) throw Object.assign(new Error('Payments are halted.'), { code: 'HALTED' });
 };
 
 const removeHalt = configureEffect({ onBeforeCommand: haltPayments });
 const refund = Command(() => Promise.resolve({ refunded: true }), { name: 'cmdRefundCard', payment: true });
-assert.equal(haltPayments(refund, {}, { attempts: [], branches: [], meta: refund.meta, undo: true }), undefined);
-assert.throws(() => haltPayments(refund, {}, { attempts: [], branches: [], meta: refund.meta }), { code: 'HALTED' });
+assert.equal(haltPayments(refund, { undo: true }), undefined);
+assert.throws(() => haltPayments(refund, {}), { code: 'HALTED' });
 removeHalt();
 ```
 
@@ -198,7 +199,7 @@ The hook below is passed for one call, since the signal belongs to one request. 
 
 ```js
 // Stops the run at its next Command once the request is cancelled. Undo steps go through, so the run can put back what it did.
-const stopWhenCancelled = (signal) => (command, context, step) => {
+const stopWhenCancelled = (signal) => (command, step) => {
     if (!step.undo) signal.throwIfAborted();
 };
 

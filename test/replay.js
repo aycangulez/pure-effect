@@ -122,7 +122,11 @@ describe('Replay', function () {
         assert.deepEqual(withContext.result, Success({ plan: 'pro', requestId: 'r1' }));
 
         const rec = recorder();
-        await runEffect(flow('in'), { requestId: 'r1' }, { onStep: rec.onStep, onUndoStart: rec.onUndoStart });
+        await runEffect(
+            flow('in'),
+            { requestId: 'r1' },
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
+        );
         const { result: fromTrace } = await replayEffect(flow('in'), rec.toTrace({ initialInput: 'in' }));
         assert.match(
             /** @type {any} */ (errorOf(fromTrace)).message,
@@ -2027,8 +2031,8 @@ describe('Replay', function () {
         /** @type {string[]} */
         const named = [];
         configureEffect({
-            onRun: async (op, flowName) => {
-                named.push(flowName);
+            onRun: async (op, run) => {
+                named.push(run.flowName);
                 return await op();
             }
         });
@@ -2629,9 +2633,9 @@ describe('Replaying a cancelled Parallel', function () {
         /** @type {string[]} */
         const ran = [];
         configureEffect({
-            onStep: async (name, type, op, path) => {
+            onStep: async (op, step) => {
                 const result = await op();
-                if (type === 'Parallel') ran.push(/** @type {string} */ (path));
+                if (step.type === 'Parallel') ran.push(step.path);
                 return result;
             }
         });
@@ -2705,7 +2709,7 @@ describe('Replaying a cancelled Parallel', function () {
 
     it('should reject when a hook returns without calling op for a Parallel', async function () {
         configureEffect({
-            onStep: async (name, type, op) => (type === 'Parallel' ? 'skipped' : op())
+            onStep: async (op, step) => (step.type === 'Parallel' ? 'skipped' : op())
         });
         await assert.rejects(
             runEffect(Parallel([Success(1)])),
@@ -2716,8 +2720,8 @@ describe('Replaying a cancelled Parallel', function () {
     it('should reject when a hook swallows what op threw for a Parallel, rather than continue with no results', async function () {
         // A decision naming a branch the Parallel does not have makes `op` throw a TimeParadox.
         /** @type {import('../index.js').StepRunner} */
-        const swallowing = async (name, type, op) => {
-            if (type !== 'Parallel') return op();
+        const swallowing = async (op, step) => {
+            if (step.type !== 'Parallel') return op();
             try {
                 return await op({ cancelled: true, branch: 5 });
             } catch {
@@ -2800,7 +2804,7 @@ describe('Replaying a cancelled Parallel', function () {
         /** @type {any} */
         let crash;
         await assert.rejects(
-            runEffect(flow(), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            runEffect(flow(), {}, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }),
             (e) => ((crash = e), true)
         );
         return { crash, trace: rec.toTrace() };

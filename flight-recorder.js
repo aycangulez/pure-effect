@@ -248,7 +248,7 @@ export function recordingHooks(options = {}) {
     };
 
     /** @type {RunWrapper} */
-    const onRun = async (op, flowName, initialInput, context) => {
+    const onRun = async (op, { flowName, initialInput, context }) => {
         const rec = recorder({ redact, maxEntries, stack });
         // Packaged before the run, so a Command that changes its input or context cannot rewrite what the trace says
         // the run received, and a run that stops before its first Command keeps both. `toTrace` never throws, which
@@ -407,13 +407,13 @@ export function recordingHooks(options = {}) {
     };
 
     /**
-     * Outside a recorded run there is no store, so the Command runs untouched. `path` must be passed on: a replay
-     * matches steps on it. `step` is passed on as any wrapper's is.
+     * Outside a recorded run there is no store, so the Command runs untouched. `step` must be passed on: a replay
+     * matches steps on its path.
      * @type {StepRunner}
      */
-    const onStep = async (name, type, op, path, step) => {
+    const onStep = async (op, step) => {
         const store = scope.getStore();
-        return store ? await store.rec.onStep(name, type, op, path, step) : await op();
+        return store ? await store.rec.hooks.onStep(op, step) : await op();
     };
 
     /**
@@ -425,7 +425,7 @@ export function recordingHooks(options = {}) {
         const store = scope.getStore();
         if (!store) return;
         store.failed.push(failure);
-        return store.rec.onUndoFailed(failure, context);
+        return store.rec.hooks.onUndoFailed(failure, context);
     };
 
     /**
@@ -435,7 +435,7 @@ export function recordingHooks(options = {}) {
     const onUndoStartHook = (start, context) => {
         const store = scope.getStore();
         if (!store) return;
-        return store.rec.onUndoStart(start, context);
+        return store.rec.hooks.onUndoStart(start, context);
     };
 
     return { onRun, onStep, onUndoFailed: onUndoFailedHook, onUndoStart: onUndoStartHook };

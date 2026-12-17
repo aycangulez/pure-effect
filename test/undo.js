@@ -100,7 +100,7 @@ describe('Undo: the node', function () {
             flow(null),
             {},
             {
-                onStep: async (n, ty, op, path) => (paths.push(path), await op())
+                onStep: async (op, step) => (paths.push(step.path), await op())
             }
         );
         assert.deepEqual(result, Success('s1!'));
@@ -653,8 +653,8 @@ describe('Undo: hooks', function () {
             flow(null),
             {},
             {
-                onBeforeCommand: (cmd, ctx, step) => {
-                    if (!step?.undo && commandName(cmd) === 'charge') throw new Error('breaker open');
+                onBeforeCommand: (cmd, step) => {
+                    if (!step.undo && commandName(cmd) === 'charge') throw new Error('breaker open');
                 }
             }
         );
@@ -673,8 +673,8 @@ describe('Undo: hooks', function () {
             flow(null),
             {},
             {
-                onBeforeCommand: (cmd, ctx, step) => {
-                    if (step?.undo) throw new Error('vetoed');
+                onBeforeCommand: (cmd, step) => {
+                    if (step.undo) throw new Error('vetoed');
                 },
                 onUndoFailed: (failure) => {
                     reports.push(failure);
@@ -688,14 +688,22 @@ describe('Undo: hooks', function () {
         const t = track();
         /** @type {any[]} */
         const seen = [];
-        configureEffect({ onBeforeCommand: (cmd, ctx, step) => void seen.push(step) });
+        configureEffect({ onBeforeCommand: (cmd, step) => void seen.push(step) });
         await runEffect(
             Undo(t.ok('a'), () => t.ok('ua')),
             {},
-            { onBeforeCommand: (cmd, ctx, step) => void seen.push(step) }
+            { onBeforeCommand: (cmd, step) => void seen.push(step) }
         );
         assert.equal(seen.length, 2);
-        assert.deepEqual(seen[0], { attempts: [], branches: [], meta: { name: 'a' }, context: {} });
+        assert.deepEqual(seen[0], {
+            name: 'a',
+            type: 'Command',
+            path: '0d/0',
+            attempts: [],
+            branches: [],
+            meta: { name: 'a' },
+            context: {}
+        });
         assert.deepEqual(seen[1], seen[0]);
     });
 });
@@ -863,13 +871,9 @@ describe('Undo: Parallel', function () {
 
     /** Call configuration that logs 'settled' once each Parallel has returned its decision. */
     const markSettled = (/** @type {string[]} */ log) => ({
-        onStep: async (
-            /** @type {string} */ name,
-            /** @type {string} */ type,
-            /** @type {() => Promise<any>} */ op
-        ) => {
+        onStep: async (/** @type {() => Promise<any>} */ op, /** @type {any} */ step) => {
             const result = await op();
-            if (type === 'Parallel') log.push('settled');
+            if (step.type === 'Parallel') log.push('settled');
             return result;
         }
     });
@@ -1218,9 +1222,9 @@ describe('Undo: start decisions', function () {
         // A watching hook that, after each step of branch 1 past its forward step, lets a fail while it waits, as a
         // slow exporter could.
         configureEffect({
-            onStep: async (name, type, op, path) => {
+            onStep: async (op, step) => {
                 const result = await op();
-                if (path?.startsWith('0p1/') && path !== '0p1/0d/0') {
+                if (step.path.startsWith('0p1/') && step.path !== '0p1/0d/0') {
                     release.open();
                     await new Promise((resolve) => setTimeout(resolve, 5));
                 }
@@ -1332,10 +1336,10 @@ describe('Undo: replay', function () {
         /** @type {string[]} */
         const log = [];
         const remove = configureEffect({
-            onStep: async (name, type, op, path) => {
-                log.push(path);
+            onStep: async (op, step) => {
+                log.push(step.path);
                 const result = await op();
-                if (type === 'Parallel') log.push('settled');
+                if (step.type === 'Parallel') log.push('settled');
                 return result;
             }
         });
@@ -1455,7 +1459,7 @@ describe('Undo: replay', function () {
         const rec = recorder();
         const live = watch();
         await assert.rejects(
-            runEffect(flow(null), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            runEffect(flow(null), {}, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }),
             /bug in a step/
         );
         live.remove();
@@ -1510,7 +1514,7 @@ describe('Undo: replay', function () {
         const rec = recorder();
         const live = watch();
         await assert.rejects(
-            runEffect(flow(), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            runEffect(flow(), {}, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }),
             /bug in a step/
         );
         live.remove();
@@ -1601,7 +1605,7 @@ describe('Undo: replay', function () {
         const rec = recorder();
         const live = watch();
         await assert.rejects(
-            runEffect(flow(), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            runEffect(flow(), {}, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }),
             /bug in an undo/
         );
         live.remove();
@@ -1775,7 +1779,7 @@ describe('Undo: replay', function () {
     ) => {
         const rec = recorder();
         await assert.rejects(
-            runEffect(flow('x'), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            runEffect(flow('x'), {}, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }),
             /bug in a step/
         );
         const trace = rec.toTrace();
@@ -1845,7 +1849,7 @@ describe('Undo: replay', function () {
         });
         const rec = recorder();
         await assert.rejects(
-            runEffect(flow(false), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            runEffect(flow(false), {}, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }),
             /bug in a step/
         );
         const trace = rec.toTrace();
@@ -1863,7 +1867,7 @@ describe('Undo: replay', function () {
         const flow = changedValueInsideAThrow(t, (w) => Success(w));
         const rec = recorder();
         await assert.rejects(
-            runEffect(flow(false), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            runEffect(flow(false), {}, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }),
             /bug in a step/
         );
         const trace = rec.toTrace();
@@ -2046,7 +2050,7 @@ describe('Undo: replay', function () {
     /** Records `flow` with a recorder wired by hand, as for a run that rejects, which `recordEffect` keeps no trace of. */
     const recordByHand = async (/** @type {any} */ flow, /** @type {RegExp} */ rejection) => {
         const rec = recorder();
-        const wiring = { onStep: rec.onStep, onUndoFailed: rec.onUndoFailed, onUndoStart: rec.onUndoStart };
+        const wiring = { ...rec.hooks };
         await assert.rejects(runEffect(flow, {}, wiring), rejection);
         return rec.toTrace();
     };
@@ -2062,8 +2066,8 @@ describe('Undo: replay', function () {
         /** @type {string[]} */
         const asked = [];
         const remove = configureEffect({
-            onStep: async (name, type, op, path) => {
-                if (type === 'Command' && /u\/\d+$/.test(path)) asked.push(`${name}@${path}`);
+            onStep: async (op, step) => {
+                if (step.type === 'Command' && /u\/\d+$/.test(step.path)) asked.push(`${step.name}@${step.path}`);
                 return await op();
             }
         });
@@ -2174,7 +2178,7 @@ describe('Undo: replay', function () {
             () => t.refuses('c')
         );
         const rec = recorder();
-        await runEffect(flow(null), {}, { onStep: rec.onStep, onUndoFailed: rec.onUndoFailed });
+        await runEffect(flow(null), {}, { onStep: rec.hooks.onStep, onUndoFailed: rec.hooks.onUndoFailed });
         const trace = rec.toTrace();
         assert.deepEqual(undoStepsOf(trace), ['ua@0u/0'], 'the trace holds the undo step and no decision');
         for (const onMissing of /** @type {const} */ (['throw', 'execute'])) {
@@ -2198,7 +2202,7 @@ describe('Undo: replay', function () {
                 () => t.ok('uo')
             );
         const rec = recorder();
-        await runEffect(flow(), {}, { onStep: rec.onStep });
+        await runEffect(flow(), {}, { onStep: rec.hooks.onStep });
         const trace = rec.toTrace();
         assert.deepEqual(undoStepsOf(trace), ['ua@0d/0u/0', 'uo@0u/0']);
         t.log.length = 0;
@@ -2515,20 +2519,12 @@ describe('Undo: failed undos in a trace', function () {
     });
     it("should keep a bare recorder's failed undos when its onUndoFailed is installed", async () => {
         const rec = recorder();
-        await runEffect(failingUndo()(null), undefined, {
-            onStep: rec.onStep,
-            onUndoFailed: rec.onUndoFailed,
-            onUndoStart: rec.onUndoStart
-        });
+        await runEffect(failingUndo()(null), undefined, { ...rec.hooks });
         assert.equal(rec.toTrace().undoFailed?.[0]?.name, 'ua');
     });
     it('should hand each toTrace call its own list of failed undos', async () => {
         const rec = recorder();
-        await runEffect(failingUndo()(null), undefined, {
-            onStep: rec.onStep,
-            onUndoFailed: rec.onUndoFailed,
-            onUndoStart: rec.onUndoStart
-        });
+        await runEffect(failingUndo()(null), undefined, { ...rec.hooks });
         const first = rec.toTrace();
         first.undoFailed?.splice(0);
         assert.equal(rec.toTrace().undoFailed?.length, 1);

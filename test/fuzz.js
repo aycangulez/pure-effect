@@ -667,8 +667,9 @@ const ruleBreakers = (spec, ids = new Map()) => {
  * @param {RunLog} log
  * @returns {StepRunner}
  */
-const watchSteps = (log) => async (name, type, op, path, step) => {
-    if (type === 'Parallel') {
+const watchSteps = (log) => async (op, step) => {
+    const { name, path } = step;
+    if (step.type === 'Parallel') {
         const decision =
             /** @type {{ settled?: boolean, cancelled: boolean, branch?: number | null, threw?: true }} */ (await op());
         // A settled Parallel its stopIf stopped hands its undos on, as one that is not settled does.
@@ -893,7 +894,7 @@ const sameUndoSteps = async (trace, replay, problems) => {
     /** @type {string[]} */
     const asked = [];
     const remove = configureEffect({
-        onStep: async (name, type, op, path) => {
+        onStep: async (op, { name, type, path }) => {
             if (type === 'Command' && inUndo(path)) asked.push(`${name}@${path}`);
             return await op();
         }
@@ -1029,8 +1030,8 @@ const fuzz = async ({
             const recordedLog = newLog();
             const recordedRun = await settle(() =>
                 runEffect(buildGen(spec, recordedLog), context, {
-                    onStep: trace.onStep,
-                    onUndoStart: trace.onUndoStart
+                    onStep: trace.hooks.onStep,
+                    onUndoStart: trace.hooks.onUndoStart
                 })
             );
             const recordedBug = /^Hv/.test(recordedRun.err?.message ?? '');

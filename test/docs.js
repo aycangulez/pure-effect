@@ -711,7 +711,7 @@ describe('Documented sharp edges', function () {
         });
         const flow = () => Parallel([branch(undefined), failing]);
         const recording = recorder();
-        await runEffect(flow(), {}, { onStep: recording.onStep, onUndoStart: recording.onUndoStart });
+        await runEffect(flow(), {}, { onStep: recording.hooks.onStep, onUndoStart: recording.hooks.onUndoStart });
         assert.deepEqual(seen, ['caught']);
         seen.length = 0;
         // The context production ran with, which a bare toTrace() does not hold.

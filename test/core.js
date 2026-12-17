@@ -19,7 +19,7 @@ import { registerUserFlow, registerUser, valueOf, errorOf } from './helpers.js';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 
-/** @import { CommandInterceptor } from "../index.js" */
+/** @import { CommandInterceptor, StepRunner } from "../index.js" */
 
 describe('Core', function () {
     // Global hooks outlive a suite, so this guards against inheriting another suite's wiring.
@@ -56,8 +56,8 @@ describe('Core', function () {
             registerUserFlow(input),
             { env: 'test' },
             {
-                onBeforeCommand: /** @type CommandInterceptor */ async (command, context) =>
-                    assert.equal(context.env, 'test')
+                onBeforeCommand: /** @type CommandInterceptor */ async (command, step) =>
+                    assert.equal(step.context.env, 'test')
             }
         );
     });
@@ -932,10 +932,8 @@ describe('Command identity', function () {
         const names = [];
         return {
             names,
-            onStep: async (/** @type {any} */ name, /** @type {any} */ t, /** @type {any} */ op) => (
-                names.push(name),
-                await op()
-            )
+            /** @type {StepRunner} */
+            onStep: async (op, step) => (names.push(step.name), await op())
         };
     };
 
@@ -1088,7 +1086,7 @@ describe('The flow input', function () {
             tree,
             {},
             {
-                onRun: async (op, flowName, initialInput) => ((seen = initialInput), await op())
+                onRun: async (op, run) => ((seen = run.initialInput), await op())
             }
         );
         return seen;
@@ -1150,7 +1148,7 @@ describe('The flow input', function () {
         /** @param {string} name */
         const layer = (name) => ({
             /** @type {import('../index.js').RunWrapper} */
-            onRun: async (op, flowName, initialInput) => (seen.push([name, initialInput]), await op())
+            onRun: async (op, run) => (seen.push([name, run.initialInput]), await op())
         });
         configureEffect(layer('first'), layer('second'));
         configureEffect(layer('third'));
@@ -1169,7 +1167,7 @@ describe('The flow input', function () {
         /** @type {any} */
         let seen;
         configureEffect({
-            onRun: async (op, flowName, initialInput) => ((seen = initialInput), await op())
+            onRun: async (op, run) => ((seen = run.initialInput), await op())
         });
         await replayEffect(flow(trace.initialInput), trace, { hooks: true });
         assert.deepEqual(seen, input);
@@ -1180,7 +1178,7 @@ describe('The flow input', function () {
         /** @type {any} */
         let seen = 'not called';
         await runEffect(tree, context, {
-            onRun: async (op, flowName, initialInput, given) => ((seen = given), await op())
+            onRun: async (op, run) => ((seen = run.context), await op())
         });
         return seen;
     };
@@ -1203,7 +1201,7 @@ describe('The flow input', function () {
         /** @param {string} name */
         const layer = (name) => ({
             /** @type {import('../index.js').RunWrapper} */
-            onRun: async (op, flowName, initialInput, context) => (seen.push([name, context]), await op())
+            onRun: async (op, run) => (seen.push([name, run.context]), await op())
         });
         configureEffect(layer('first'), layer('second'));
         await runEffect(lookup('cu1'), { tenant: 'acme' }, layer('call'));
@@ -1219,7 +1217,7 @@ describe('The flow input', function () {
         const { trace } = await recordEffect(flow(input), { context: { tenant: 'acme' } });
         /** @type {any} */
         let seen;
-        configureEffect({ onRun: async (op, flowName, initialInput, context) => ((seen = context), await op()) });
+        configureEffect({ onRun: async (op, run) => ((seen = run.context), await op()) });
         await replayEffect(flow(trace.initialInput), trace, { hooks: true });
         assert.deepEqual(seen, { tenant: 'acme' });
     });

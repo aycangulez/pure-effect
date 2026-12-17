@@ -1238,37 +1238,43 @@ const effectGen = (body) => {
 // #region Configuration
 
 /**
- * What a step hook is told about its step beyond the name: the attempt at each Retry and the branch at each Parallel
- * on its path, outermost first, a Command's `meta`, the run's context, and `undo: true` for a step run as part of an
- * undo.
- * @typedef {{ attempts: number[], branches: number[], meta: any, context: any, undo?: true }} StepInfo
+ * What a step hook is told about its step: its name and type, its path in the Effect tree, the attempt at each Retry
+ * and the branch at each Parallel on that path, outermost first, a Command's `meta`, the run's context, and
+ * `undo: true` for a step run as part of an undo.
+ * @typedef {{
+ *   name: string,
+ *   type: 'Command' | 'Parallel',
+ *   path: string,
+ *   attempts: number[],
+ *   branches: number[],
+ *   meta: any,
+ *   context: any,
+ *   undo?: true
+ * }} StepInfo
  */
 /**
  * Wraps one Command, or one Parallel, whose `op` runs the branches and returns the decision, so a hook must call it.
- * Only a replay passes `op` an argument, the recorded decision. `path` is the step's position in the Effect tree,
- * and `step` is what `stepInfo` reads from it.
- * @typedef {(
- *   name: string,
- *   type: 'Command' | 'Parallel',
- *   op: function,
- *   path?: string,
- *   step?: StepInfo
- * ) => Promise<any>} StepRunner
+ * Only a replay passes `op` an argument, the recorded decision. `step` is what `stepInfo` builds.
+ * @typedef {(op: function, step: StepInfo) => Promise<any>} StepRunner
  */
 /** @type StepRunner */
-const defaultStepRunner = async (name, type, op) => await op();
+const defaultStepRunner = async (op) => await op();
 
 /**
- * Wraps one run. `initialInput` is what the flow was called with, when `effectPipe` built it, and `context` is what
- * `Ask` reads.
- * @typedef {(op: function, flowName?: string, initialInput?: any, context?: any) => Promise<any>} RunWrapper
+ * What a run hook is told about its run: its `flowName`, what the flow was called with when `effectPipe` or
+ * `effectGen` built it, and the context `Ask` reads.
+ * @typedef {{ flowName: string | undefined, initialInput: any, context: any }} RunInfo
+ */
+/**
+ * Wraps one run.
+ * @typedef {(op: function, run: RunInfo) => Promise<any>} RunWrapper
  */
 /** @type RunWrapper */
 const defaultRunWrapper = async (op) => await op();
 
-/** @typedef {(command: CommandState, context: any, step: StepInfo) => Promise<any>} CommandInterceptor */
+/** @typedef {(command: CommandState, step: StepInfo) => Promise<any>} CommandInterceptor */
 /** @type CommandInterceptor */
-const defaultCommandInterceptor = async (command, context, step) => {};
+const defaultCommandInterceptor = async (command, step) => {};
 
 /**
  * @typedef {(failure: { name: string, path: string, error: unknown }, context?: any) => Promise<void> | void} UndoFailureListener
@@ -1285,6 +1291,17 @@ const defaultCommandInterceptor = async (command, context, step) => {};
 const hookNames = ['onStep', 'onRun', 'onBeforeCommand', 'onUndoFailed', 'onUndoStart'];
 
 /**
+ * The hooks called with two arguments, each with what it is called with and where the rest of what it is told sits,
+ * so a hook declaring a third parameter, which would always be `undefined`, is refused with the shape to use.
+ * @type {Record<string, string>}
+ */
+const twoArgumentHooks = {
+    onStep: '(op, step), and step holds its name, type and path',
+    onRun: '(op, run), and run holds its flowName, initialInput and context',
+    onBeforeCommand: '(command, step), and step holds the context as step.context'
+};
+
+/**
  * Describes what was passed where a configuration belongs. A function there is usually one that builds hooks, as
  * `telemetryHooks` does, passed without calling it.
  * @param {any} value
@@ -1296,8 +1313,8 @@ const describeConfiguration = (value) =>
         : describeArgument(value);
 
 /**
- * Refuses a key no hook has, such as a misspelt `onstep`, and a hook that is not a function. Only `undefined`
- * leaves a hook unset.
+ * Refuses a key no hook has, such as a misspelt `onstep`, a hook that is not a function, and a two-argument hook that
+ * declares more parameters. Only `undefined` leaves a hook unset.
  * @param {any} config
  * @param {string} source - Where it was passed, as the message names it
  * @param {string} prefix - What precedes a hook's name in the message, as in `configureEffect's onStep`
@@ -1309,6 +1326,12 @@ const checkConfiguration = (config, source, prefix, known) => {
         const hook = config[name];
         if (hook !== undefined && typeof hook !== 'function') {
             throw new TypeError(`${prefix}${name} must be a function, got ${describeArgument(hook)}.`);
+        }
+        const shape = twoArgumentHooks[name];
+        if (shape !== undefined && hook !== undefined && hook.length > 2) {
+            throw new TypeError(
+                `${prefix}${name} declares ${hook.length} parameters, and it is called with two: ${shape}.`
+            );
         }
     }
 };
@@ -1409,20 +1432,14 @@ const chainHooks = (...configs) => {
     const interceptors = /** @type {CommandInterceptor[]} */ (present('onBeforeCommand'));
 
     if (steps.length) {
-        merged.onStep = steps.reduceRight(
-            (inner, outer) => (name, type, op, path, step) =>
-                outer(name, type, () => inner(name, type, op, path, step), path, step)
-        );
+        merged.onStep = steps.reduceRight((inner, outer) => (op, step) => outer(() => inner(op, step), step));
     }
     if (runs.length) {
-        merged.onRun = runs.reduceRight(
-            (inner, outer) => (op, flowName, initialInput, context) =>
-                outer(() => inner(op, flowName, initialInput, context), flowName, initialInput, context)
-        );
+        merged.onRun = runs.reduceRight((inner, outer) => (op, run) => outer(() => inner(op, run), run));
     }
     if (interceptors.length) {
-        merged.onBeforeCommand = async (command, context, step) => {
-            for (const intercept of interceptors) await intercept(command, context, step);
+        merged.onBeforeCommand = async (command, step) => {
+            for (const intercept of interceptors) await intercept(command, step);
         };
     }
     const listeners = /** @type {UndoFailureListener[]} */ (present('onUndoFailed'));
@@ -1673,16 +1690,27 @@ const branchesOf = (path) => numbersAlong(path, 'Branch');
 const insideUndo = (path) => segmentsOf(path).some((segment) => segment.kind === 'Undo');
 
 /**
- * What a step hook is told about the step at `path`: the attempt at each Retry along it, outermost first and 0 for a
- * first try, from the `r` segments `runRetry` opens, the branches, the Command's `meta`, the run's context, so a hook
- * can tell which request a step belongs to, and `undo: true` inside an undo (the key is absent otherwise).
+ * What a step hook is told about the step at `path`: its name and type, the path, the attempt at each Retry along it,
+ * outermost first and 0 for a first try, from the `r` segments `runRetry` opens, the branches, the Command's `meta`,
+ * the run's context, so a hook can tell which request a step belongs to, and `undo: true` inside an undo (the key is
+ * absent otherwise).
+ * @param {string} name
+ * @param {'Command' | 'Parallel'} type
  * @param {string} path
  * @param {any} context
  * @param {any} [meta]
  * @returns {StepInfo}
  */
-const stepInfo = (path, context, meta) => {
-    const info = { attempts: numbersAlong(path, 'Attempt'), branches: branchesOf(path), meta, context };
+const stepInfo = (name, type, path, context, meta) => {
+    const info = {
+        name,
+        type,
+        path,
+        attempts: numbersAlong(path, 'Attempt'),
+        branches: branchesOf(path),
+        meta,
+        context
+    };
     return insideUndo(path) ? { ...info, undo: true } : info;
 };
 
@@ -1823,7 +1851,7 @@ const interpret = async (
         // An I/O fault becomes a plain Failure here, where every outcome leaves.
         return asOutcome(result);
     });
-    const returned = await onRun(calls.op, flowName, flowInputs.get(effect), context);
+    const returned = await onRun(calls.op, { flowName, initialInput: flowInputs.get(effect), context });
     if (isOutcome(returned)) return returned;
     // As with onStep, a hook that returned while the run went on is judged once the run has finished.
     const unwaited = calls.running;
@@ -2214,7 +2242,7 @@ const runParallel = async (runtime, parallel, signal, stepPath, undos) => {
         return branchRun.decision;
     };
     try {
-        await runtime.onStep('Parallel', 'Parallel', op, branchPath, stepInfo(branchPath, runtime.context));
+        await runtime.onStep(op, stepInfo('Parallel', 'Parallel', branchPath, runtime.context));
     } catch (e) {
         // A cut from `fromTrace`: production had already stopped the branch this Parallel is in, so it skipped this
         // Parallel, and `stopSkipped` tells the flows built in its branches, as production's cancellation did.
@@ -2506,9 +2534,9 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
     const takesSignal = signal !== undefined && cmd.length > 0;
     const calls = trackCalls(() => (takesSignal ? cmd(signal) : cmd()));
     noteUndoStep(runtime, cmdPath, cmdName, 'started');
-    const step = stepInfo(cmdPath, runtime.context, command.meta);
+    const step = stepInfo(cmdName, 'Command', cmdPath, runtime.context, command.meta);
     try {
-        await runtime.onBeforeCommand(command, runtime.context, step);
+        await runtime.onBeforeCommand(command, step);
     } catch (e) {
         if (hasMark(e, harnessError)) throw e;
         noteUndoStep(runtime, cmdPath, cmdName, 'failed');
@@ -2517,7 +2545,7 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
     // Again, since an interceptor can wait (a rate limiter, say) while a sibling fails.
     if (signal?.aborted) return cancelledBranch();
     try {
-        const returned = await runtime.onStep(cmdName, 'Command', calls.op, cmdPath, step);
+        const returned = await runtime.onStep(calls.op, step);
         // A hook that returned without awaiting `op` is judged as though it had awaited it.
         const unwaited = returned === undefined && calls.running;
         if (unwaited) await calls.latest;
@@ -2925,13 +2953,13 @@ const noRedact = (value) => value;
 const redactCopy = (redact, copy, name, kind) => (redact === noRedact ? copy : snapshot(redact(copy, name, kind)));
 
 /**
- * Builds an `onStep` hook that records every Command's result or error and every Parallel's decision, and `toTrace`,
- * which packages them. `hooks` holds the three hooks together, so wiring that installs it cannot leave one out. Give
- * each run its own recorder: one installed for a whole application mixes runs into a trace a replay refuses.
- * pure-effect/flight-recorder does this for an application.
+ * Builds the hooks that record a run, `onStep` for every Command's result or error and every Parallel's decision and
+ * the two undo listeners, and `toTrace`, which packages what they recorded. The hooks come only together, as `hooks`,
+ * so wiring cannot leave one out. Give each run its own recorder: one installed for a whole application mixes runs
+ * into a trace a replay refuses. pure-effect/flight-recorder does this for an application.
  *
  * @param {RecorderOptions} [options] - Redaction and size limits
- * @returns {{ onStep: StepRunner, onUndoFailed: UndoFailureListener, onUndoStart: UndoStartListener, hooks: { onStep: StepRunner, onUndoFailed: UndoFailureListener, onUndoStart: UndoStartListener }, entries: TraceEntry[], toTrace: (meta?: TraceMeta) => TraceLog }}
+ * @returns {{ hooks: { onStep: StepRunner, onUndoFailed: UndoFailureListener, onUndoStart: UndoStartListener }, entries: TraceEntry[], toTrace: (meta?: TraceMeta) => TraceLog }}
  */
 const recorder = (options = {}) => {
     checkOptions(options, 'recorder', recorderOptionRules);
@@ -2947,7 +2975,7 @@ const recorder = (options = {}) => {
      * propagates.
      * @type {StepRunner}
      */
-    const onStep = async (name, type, op, path) => {
+    const onStep = async (op, { name, type, path }) => {
         const started = performance.now();
         const keep = (/** @type {boolean} */ threw, /** @type {any} */ outcome) => {
             const durationMs = Math.round((performance.now() - started) * 1000) / 1000;
@@ -2994,7 +3022,7 @@ const recorder = (options = {}) => {
 
     /** @param {TraceMeta} [meta] */
     const toTrace = (meta = {}) => packTrace(settings, meta, entries, dropped, undoFailed);
-    return { onStep, onUndoFailed, onUndoStart, hooks: { onStep, onUndoFailed, onUndoStart }, entries, toTrace };
+    return { hooks: { onStep, onUndoFailed, onUndoStart }, entries, toTrace };
 };
 
 /**
@@ -3965,7 +3993,7 @@ const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries })
     };
 
     /** @type {StepRunner} */
-    const onStep = async (name, type, op, path) => {
+    const onStep = async (op, { name, type, path }) => {
         if (type === 'Parallel') {
             // A Parallel's step carries its recorded decision into `op`, where `runBranches` reproduces it. It is not
             // a Command: `index` still counts Commands, and `onResolved` still sees only them.

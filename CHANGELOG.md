@@ -13,6 +13,8 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 
 ### Changed
 
+- Breaking: `onStep` is called as `onStep(op, step)`, `onBeforeCommand` as `onBeforeCommand(command, step)` and `onRun` as `onRun(op, run)`, with the step's `name`, `type` and `path` on `step`, the context on `step.context`, and `flowName`, `initialInput` and `context` on `run`. Rewrite each such hook to take two arguments, since one that declares more is refused when it is installed.
+- Breaking: `recorder()` returns its hooks only together, as `hooks`, so install `rec.hooks.onStep` and the others where you installed `rec.onStep`, `rec.onUndoFailed` or `rec.onUndoStart`.
 - `answers` decides whether an undo starts as a live run would when its table does not name `'Undo'`, inside a `Parallel` too, so a table no longer needs an `'Undo'` entry to test a rollback in a branch.
 - `assertStep(result, 'Failure')` throws when the `Failure` holds a `ReplayError` or a `TimeParadox`, so a table missing an answer is no longer taken for the flow's own failure.
 
