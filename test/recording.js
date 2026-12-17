@@ -1728,9 +1728,26 @@ describe('Recorded step timings', function () {
     });
 });
 
+/**
+ * Keeps the default `onWarning`'s warning about a run with no `flowName` out of the test output, for a suite whose tests
+ * leave their runs unnamed. Every other warning still prints.
+ */
+const quietUnnamedRuns = () => {
+    const warn = console.warn;
+    beforeEach(() => {
+        console.warn = (/** @type {unknown} */ message, /** @type {unknown[]} */ ...rest) => {
+            if (!String(message).includes('the run has no flowName')) warn(message, ...rest);
+        };
+    });
+    afterEach(() => {
+        console.warn = warn;
+    });
+};
+
 describe('pure-effect/flight-recorder', function () {
     beforeEach(() => configureEffect());
     afterEach(() => configureEffect());
+    quietUnnamedRuns();
 
     it('should load through the package exports and record into the core the application imports', async function () {
         // An application imports the core as 'pure-effect', so enableRecording must install into that same instance.
@@ -1916,14 +1933,20 @@ describe('pure-effect/flight-recorder', function () {
                 })
             )(input);
 
-        const withContext = await runEffect(charge({ amount: 5 }), uncopyable({ tenant: 'acme' }));
+        const withContext = await runEffect(charge({ amount: 5 }), uncopyable({ tenant: 'acme' }), {
+            flowName: 'charge'
+        });
         assert.deepEqual(withContext, Success(5));
         assert.equal(calls, 1, 'the Command ran');
         assert.equal(written.length, 1, 'the trace was still kept');
         assert.equal(written[0].context, undefined);
         assert.deepEqual(written[0].unrecorded, { context: 'copy' });
 
-        const withInput = await runEffect(charge(uncopyable({ amount: 7 })), { tenant: 'acme' });
+        const withInput = await runEffect(
+            charge(uncopyable({ amount: 7 })),
+            { tenant: 'acme' },
+            { flowName: 'charge' }
+        );
         assert.deepEqual(withInput, Success(7));
         assert.equal(calls, 2, 'the run started');
         assert.equal(written.length, 2);
@@ -2318,6 +2341,36 @@ describe('pure-effect/flight-recorder', function () {
         assert.equal(warnings[0][1], 'inline');
         assert.match(warnings[0][0], /2 of its steps are named 'anonymous'/);
         assert.match(warnings[0][0], /meta\.name/);
+    });
+
+    it('should warn once when it records a run with no flowName, kept or not', async function () {
+        // Unnamed runs share one name, so their traces, shares, baseline and perMinute cap are pooled across flows. In
+        // a December 2026 DX round an agent found that only by reading its trace filenames.
+        /** @type {[string, string | undefined][]} */
+        const warnings = [];
+        /** @type {any[]} */
+        const written = [];
+        enableRecording({
+            keep: () => false,
+            sink: (/** @type {any} */ t) => void written.push(t),
+            onWarning: (message, flowName) => void warnings.push([message, flowName])
+        });
+        const flow = effectPipe(() =>
+            Command(function cmdRead() {
+                return 1;
+            })
+        );
+        await runEffect(flow({ id: 1 }), undefined, { flowName: 'named' });
+        assert.deepEqual(warnings, []);
+        await runEffect(flow({ id: 2 }));
+        await runEffect(flow({ id: 3 }), undefined, { flowName: '' });
+        assert.deepEqual(written, [], 'no trace was kept');
+        assert.equal(warnings.length, 1);
+        assert.equal(warnings[0][1], '');
+        assert.match(
+            warnings[0][0],
+            /^Recording 'flow': the run has no flowName, so its traces, shares, baseline and perMinute cap are pooled with every other unnamed run\. Name each run in runEffect's call configuration, as in runEffect\(flow, context, \{ flowName: 'placeOrder' \}\)\.$/
+        );
     });
 
     it('should give concurrent runs separate traces', async function () {
@@ -3060,6 +3113,7 @@ describe('pure-effect/flight-recorder', function () {
 describe('pure-effect/flight-recorder: undo decisions', function () {
     beforeEach(() => configureEffect());
     afterEach(() => configureEffect());
+    quietUnnamedRuns();
 
     it("should keep a run's undo decisions in its trace", async function () {
         /** @type {any[]} */

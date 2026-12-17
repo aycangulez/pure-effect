@@ -2,11 +2,12 @@
 
 All notable changes to Pure Effect are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and from 1.0.0 the project follows [Semantic Versioning](https://semver.org/). Before 1.0.0 a minor version could change behaviour; each such change is marked below.
 
-## [0.26.0] - 2026-12-15
+## [0.26.0] - 2026-12-17
 
 ### Added
 
 - `Parallel` takes `stopIf` beside `settled: true`: a failure it returns `true` for stops the batch as a `Parallel` without `settled` stops, and the rest are collected.
+- The flight recorder warns once when it records a run with no `flowName`, since unnamed runs pool their traces, shares, baseline and `perMinute` cap.
 - `onStep` and `onBeforeCommand` hooks get the run's context as `step.context`, so a hook can log which request a step belongs to without an `AsyncLocalStorage` scope.
 - A Resolver's `'UndoStart'` step has `live`, what a live run would decide there: `'started'`, or `'refused'` in a branch already cancelled.
 

@@ -240,6 +240,12 @@ export function recordingHooks(options = {}) {
     const scope = new AsyncLocalStorage();
     /** Warnings already given, as `kind:flowName`. */
     const warned = new Set();
+    /** Warns once per kind of warning and flow. */
+    const warnOnce = (/** @type {string} */ kind, /** @type {string} */ flowName, /** @type {string} */ message) => {
+        if (warned.has(`${kind}:${flowName}`)) return;
+        warned.add(`${kind}:${flowName}`);
+        onWarning(`Recording '${flowName || 'flow'}': ${message}`, flowName);
+    };
 
     /** @type {RunWrapper} */
     const onRun = async (op, flowName, initialInput, context) => {
@@ -273,6 +279,16 @@ export function recordingHooks(options = {}) {
                 }
             }
             try {
+                // Checked for every run, kept or not, since the name decides how runs are counted, not only stored.
+                if (!flowName) {
+                    warnOnce(
+                        'unnamed',
+                        '',
+                        'the run has no flowName, so its traces, shares, baseline and perMinute cap are pooled with ' +
+                            "every other unnamed run. Name each run in runEffect's call configuration, as in " +
+                            "runEffect(flow, context, { flowName: 'placeOrder' })."
+                    );
+                }
                 const { dropped = 0, trace } = tail;
                 const threw = 'error' in outcome || trace.some((entry) => entry.threw === true);
                 const kind =
@@ -320,14 +336,10 @@ export function recordingHooks(options = {}) {
      * @param {boolean} noOutcome - Whether `recordOutcome` could not record how the run ended
      */
     const warnAboutReplay = (flowName, initialInput, dropped, trace, unrecorded, noOutcome) => {
-        const warnOnce = (/** @type {string} */ kind, /** @type {string} */ message) => {
-            if (warned.has(`${kind}:${flowName}`)) return;
-            warned.add(`${kind}:${flowName}`);
-            onWarning(`Recording '${flowName || 'flow'}': ${message}`, flowName);
-        };
         if (initialInput === undefined) {
             warnOnce(
                 'input',
+                flowName,
                 'the flow carries no input, so its traces hold none and timeTravel rebuilds it from undefined. ' +
                     'If the flow takes an input, build its outermost flow with effectPipe, even as a one-step ' +
                     'pipeline.'
@@ -336,6 +348,7 @@ export function recordingHooks(options = {}) {
         if (dropped > 0) {
             warnOnce(
                 'capped',
+                flowName,
                 `a kept trace dropped ${dropped} entries under maxEntries (${maxEntries}), so it replays only up to ` +
                     'the first step it lacks. Raise maxEntries for this flow to replay whole runs.'
             );
@@ -343,6 +356,7 @@ export function recordingHooks(options = {}) {
         if (unrecorded > 0) {
             warnOnce(
                 'unrecorded',
+                flowName,
                 `${unrecorded} of the values a kept trace holds could not be recorded, because redact threw on them or ` +
                     'returned undefined, or they could not be copied, so it replays only up to the first of them. ' +
                     'Make redact handle every value it is given, null included, and return a value for each, and ' +
@@ -352,6 +366,7 @@ export function recordingHooks(options = {}) {
         if (noOutcome) {
             warnOnce(
                 'outcome',
+                flowName,
                 'a kept trace holds no outcome, because redact threw on it or returned undefined, or it could not be ' +
                     'copied, so a replay cannot say whether it ends the same way. Make redact handle the value ' +
                     "named 'outcome', and keep what the flow returns to plain data."
@@ -361,6 +376,7 @@ export function recordingHooks(options = {}) {
         if (anonymous > 0) {
             warnOnce(
                 'anonymous',
+                flowName,
                 `${anonymous} of its steps are named 'anonymous', usually inline arrow Commands, so a replay cannot ` +
                     'tell them apart and would not notice two of them trading places. Name them with a const, as in ' +
                     'const cmdLoadOrder = () => ..., or with meta.name.'
