@@ -1092,7 +1092,7 @@ describe('Replay', function () {
                 );
             const { trace } = await recordEffect(flow(true)('in'));
             const decision = trace.trace.find((e) => e.command === 'Parallel');
-            assert.deepEqual(decision?.result, { cancelled: false, branches: 2, settled: true });
+            assert.deepEqual(decision?.result, { cancelled: false, branches: 2, settled: true, failed: [1] });
             for (const [recorded, replayed] of [
                 [true, false],
                 [false, true]

@@ -1508,7 +1508,7 @@ expectType<string[]>(answers({ a: { result: 1 } }).names());
 
 // The flight recorder hands its sink why it kept each trace, and a sink written for one argument still fits.
 import { enableRecording } from '../flight-recorder.js';
-import type { KeptRun, RecordingOptions } from '../flight-recorder.js';
+import type { KeptRun, RecordedRun, RecordingOptions } from '../flight-recorder.js';
 enableRecording({
     sink: (trace, kept) => {
         expectType<KeptRun>(kept);
@@ -1519,5 +1519,20 @@ enableRecording({
     sample: { baseline: 10, flows: { report: { baseline: Infinity }, search: { baseline: false } } }
 });
 expectAssignable<RecordingOptions>({ sink: (trace: TraceLog) => void trace });
+// keep gets the outcome and the run, whose kind is the one sample counts
+enableRecording({
+    keep: (result, run) => {
+        expectType<RecordedRun>(run);
+        expectType<'undoFailed' | 'threw' | 'failed' | 'succeeded'>(run.kind);
+        expectType<string>(run.flowName);
+        expectType<TraceEntry[]>(run.entries);
+        return result.type === 'Failure' || run.kind !== 'succeeded';
+    }
+});
+// @ts-expect-error keep takes the outcome and the run, so a third parameter has nothing to receive
+enableRecording({ keep: (result, entries, flowName: string) => true });
+// a settled Parallel's decision lists the branches that collected a Failure
+const settledDecision: ParallelDecision = { cancelled: false, branches: 3, settled: true, failed: [0, 2] };
+expectType<readonly number[] | undefined>(settledDecision.cancelled === false ? settledDecision.failed : undefined);
 // @ts-expect-error: a baseline is minutes, Infinity or false, never true
 enableRecording({ sample: { baseline: true } });

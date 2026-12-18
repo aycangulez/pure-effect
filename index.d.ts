@@ -1434,7 +1434,13 @@ export type StepRunner = (op: (decision?: ParallelDecision) => Promise<unknown>,
  * decision without one is not checked by it.
  */
 export type ParallelDecision =
-    | { cancelled: false; branches?: number | undefined; settled?: boolean | undefined }
+    | {
+          cancelled: false;
+          branches?: number | undefined;
+          settled?: boolean | undefined;
+          /** The branches of a settled `Parallel` that collected a `Failure`, in array order; absent when none did. */
+          failed?: readonly number[] | undefined;
+      }
     | {
           cancelled: true;
           branch: number | null;

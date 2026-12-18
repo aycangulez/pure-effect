@@ -2190,9 +2190,28 @@ describe('pure-effect/flight-recorder', function () {
         );
     });
 
-    it('should hand keep the trace entries, so a settled batch whose items failed can be kept', async function () {
-        // A settled Parallel's failures reach next as outcomes, so the run succeeds and no Command threw; only a keep
-        // that reads the result can tell.
+    it('should count a Command whose result looks like a decision as succeeded, since only a Parallel has one', async function () {
+        /** @type {string[]} */
+        const kinds = [];
+        enableRecording({
+            sink: async (/** @type {any} */ t, /** @type {any} */ kept) => void kinds.push(kept.kind),
+            sample: { succeeded: 1, baseline: false }
+        });
+        const lookalike = Command(() => ({ cancelled: false, failed: [0] }), { name: 'cmdLookalike' });
+        await runEffect(lookalike, {}, { flowName: 'lookalike' });
+        assert.deepEqual(kinds, ['succeeded']);
+    });
+
+    it('should run a step untouched when its onStep runs outside a recorded run', async function () {
+        // Without its onRun there is no recorder for the run, so the step runs as if nothing were installed.
+        const { onStep } = recordingHooks({ keep: () => true });
+        const read = Command(() => 'value', { name: 'cmdRead' });
+        assert.deepEqual(await runEffect(read, {}, { onStep }), Success('value'));
+    });
+
+    it('should count a run whose settled batch collected a Failure as failed, and tell keep so', async function () {
+        // A settled Parallel's failures reach next as outcomes, so the run succeeds and no Command threw. Its decision
+        // lists the branches that failed, so the flight recorder counts the run as failed.
         /** @type {any[]} */
         const written = [];
         /** @type {any[]} */
@@ -2204,27 +2223,36 @@ describe('pure-effect/flight-recorder', function () {
                 },
                 (/** @type {boolean} */ fine) => (fine ? Success('ok') : Failure('bad row'))
             );
-        const batch = effectPipe(
-            () => Parallel([item(true), item(false)], { settled: true }),
-            (/** @type {any[]} */ outcomes) => Success({ failed: outcomes.filter((o) => o.type === 'Failure').length })
+        const batch = (/** @type {boolean[]} */ rows) =>
+            effectPipe(
+                () => Parallel(rows.map(item), { settled: true }),
+                (/** @type {any[]} */ outcomes) =>
+                    Success({ failed: outcomes.filter((o) => o.type === 'Failure').length })
+            );
+        enableRecording({
+            sink: async (/** @type {any} */ t, /** @type {any} */ kept) => void written.push([t, kept.kind]),
+            sample: { baseline: false }
+        });
+        await runEffect(batch([true, false])('by-default'), {}, { flowName: 'import' });
+        await runEffect(batch([true, true])('all-fine'), {}, { flowName: 'import' });
+        assert.deepEqual(
+            written.map(([t, kind]) => [t.initialInput, kind]),
+            [['by-default', 'failed']],
+            'the batch whose item failed is kept, and the one with none is not'
         );
-        enableRecording({ sink: async (/** @type {any} */ t) => void written.push(t), sample: { baseline: false } });
-        await runEffect(batch('by-default'));
-        assert.equal(written.length, 0, "the default's shares see no Failure and no throw");
+        const decision = written[0][0].trace.find((/** @type {any} */ e) => e.command === 'Parallel');
+        assert.deepEqual(decision.result, { cancelled: false, branches: 2, settled: true, failed: [1] });
         configureEffect();
         enableRecording({
             sink: async (/** @type {any} */ t) => void written.push(t),
-            keep: (result, entries) => {
-                seen.push(entries.map((e) => e.command));
-                return result.type === 'Failure' || /** @type {any} */ (result).value.failed > 0;
-            }
+            keep: (result, run) => (seen.push([run.kind, run.entries.map((e) => e.command)]), false)
         });
-        await runEffect(batch('read-the-result'));
-        assert.deepEqual(
-            written.map((t) => t.initialInput),
-            ['read-the-result']
-        );
-        assert.deepEqual(seen, [['cmdImport', 'cmdImport', 'Parallel']]);
+        await runEffect(batch([false, true])('to-keep'), {}, { flowName: 'import' });
+        await runEffect(batch([true, true])('to-keep'), {}, { flowName: 'import' });
+        assert.deepEqual(seen, [
+            ['failed', ['cmdImport', 'cmdImport', 'Parallel']],
+            ['succeeded', ['cmdImport', 'cmdImport', 'Parallel']]
+        ]);
     });
 
     it('should warn once per flow when it keeps a trace whose flow carried no input', async function () {
@@ -2809,6 +2837,15 @@ describe('pure-effect/flight-recorder', function () {
             assert.doesNotThrow(() => recordingHooks({ sample: { baseline } }));
         }
         refused({ sample: {}, keep: () => true }, /takes sample or keep, not both/);
+        // keep is called with two arguments, so one declaring more, as one written for its older shape does, is refused.
+        refused(
+            {
+                keep: /** @type {any} */ (
+                    (/** @type {any} */ result, /** @type {any} */ entries, /** @type {any} */ flowName) => true
+                )
+            },
+            /^recordingHooks' keep declares 3 parameters, and it is called with two: \(result, run\), and run holds its flowName, kind, entries and undoFailed\.$/
+        );
         // `undefined` is a key left out, so a sample read from configuration can sit beside no keep.
         assert.doesNotThrow(() => recordingHooks({ sample: undefined, keep: () => true }));
         assert.doesNotThrow(() =>
@@ -2823,7 +2860,7 @@ describe('pure-effect/flight-recorder', function () {
         const names = [];
         enableRecording({
             sink: (t) => void written.push(t),
-            keep: (result, entries, flowName) => {
+            keep: (result, { flowName }) => {
                 names.push(flowName);
                 return flowName === 'checkout';
             }
@@ -2882,12 +2919,12 @@ describe('pure-effect/flight-recorder', function () {
             }
         });
 
-        it("should hand keep the run's failed undos as its fourth argument", async function () {
+        it("should hand keep the run's failed undos as run.undoFailed", async function () {
             /** @type {any[]} */
             const seen = [];
             const off = enableRecording({
                 ...quiet,
-                keep: (result, entries, flowName, undoFailed) => (seen.push([flowName, undoFailed]), false)
+                keep: (result, { flowName, undoFailed }) => (seen.push([flowName, undoFailed]), false)
             });
             await runEffect(undoFailsThenSucceeds(), undefined, { flowName: 'attempt' });
             await runEffect(

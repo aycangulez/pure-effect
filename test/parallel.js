@@ -584,6 +584,89 @@ describe('Parallel limit and settled', function () {
     });
 });
 
+describe('Parallel decision failed', function () {
+    beforeEach(() => configureEffect());
+
+    /** The decision each Parallel's op returned, as an onStep hook sees it. */
+    const decisionsOf = async (/** @type {any} */ flow) => {
+        /** @type {any[]} */
+        const decisions = [];
+        const result = await runEffect(
+            flow,
+            {},
+            {
+                onStep: async (op, step) => {
+                    const returned = await op();
+                    if (step.type === 'Parallel') decisions.push(returned);
+                    return returned;
+                }
+            }
+        );
+        return { result, decisions };
+    };
+    const ok = (/** @type {string} */ name) => Command(() => name, { name });
+    const fails = (/** @type {string} */ name) =>
+        Command(
+            () => name,
+            () => Failure(name),
+            { name }
+        );
+    const throws = (/** @type {string} */ name) =>
+        Command(
+            () => {
+                throw new Error(name);
+            },
+            { name }
+        );
+
+    it("should list a settled Parallel's failed branches in array order, a thrown Command's among them", async function () {
+        const { result, decisions } = await decisionsOf(
+            Parallel([fails('a'), ok('b'), throws('c'), ok('d')], { settled: true })
+        );
+        assert.equal(result.type, 'Success');
+        assert.deepEqual(decisions, [{ cancelled: false, branches: 4, settled: true, failed: [0, 2] }]);
+    });
+
+    it('should leave failed out when no branch failed, and from a cancelled Parallel', async function () {
+        const settled = await decisionsOf(Parallel([ok('a'), ok('b')], { settled: true }));
+        assert.deepEqual(settled.decisions, [{ cancelled: false, branches: 2, settled: true }]);
+        const failFast = await decisionsOf(Parallel([ok('a'), fails('b')]));
+        assert.deepEqual(failFast.decisions, [{ cancelled: true, branch: 1, branches: 2, settled: false }]);
+        const stopped = await decisionsOf(
+            Parallel([fails('a'), fails('b')], { settled: true, stopIf: (/** @type {any} */ e) => e === 'b' })
+        );
+        assert.equal(stopped.decisions[0].cancelled, true);
+        assert.equal('failed' in stopped.decisions[0], false);
+    });
+
+    it('should replay a trace whose failed no longer matches, since a replay does not check it', async function () {
+        // failed reports what the branches computed, and a replay proves the Commands, not what the flow computes.
+        const flow = (/** @type {boolean} */ strict) =>
+            effectPipe(() =>
+                Parallel(
+                    [
+                        Command(
+                            () => 0,
+                            (/** @type {number} */ n) => (strict && n === 0 ? Failure('zero') : Success(n)),
+                            { name: 'cmdCount' }
+                        )
+                    ],
+                    { settled: true }
+                )
+            );
+        const { trace } = await recordEffect(flow(true)('in'));
+        assert.deepEqual(trace.trace.find((e) => e.command === 'Parallel')?.result, {
+            cancelled: false,
+            branches: 1,
+            settled: true,
+            failed: [0]
+        });
+        const { result, unreached } = await replayEffect(flow(false)('in'), trace);
+        assert.equal(result.type, 'Success');
+        assert.deepEqual(unreached, []);
+    });
+});
+
 describe('Parallel stopIf', function () {
     beforeEach(() => configureEffect());
 

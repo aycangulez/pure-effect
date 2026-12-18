@@ -1483,8 +1483,9 @@ const cancelledBranch = () =>
  * means an enclosing Parallel did. Timing decides it, so it is recorded as the Parallel's own step for a replay to hand
  * back, and the count and `settled` let a replay see a branch added or removed and the option changed. `threw` says a
  * branch threw, which marked the scope, so a replay stops no generator flow there, as production did not once the
- * throw came.
- * @typedef {{ cancelled: false, branches: number, settled?: boolean }
+ * throw came. `failed` lists, in array order, the branches of a settled Parallel that collected a Failure, so a hook
+ * or the flight recorder sees a batch whose items failed; it is absent when none did, and a replay does not check it.
+ * @typedef {{ cancelled: false, branches: number, settled?: boolean, failed?: number[] }
  *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true }
  * } ParallelDecision
  */
@@ -2390,6 +2391,11 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
               : { cancelled: false, branches, settled: isSettled };
     // A throw from any branch marked the scope, whichever branch cancelled the others first.
     if (thrown !== undefined && decision.cancelled) decision.threw = true;
+    // Only a settled Parallel ends uncancelled with a branch that failed, since any other failure cancels.
+    if (!decision.cancelled) {
+        const failed = results.flatMap((result, i) => (result.type === 'Success' ? [] : [i]));
+        if (failed.length > 0) decision.failed = failed;
+    }
     return { results, decision, thrown };
 };
 
