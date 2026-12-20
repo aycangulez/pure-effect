@@ -69,7 +69,7 @@ export function telemetryHooks(options = {}) {
      * ends in a `finally`, so a thrown Command cannot leak one.
      * @type {RunWrapper}
      */
-    const onRun = (op, flowName) =>
+    const onRun = (op, { flowName }) =>
         tracer.startActiveSpan(flowName || 'Effect Pipeline', async (rootSpan) => {
             rootSpan.setAttribute('effect.flow', flowName || '');
             try {
@@ -104,7 +104,7 @@ export function telemetryHooks(options = {}) {
      * comes from the flow's shape, never from its data.
      * @type {StepRunner}
      */
-    const onStep = (name, type, op, path) =>
+    const onStep = (op, { name, type, path }) =>
         tracer.startActiveSpan(name, async (span) => {
             span.setAttribute('effect.type', type);
             span.setAttribute('effect.path', path);

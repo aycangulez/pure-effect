@@ -233,6 +233,17 @@ describe('README examples', function () {
         // The onUndoFailed example's record and alert; no undo in a later example fails, so neither is called.
         recovery: { record: async () => {} },
         pager: { alert: async () => {} },
+        // The work the recording guide's trimming example fetches: three fields its flow reads, and more it does not.
+        catalog: {
+            getWork: async (/** @type {string} */ key) => ({
+                key,
+                title: 'Dune',
+                authors: [{ key: '/authors/OL79034A' }],
+                description: 'A desert planet. '.repeat(200),
+                covers: [11481354, 8231856],
+                subjects: ['Science fiction', 'Ecology', 'Politics']
+            })
+        },
         sku: 'sku_1',
         summarize: (/** @type {any} */ outcome) => outcome.type,
         sink: () => {},
@@ -700,7 +711,7 @@ describe('Documented sharp edges', function () {
         });
         const flow = () => Parallel([branch(undefined), failing]);
         const recording = recorder();
-        await runEffect(flow(), {}, { onStep: recording.onStep, onUndoStart: recording.onUndoStart });
+        await runEffect(flow(), {}, { onStep: recording.hooks.onStep, onUndoStart: recording.hooks.onUndoStart });
         assert.deepEqual(seen, ['caught']);
         seen.length = 0;
         // The context production ran with, which a bare toTrace() does not hold.
@@ -732,6 +743,35 @@ describe('Documented sharp edges', function () {
         // Deciding on a field the trace keeps makes the same decision both times.
         const byMessage = (/** @type {any} */ error) => error.message === 'down';
         assert.deepEqual((await replayEffect(flow(byMessage), trace)).result, Success('up'));
+    });
+
+    it('should stop a replay at a TimeParadox where the run stopped its batch, when stopIf decides by the class of the error', async function () {
+        // Pinned deliberately: a replay hands `stopIf` the error as the trace holds it, a plain Error, so a stop the run
+        // made no longer holds. The docs say to decide on the error's fields.
+        class Unauthorized extends Error {}
+        const flow = (/** @type {(error: any) => boolean} */ stopIf) =>
+            Parallel(
+                [
+                    Command(function cmdFetchA() {
+                        return Promise.reject(new Unauthorized('expired'));
+                    }),
+                    Command(function cmdFetchB() {
+                        return Promise.resolve('b');
+                    })
+                ],
+                { limit: 1, settled: true, stopIf }
+            );
+        const byClass = (/** @type {any} */ error) => error instanceof Unauthorized;
+        const { result, trace } = await recordEffect(flow(byClass));
+        assert.equal(result.type, 'Failure', 'the run stopped its batch');
+        const replay = await replayEffect(flow(byClass), trace);
+        assert.equal(/** @type {any} */ (errorOf(replay.result)).name, 'TimeParadox');
+        // Deciding on a field the trace keeps makes the same decision both times.
+        const byMessage = (/** @type {any} */ error) => error.message === 'expired';
+        const fields = await recordEffect(flow(byMessage));
+        const replayed = await replayEffect(flow(byMessage), fields.trace);
+        assert.equal(/** @type {any} */ (errorOf(replayed.result)).message, 'expired');
+        assert.equal(replayed.changed, null);
     });
 
     it('should lose an error passing through a body whose finally step a cancellation skips', async function () {

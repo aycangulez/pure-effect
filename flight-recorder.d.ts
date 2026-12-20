@@ -48,19 +48,12 @@ export type RecordingOptions = {
     version?: string | undefined;
     /**
      * - Decides
-     * which runs reach the sink, from the outcome, the trace's entries, the run's name and its failed undos,
+     * which runs reach the sink, from the outcome and the run: its name, kind, trace entries and failed undos,
      * in place of `sample`'s defaults, so it keeps no baseline unless it keeps successful runs itself. Return
      * `true` to keep everything. A run whose own code threw is offered as a Failure carrying the thrown error.
      * Not given with `sample`.
      */
-    keep?:
-        | ((
-              result: SuccessState<any> | FailureState<any>,
-              entries: TraceEntry[],
-              flowName: string,
-              undoFailed: UndoFailure[]
-          ) => boolean)
-        | undefined;
+    keep?: ((result: SuccessState<any> | FailureState<any>, run: RecordedRun) => boolean) | undefined;
     /**
      * - Keeps a share of each kind of run, and a baseline of successful
      * runs, with a cap on how many traces a flow stores in a minute, and other shares for the flows `flows`
@@ -105,9 +98,19 @@ export type KeptRun = {
     baseline: boolean;
 };
 /**
+ * What `keep` is told about a run beside its outcome: its `flowName`, `''` for a run with none, its kind as `sample`
+ * counts it, its trace's entries, and its failed undos, `[]` for none.
+ */
+export type RecordedRun = {
+    flowName: string;
+    kind: RunKind;
+    entries: TraceEntry[];
+    undoFailed: UndoFailure[];
+};
+/**
  * The share of each kind of run to keep, from 0 to 1, a baseline of successful runs, and a cap. Every run is one kind: `undoFailed` if an undo in it failed, else
- * `threw` if a Command in it threw or its own code did, whatever it ended in, else `failed` or `succeeded` by its
- * outcome.
+ * `threw` if a Command in it threw or its own code did, whatever it ended in, else `failed` if it ended in a Failure
+ * or a settled Parallel in it collected one, else `succeeded`.
  */
 export type SampleRates = {
     /**
@@ -119,7 +122,8 @@ export type SampleRates = {
      */
     threw?: number | undefined;
     /**
-     * - The share of runs that ended in a Failure a step returned. 1 by default.
+     * - The share of runs that ended in a Failure a step returned, or in which a
+     * settled Parallel collected one. 1 by default.
      */
     failed?: number | undefined;
     /**

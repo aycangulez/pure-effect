@@ -64,8 +64,17 @@ const assertionError = (message, actual, expected) =>
     Object.assign(new Error(message), { name: 'AssertionError', actual, expected, operator: 'strictEqual' });
 
 /**
+ * Whether a Failure's error is a replay that stopped, rather than the flow's own: `assertReproduced` reads the same
+ * two names.
+ * @param {any} error
+ * @returns {boolean}
+ */
+const isStoppedReplay = (error) => error?.name === 'ReplayError' || error?.name === 'TimeParadox';
+
+/**
  * Checks that a step is of the given type and returns it, typed as that kind of step. Otherwise throws an
- * `AssertionError` naming what it found.
+ * `AssertionError` naming what it found. A Failure that holds a replay that stopped, a `ReplayError` or a
+ * `TimeParadox`, is not the flow's own, so asking for a `Failure` throws for it too.
  * @template {{ type: string }} S
  * @template {S['type']} K
  * @param {S | undefined} step
@@ -75,6 +84,14 @@ const assertionError = (message, actual, expected) =>
 export function assertStep(step, type) {
     if (step?.type !== type) {
         throw assertionError(`Expected a ${type}, got ${describeStep(step)}.`, describeStep(step), type);
+    }
+    // Of the steps a type can match, only a Failure has an error.
+    if (isStoppedReplay(/** @type {any} */ (step).error)) {
+        throw assertionError(
+            `Expected the flow's own Failure, but the replay stopped first: ${describeStep(step).slice('Failure('.length, -1)}`,
+            describeStep(step),
+            type
+        );
     }
     return /** @type {Extract<S, { type: K }>} */ (step);
 }
@@ -157,8 +174,8 @@ export function assertReproduced(replay) {
  * Builds a Resolver for `replayEffect` from a table keyed by Command name. A Command the table does not name gets
  * `undefined`, which ends the replay with a `ReplayError`. A Parallel asks about its decision under the name
  * 'Parallel', which a table leaves out, so its branches run as written. A boundary asks whether it starts an undo under
- * the name 'Undo': outside every Parallel nothing is cancelled, so a table that does not name 'Undo' starts it, and
- * inside one there is no default, since a cancelled branch may have refused it. The table is copied, so a list used
+ * the name 'Undo', and a table that does not name it decides as a live run would: it starts the undo, except in a
+ * branch already cancelled, which refuses it and leaves it to the boundary around it. The table is copied, so a list used
  * up in one test is whole in the next, and an entry of any other shape throws a `TypeError` here rather than
  * surfacing later as a confusing replay.
  * @param {Readonly<Record<string, Answer>>} table
@@ -189,8 +206,7 @@ export function answers(table) {
     const steps = [];
     /** @type {Resolver} */
     const resolve = (step) => {
-        if (step.type === 'UndoStart' && step.branches.length === 0 && !entries.has('Undo'))
-            return { result: 'started' };
+        if (step.type === 'UndoStart' && !entries.has('Undo')) return { result: step.live };
         askedNames.add(step.name);
         if (step.type === 'Command') steps.push({ name: step.name, path: String(step.path) });
         const entry = entries.get(step.name);

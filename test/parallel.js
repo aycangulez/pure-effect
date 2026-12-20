@@ -583,3 +583,262 @@ describe('Parallel limit and settled', function () {
         );
     });
 });
+
+describe('Parallel decision failed', function () {
+    beforeEach(() => configureEffect());
+
+    /** The decision each Parallel's op returned, as an onStep hook sees it. */
+    const decisionsOf = async (/** @type {any} */ flow) => {
+        /** @type {any[]} */
+        const decisions = [];
+        const result = await runEffect(
+            flow,
+            {},
+            {
+                onStep: async (op, step) => {
+                    const returned = await op();
+                    if (step.type === 'Parallel') decisions.push(returned);
+                    return returned;
+                }
+            }
+        );
+        return { result, decisions };
+    };
+    const ok = (/** @type {string} */ name) => Command(() => name, { name });
+    const fails = (/** @type {string} */ name) =>
+        Command(
+            () => name,
+            () => Failure(name),
+            { name }
+        );
+    const throws = (/** @type {string} */ name) =>
+        Command(
+            () => {
+                throw new Error(name);
+            },
+            { name }
+        );
+
+    it("should list a settled Parallel's failed branches in array order, a thrown Command's among them", async function () {
+        const { result, decisions } = await decisionsOf(
+            Parallel([fails('a'), ok('b'), throws('c'), ok('d')], { settled: true })
+        );
+        assert.equal(result.type, 'Success');
+        assert.deepEqual(decisions, [{ cancelled: false, branches: 4, settled: true, failed: [0, 2] }]);
+    });
+
+    it('should leave failed out when no branch failed, and from a cancelled Parallel', async function () {
+        const settled = await decisionsOf(Parallel([ok('a'), ok('b')], { settled: true }));
+        assert.deepEqual(settled.decisions, [{ cancelled: false, branches: 2, settled: true }]);
+        const failFast = await decisionsOf(Parallel([ok('a'), fails('b')]));
+        assert.deepEqual(failFast.decisions, [{ cancelled: true, branch: 1, branches: 2, settled: false }]);
+        const stopped = await decisionsOf(
+            Parallel([fails('a'), fails('b')], { settled: true, stopIf: (/** @type {any} */ e) => e === 'b' })
+        );
+        assert.equal(stopped.decisions[0].cancelled, true);
+        assert.equal('failed' in stopped.decisions[0], false);
+    });
+
+    it('should replay a trace whose failed no longer matches, since a replay does not check it', async function () {
+        // failed reports what the branches computed, and a replay proves the Commands, not what the flow computes.
+        const flow = (/** @type {boolean} */ strict) =>
+            effectPipe(() =>
+                Parallel(
+                    [
+                        Command(
+                            () => 0,
+                            (/** @type {number} */ n) => (strict && n === 0 ? Failure('zero') : Success(n)),
+                            { name: 'cmdCount' }
+                        )
+                    ],
+                    { settled: true }
+                )
+            );
+        const { trace } = await recordEffect(flow(true)('in'));
+        assert.deepEqual(trace.trace.find((e) => e.command === 'Parallel')?.result, {
+            cancelled: false,
+            branches: 1,
+            settled: true,
+            failed: [0]
+        });
+        const { result, unreached } = await replayEffect(flow(false)('in'), trace);
+        assert.equal(result.type, 'Success');
+        assert.deepEqual(unreached, []);
+    });
+});
+
+describe('Parallel stopIf', function () {
+    beforeEach(() => configureEffect());
+
+    /** A branch that fails with `error` after `ms`, as a Command whose `next` returns the Failure. */
+    const failsWith = (/** @type {any} */ error, ms = 0) =>
+        Command(
+            () => new Promise((resolve) => setTimeout(resolve, ms)),
+            () => Failure(error),
+            { name: `cmdFail_${error.code ?? error}` }
+        );
+    /** A branch that succeeds after `ms`, or rejects at once when its signal fires, as fetch does. */
+    const slow = (/** @type {string} */ value, /** @type {number} */ ms, /** @type {string[]} */ log) =>
+        Command(
+            (/** @type {AbortSignal | undefined} */ signal) =>
+                new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => (log.push(value), resolve(value)), ms);
+                    signal?.addEventListener('abort', () => (clearTimeout(timer), reject(new Error('aborted'))), {
+                        once: true
+                    });
+                }),
+            undefined,
+            { name: `cmdSlow_${value}` }
+        );
+    const fatal = (/** @type {any} */ error) => error?.code === 'auth_expired';
+
+    it('should stop a settled batch on a failure stopIf accepts, as a batch that is not settled stops', async function () {
+        /** @type {string[]} */
+        const log = [];
+        let nextCalled = false;
+        const flow = Parallel(
+            [failsWith({ code: 'not_found' }), failsWith({ code: 'auth_expired' }, 5), slow('c', 200, log)],
+            () => ((nextCalled = true), Success('summary')),
+            { settled: true, stopIf: fatal }
+        );
+        const result = await runEffect(flow);
+        assert.deepEqual(result, Failure({ code: 'auth_expired' }));
+        assert.equal(nextCalled, false, 'a stopped batch skips next');
+        assert.deepEqual(log, [], 'the branch still running was cancelled');
+    });
+
+    it('should collect a failure stopIf refuses, asking it with the error and the branch index', async function () {
+        /** @type {[any, number][]} */
+        const asked = [];
+        const flow = Parallel([Success('a'), failsWith({ code: 'not_found' }), Success('c')], {
+            settled: true,
+            stopIf: (error, index) => (asked.push([error, index]), fatal(error))
+        });
+        const result = await runEffect(flow);
+        assert.deepEqual(
+            /** @type {any} */ (result).value.map((/** @type {any} */ o) => o.type),
+            ['Success', 'Failure', 'Success']
+        );
+        assert.deepEqual(asked, [[{ code: 'not_found' }, 1]], 'stopIf is asked only about failures');
+    });
+
+    it('should hand stopIf what a Command threw', async function () {
+        /** @type {any[]} */
+        const asked = [];
+        const flow = Parallel(
+            [
+                Command(function cmdThrows() {
+                    throw Object.assign(new Error('Unauthorized'), { status: 401 });
+                })
+            ],
+            { settled: true, stopIf: (/** @type {any} */ error) => (asked.push(error), error.status === 401) }
+        );
+        const result = await runEffect(flow);
+        assert.equal(result.type, 'Failure');
+        assert.equal(/** @type {any} */ (result).error.message, 'Unauthorized');
+        assert.equal(asked.length, 1);
+        assert.equal(asked[0].status, 401);
+    });
+
+    it('should not ask stopIf about a branch that failed after the batch stopped', async function () {
+        /** @type {number[]} */
+        const asked = [];
+        /** @type {string[]} */
+        const log = [];
+        const flow = Parallel([failsWith({ code: 'auth_expired' }), slow('b', 200, log)], {
+            settled: true,
+            stopIf: (error, index) => (asked.push(index), fatal(error))
+        });
+        assert.deepEqual(await runEffect(flow), Failure({ code: 'auth_expired' }));
+        assert.deepEqual(asked, [0]);
+    });
+
+    it('should let an enclosing Retry try a stopped batch again when the stopping failure is an I/O fault', async function () {
+        let calls = 0;
+        const flow = Retry(
+            Parallel(
+                [
+                    Command(function cmdFlaky() {
+                        calls++;
+                        if (calls === 1) throw Object.assign(new Error('Unauthorized'), { status: 401 });
+                        return 'ok';
+                    })
+                ],
+                { settled: true, stopIf: (/** @type {any} */ error) => error.status === 401 }
+            ),
+            { retries: 1, delay: 0 }
+        );
+        const result = await runEffect(flow);
+        assert.equal(calls, 2);
+        assert.equal(result.type, 'Success');
+    });
+
+    it('should reject the run when stopIf throws, cancelling the others and waiting for every branch to settle', async function () {
+        let finished = false;
+        // Ignores its signal, so the Parallel has to wait for it.
+        const unstoppable = Command(
+            () => new Promise((resolve) => setTimeout(() => resolve((finished = true)), 10)),
+            undefined,
+            { name: 'cmdUnstoppable' }
+        );
+        /** @type {string[]} */
+        const log = [];
+        const flow = Parallel([failsWith('missing'), unstoppable, slow('c', 200, log)], {
+            settled: true,
+            stopIf: () => {
+                throw new Error('stopIf bug');
+            }
+        });
+        await assert.rejects(() => runEffect(flow), /stopIf bug/);
+        assert.equal(finished, true);
+        assert.deepEqual(log, [], 'a throw from stopIf cancels the others, as a throw in a branch does');
+    });
+
+    it('should reject the run when stopIf answers anything but true or false', async function () {
+        const flow = Parallel([failsWith('missing')], {
+            settled: true,
+            stopIf: /** @type {any} */ (() => 'yes')
+        });
+        await assert.rejects(() => runEffect(flow), {
+            name: 'EffectTypeError',
+            message:
+                /Parallel's stopIf must return true or false for branch 0's failure, and it returned the string "yes"/
+        });
+    });
+
+    it('should refuse stopIf without settled: true, and one that is not a function, as the Parallel is built', function () {
+        for (const options of [{ stopIf: fatal }, { settled: false, stopIf: fatal }]) {
+            assert.throws(() => Parallel([Success(1)], /** @type {any} */ (options)), {
+                name: 'EffectTypeError',
+                message: /Parallel's stopIf needs settled: true/
+            });
+        }
+        assert.throws(() => Parallel([Success(1)], { settled: true, stopIf: /** @type {any} */ (true) }), {
+            name: 'EffectTypeError',
+            message: /Parallel 'stopIf' must be a function that returns whether a failure stops the batch, received/
+        });
+        assert.doesNotThrow(() => Parallel([Success(1)], { settled: true, stopIf: undefined }));
+    });
+
+    it('should record which branch stopped the batch, and replay it with no I/O', async function () {
+        let calls = 0;
+        const counted = (/** @type {string} */ name, /** @type {any} */ error = undefined) =>
+            Command(() => (calls++, name), error === undefined ? undefined : () => Failure(error), { name });
+        const flow = () =>
+            Parallel([counted('cmdA', 'missing'), counted('cmdB', { code: 'auth_expired' }), counted('cmdC')], {
+                limit: 1,
+                settled: true,
+                stopIf: fatal
+            });
+        const { result, trace } = await recordEffect(flow());
+        assert.deepEqual(result, Failure({ code: 'auth_expired' }));
+        const decision = trace.trace.find((entry) => entry.command === 'Parallel');
+        assert.deepEqual(decision?.result, { cancelled: true, branch: 1, branches: 3, settled: true });
+        const during = calls;
+        const replay = await replayEffect(flow(), trace);
+        assert.equal(calls, during, 'a replay executes no Command');
+        assert.deepEqual(replay.result, result);
+        assert.deepEqual(replay.unreached, []);
+        assert.equal(replay.changed, null);
+    });
+});

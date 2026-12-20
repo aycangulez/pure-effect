@@ -223,7 +223,7 @@ Exact rules: [how errors come back](../REFERENCE.md#how-errors-come-back).
 
 ## Replaying from your own storage
 
-`replayEffect` also accepts a resolver function instead of a trace, so you can replay from OpenTelemetry spans, a log pipeline, or a database table, not only from the JSON that `recorder` produces. Whatever you store needs each step's `path`, which `onStep` receives, and its result. The telemetry example puts the path on each span as `effect.path`, but not the result, since it keeps values off spans. So spans you replay from need the result added, stored here as `output`. Pass it through your `redact` first, since a tracing backend keeps what it receives:
+`replayEffect` also accepts a resolver function instead of a trace, so you can replay from OpenTelemetry spans, a log pipeline, or a database table, not only from the JSON that `recorder` produces. Whatever you store needs each step's path, which `onStep` receives as `step.path`, and its result. The telemetry example puts the path on each span as `effect.path`, but not the result, since it keeps values off spans. So spans you replay from need the result added, stored here as `output`. Pass it through your `redact` first, since a tracing backend keeps what it receives:
 
 ```js
 // A resolver answers one question: what did production get back for this step? Look the step up by its path, its
@@ -233,4 +233,4 @@ const resolve = (step) => (outputs.has(step.path) ? { result: outputs.get(step.p
 await replayEffect(checkoutFlow(input), resolve);
 ```
 
-A flow that uses `Undo` also asks the resolver whether each undo started, since that depends on timing in a cancelled branch. The step is named `'Undo'`, its `type` is `'UndoStart'`, and the answer is `{ result: 'started' }` or `{ result: 'refused' }`. A span shows none of these, since a decision is not a step `onStep` sees, so keep each one from an `onUndoStart` listener, which gets `{ path, started }` as the run decides. A resolver that answers `undefined` for a decision stops the replay with a `ReplayError` wherever a live run would have started the undo. Exact rules: [`replayEffect`](../REFERENCE.md#replayeffecteffect-traceorresolver-options).
+A flow that uses `Undo` also asks the resolver whether each undo started, since that depends on timing in a cancelled branch. The step is named `'Undo'`, its `type` is `'UndoStart'`, and the answer is `{ result: 'started' }` or `{ result: 'refused' }`. A span shows none of these, since a decision is not a step `onStep` sees, so keep each one from an `onUndoStart` listener, which gets `{ path, started }` as the run decides. The step's `live` says what a live run would decide there, which `answers` gives back when its table does not name `'Undo'`. A resolver that answers `undefined` for a decision stops the replay with a `ReplayError` wherever a live run would have started the undo. Exact rules: [`replayEffect`](../REFERENCE.md#replayeffecteffect-traceorresolver-options).

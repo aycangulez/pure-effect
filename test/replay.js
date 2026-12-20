@@ -122,7 +122,11 @@ describe('Replay', function () {
         assert.deepEqual(withContext.result, Success({ plan: 'pro', requestId: 'r1' }));
 
         const rec = recorder();
-        await runEffect(flow('in'), { requestId: 'r1' }, { onStep: rec.onStep, onUndoStart: rec.onUndoStart });
+        await runEffect(
+            flow('in'),
+            { requestId: 'r1' },
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
+        );
         const { result: fromTrace } = await replayEffect(flow('in'), rec.toTrace({ initialInput: 'in' }));
         assert.match(
             /** @type {any} */ (errorOf(fromTrace)).message,
@@ -1088,7 +1092,7 @@ describe('Replay', function () {
                 );
             const { trace } = await recordEffect(flow(true)('in'));
             const decision = trace.trace.find((e) => e.command === 'Parallel');
-            assert.deepEqual(decision?.result, { cancelled: false, branches: 2, settled: true });
+            assert.deepEqual(decision?.result, { cancelled: false, branches: 2, settled: true, failed: [1] });
             for (const [recorded, replayed] of [
                 [true, false],
                 [false, true]
@@ -1109,6 +1113,56 @@ describe('Replay', function () {
                     )
                 );
             }
+        });
+
+        describe('a settled Parallel whose stopIf changed', function () {
+            const failing = (/** @type {string} */ name, /** @type {string} */ code) =>
+                Command(
+                    () => name,
+                    () => Failure({ code }),
+                    { name }
+                );
+            const stopsOn = (/** @type {string[]} */ codes) => (/** @type {any} */ error) => codes.includes(error.code);
+            const flow = (/** @type {((error: any) => boolean) | undefined} */ stopIf) =>
+                flowOf(() =>
+                    Parallel([failing('cmdA', 'not_found'), failing('cmdB', 'auth_expired')], {
+                        limit: 1,
+                        settled: true,
+                        // Either form, so the overloads cannot pick one.
+                        stopIf: /** @type {any} */ (stopIf)
+                    })
+                );
+
+            it('should raise a TimeParadox when stopIf no longer stops on the branch that stopped the batch', async function () {
+                // Handed back as recorded, the stop would replay as the run's Failure, and a replay that matched
+                // the outcome would hide a flow that now carries on.
+                const { trace } = await recordEffect(flow(stopsOn(['auth_expired']))('in'));
+                for (const stopIf of [stopsOn([]), undefined]) {
+                    const { result } = await replayEffect(flow(stopIf)('in'), trace);
+                    assert.deepEqual(paradox(result), { name: 'TimeParadox', path: '0p', expected: 1, actual: null });
+                    assert.match(
+                        /** @type {any} */ (errorOf(result)).message,
+                        /Time paradox at path '0p': the recorded run was stopped by branch 1, whose failure this Parallel's stopIf no longer stops on\.$/
+                    );
+                }
+            });
+
+            it('should raise a TimeParadox when stopIf now stops on a failure the run collected', async function () {
+                const { trace } = await recordEffect(flow(stopsOn([]))('in'));
+                const { result } = await replayEffect(flow(stopsOn(['not_found']))('in'), trace);
+                assert.deepEqual(paradox(result), { name: 'TimeParadox', path: '0p', expected: null, actual: 0 });
+                assert.match(
+                    /** @type {any} */ (errorOf(result)).message,
+                    /Time paradox at path '0p': the recorded run collected every failure, and this Parallel's stopIf now stops on branch 0's\.$/
+                );
+            });
+
+            it('should replay a stop that still holds', async function () {
+                const { result, trace } = await recordEffect(flow(stopsOn(['auth_expired']))('in'));
+                const replay = await replayEffect(flow(stopsOn(['auth_expired', 'other']))('in'), trace);
+                assert.deepEqual(replay.result, result);
+                assert.equal(replay.changed, null);
+            });
         });
 
         it('should not judge a decision recorded without settled by it', async function () {
@@ -1977,8 +2031,8 @@ describe('Replay', function () {
         /** @type {string[]} */
         const named = [];
         configureEffect({
-            onRun: async (op, flowName) => {
-                named.push(flowName);
+            onRun: async (op, run) => {
+                named.push(run.flowName);
                 return await op();
             }
         });
@@ -2579,9 +2633,9 @@ describe('Replaying a cancelled Parallel', function () {
         /** @type {string[]} */
         const ran = [];
         configureEffect({
-            onStep: async (name, type, op, path) => {
+            onStep: async (op, step) => {
                 const result = await op();
-                if (type === 'Parallel') ran.push(/** @type {string} */ (path));
+                if (step.type === 'Parallel') ran.push(step.path);
                 return result;
             }
         });
@@ -2655,7 +2709,7 @@ describe('Replaying a cancelled Parallel', function () {
 
     it('should reject when a hook returns without calling op for a Parallel', async function () {
         configureEffect({
-            onStep: async (name, type, op) => (type === 'Parallel' ? 'skipped' : op())
+            onStep: async (op, step) => (step.type === 'Parallel' ? 'skipped' : op())
         });
         await assert.rejects(
             runEffect(Parallel([Success(1)])),
@@ -2666,8 +2720,8 @@ describe('Replaying a cancelled Parallel', function () {
     it('should reject when a hook swallows what op threw for a Parallel, rather than continue with no results', async function () {
         // A decision naming a branch the Parallel does not have makes `op` throw a TimeParadox.
         /** @type {import('../index.js').StepRunner} */
-        const swallowing = async (name, type, op) => {
-            if (type !== 'Parallel') return op();
+        const swallowing = async (op, step) => {
+            if (step.type !== 'Parallel') return op();
             try {
                 return await op({ cancelled: true, branch: 5 });
             } catch {
@@ -2750,7 +2804,7 @@ describe('Replaying a cancelled Parallel', function () {
         /** @type {any} */
         let crash;
         await assert.rejects(
-            runEffect(flow(), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart }),
+            runEffect(flow(), {}, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }),
             (e) => ((crash = e), true)
         );
         return { crash, trace: rec.toTrace() };
@@ -3126,7 +3180,7 @@ describe('The steps a Resolver is asked about', function () {
         assert.deepEqual(asked, [
             { index: 0, name: 'cmdA', type: 'Command', path: '0d/0', branches: [] },
             { index: 1, name: 'cmdB', type: 'Command', path: '1', branches: [] },
-            { index: 2, name: 'Undo', type: 'UndoStart', path: '0s0', branches: [] },
+            { index: 2, name: 'Undo', type: 'UndoStart', path: '0s0', branches: [], live: 'started' },
             { index: 2, name: 'cmdUndoA', type: 'Command', path: '0u/0', branches: [] }
         ]);
         assert.deepEqual(resolved, ['0d/0', '1', '0u/0'], 'onResolved sees Commands only');

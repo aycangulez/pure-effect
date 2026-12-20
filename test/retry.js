@@ -787,7 +787,7 @@ describe('Retry options and the removed global retry', function () {
         assert.throws(() =>
             configureEffect(
                 /** @type {any} */ ({
-                    onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => {
+                    onStep: async (/** @type {any} */ op) => {
                         calls++;
                         return op();
                     },

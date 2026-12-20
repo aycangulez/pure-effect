@@ -45,6 +45,7 @@ import type {
     StepInfo,
     CommandMeta,
     RunWrapper,
+    RunInfo,
     CommandInterceptor,
     TraceEntry,
     TraceLog,
@@ -740,6 +741,42 @@ if (settledBatchResult.type === 'Failure') {
     expectType<'all_failed' | Error>(settledBatchResult.error);
 }
 
+// stopIf gets any branch's error, or what a Command threw, and a failure it stops on escapes, so the branches' errors
+// come back into the Parallel's error, with or without a next
+const stoppable = Parallel([failsA, failsB], {
+    settled: true,
+    stopIf: (error, index) => {
+        expectType<'a' | 'b' | Error>(error);
+        expectType<number>(index);
+        return error === 'b';
+    }
+});
+expectType<
+    ParallelState<
+        [number, string],
+        ParallelOutcomes<[typeof failsA, typeof failsB]>,
+        'a' | 'b',
+        unknown,
+        ParallelOutcomes<[typeof failsA, typeof failsB]>,
+        'a' | 'b'
+    >
+>(stoppable);
+const stoppableNext = Parallel([failsA, failsB], () => Failure('all_failed' as const), {
+    limit: 1,
+    settled: true,
+    stopIf: (error) => error === 'b'
+});
+const stoppableResult = await runEffect(stoppableNext);
+if (stoppableResult.type === 'Failure') {
+    expectType<'a' | 'b' | 'all_failed' | Error>(stoppableResult.error);
+}
+// @ts-expect-error stopIf needs settled: true, since without it every failure stops the batch
+Parallel([failsA], { stopIf: () => true });
+// @ts-expect-error the same with settled: false
+Parallel([failsA], (values) => Success(values), { settled: false, stopIf: () => true });
+// @ts-expect-error stopIf returns a boolean
+Parallel([failsA], { settled: true, stopIf: () => 'yes' });
+
 // Branches built with map, as the README writes a loop, keep their error, and so does a pipeline holding one
 const chargeOne = (id: number) =>
     Command(
@@ -900,9 +937,9 @@ expectType<ParallelState<[string, number], [string, number], RetryExhaustedError
 
 // accepts full configuration
 configureEffect({
-    onStep: async (_name, _type, op) => op(),
-    onRun: async (op, _flowName) => op(),
-    onBeforeCommand: async (_cmd, _ctx) => {}
+    onStep: async (op, _step) => op(),
+    onRun: async (op, _run) => op(),
+    onBeforeCommand: async (_cmd, _step) => {}
 });
 
 // accepts partial configuration
@@ -924,52 +961,62 @@ runEffect(flow({ email: 'a@b.com', password: 'secret123' }), {}, { inherit: 'all
 configureEffect({ inherit: true });
 
 // hook types are correctly shaped
-const myStep: StepRunner = async (name, type, op) => {
-    expectType<string>(name);
-    expectType<'Command' | 'Parallel'>(type);
+const myStep: StepRunner = async (op, step) => {
+    expectType<string>(step.name);
+    expectType<'Command' | 'Parallel'>(step.type);
     return op();
 };
 // A hook that declares the step's type a plain string still fits, as one written before it was narrowed does
-const wideStep: StepRunner = async (name: string, type: string, op) => op();
+const wideStep: StepRunner = async (op, step: { name: string; type: string }) => op();
+// @ts-expect-error a hook written for the positional arguments, name first, no longer fits
+const positionalStep: StepRunner = async (name: string, type: string, op: () => Promise<unknown>) => op();
 
-const myRun: RunWrapper = async (op, flowName, initialInput, context) => {
-    expectType<string>(flowName);
-    expectType<unknown>(initialInput);
-    expectType<any>(context);
+const myRun: RunWrapper = async (op, run) => {
+    expectType<RunInfo>(run);
+    expectType<string>(run.flowName);
+    expectType<unknown>(run.initialInput);
+    expectType<any>(run.context);
     return op();
 };
 
-const myInterceptor: CommandInterceptor = async (cmd, _ctx) => {
+const myInterceptor: CommandInterceptor = async (cmd, _step) => {
     expectType<CommandState<unknown, unknown>>(cmd);
 };
 
-// the runtime always passes a path and a flow name, so a hook may declare them as present
-const pathStep: StepRunner = async (name, type, op, path: string) => op();
-const namedRun: RunWrapper = async (op, flowName: string) => op();
-// an interceptor reads whether the step is part of an undo from its third argument
-const undoAware: CommandInterceptor = (cmd, ctx, step) => {
-    const u: true | undefined = step?.undo;
+// the runtime always passes a path, so a hook reads it without a check
+const pathStep: StepRunner = async (op, step) => {
+    const path: string = step.path;
+    return op();
+};
+// an interceptor reads whether the step is part of an undo from its step
+const undoAware: CommandInterceptor = (cmd, step) => {
+    const u: true | undefined = step.undo;
 };
 // a guard that throws to abort needs no async
-const syncGuard: CommandInterceptor = (cmd, ctx) => {
-    if (!ctx) throw new Error('no context');
+const syncGuard: CommandInterceptor = (cmd, step) => {
+    if (!step.context) throw new Error('no context');
 };
 // @ts-expect-error a wrapper has to pass path on, or its trace cannot replay a Parallel
-const forgetsPath: StepRunner = async (name, type, op) => myStep(name, type, op);
+const forgetsPath: StepRunner = async (op, { path, ...rest }) => myStep(op, rest);
 // the runtime always passes what it knows of the step, so a hook reads it without a check
-const infoStep: StepRunner = async (name, type, op, path, step) => {
+const infoStep: StepRunner = async (op, step) => {
     expectType<StepInfo>(step);
+    expectType<string>(step.name);
+    expectType<'Command' | 'Parallel'>(step.type);
+    expectType<string>(step.path);
     expectType<readonly number[]>(step.attempts);
     expectType<readonly number[]>(step.branches);
     expectType<CommandMeta | undefined>(step.meta);
-    return myStep(name, type, op, path, step);
+    // the context is any, as onRun and onBeforeCommand get it, since hooks are installed for every flow
+    const requestId: string = step.context.requestId;
+    return myStep(op, step);
 };
-// @ts-expect-error a wrapper has to pass step on, or the hook inside it reads attempts off undefined
-const forgetsStep: StepRunner = async (name, type, op, path) => myStep(name, type, op, path);
-// @ts-expect-error a wrapper has to pass the input on, or a recorder inside it stores none
-const forgetsInput: RunWrapper = async (op, flowName, initialInput, context) => myRun(op, flowName);
+// @ts-expect-error a wrapper has to pass step on, or the hook inside it reads its name off undefined
+const forgetsStep: StepRunner = async (op, step) => myStep(op);
+// @ts-expect-error a wrapper has to pass run on, or a recorder inside it stores no input
+const forgetsRun: RunWrapper = async (op, run) => myRun(op);
 // @ts-expect-error a wrapper has to pass the context on, or a recorder inside it stores none
-const forgetsContext: RunWrapper = async (op, flowName, initialInput) => myRun(op, flowName, initialInput);
+const forgetsContext: RunWrapper = async (op, { context, ...rest }) => myRun(op, rest);
 
 // EffectConfiguration is a usable type
 const config: EffectConfiguration = { onStep: myStep, onRun: myRun, onBeforeCommand: myInterceptor };
@@ -1016,16 +1063,18 @@ replayEffect(readRow, traceLog, { onUnreached: () => {} });
 
 // --- recorder / recordEffect / timeTravel ---
 
-// recorder returns an onStep hook, the live entries, and a trace packager
+// recorder returns its hooks, the live entries, and a trace packager
 const rec = recorder({ redact: (value, name, kind) => value, maxEntries: 100, stack: true });
-expectType<StepRunner>(rec.onStep);
+expectType<StepRunner>(rec.hooks.onStep);
+// @ts-expect-error the hooks are installed together, so the recorder holds them only under hooks
+rec.onStep;
 expectType<TraceEntry[]>(rec.entries);
 expectType<TraceLog>(rec.toTrace());
 // toTrace keeps the types of the input and context it is given
 const packaged = rec.toTrace({ initialInput: 1, flowName: 'f', context: { tenant: 't' }, version: 'v' });
 expectType<TraceLog<number, { tenant: string }>>(packaged);
 const typedHead: TraceLog<{ id: string }> = rec.toTrace({ initialInput: { id: 'a' } });
-expectAssignable<EffectConfiguration>({ onStep: rec.onStep });
+expectAssignable<EffectConfiguration>({ onStep: rec.hooks.onStep });
 // hooks installs every hook a recorder has, alone or beside a run's name
 expectAssignable<EffectConfiguration>(rec.hooks);
 expectAssignable<CallConfiguration>({ ...rec.hooks, flowName: 'f' });
@@ -1108,6 +1157,9 @@ const resolver: Resolver = (step) => {
     expectType<'Command' | 'Parallel' | 'UndoStart'>(step.type);
     expectType<string>(step.path);
     expectType<readonly number[]>(step.branches);
+    // an undo's start carries what a live run would decide, so a Resolver can answer with it
+    if (step.type === 'UndoStart') return { result: step.live };
+    expectType<'started' | 'refused' | undefined>(step.live);
     return step.index === 0 ? { result: 1 } : undefined;
 };
 expectAssignable<ReplayOutcome>({ error: new Error('x') });
@@ -1151,7 +1203,7 @@ const unnamedBranch: ParallelDecision = { cancelled: true };
 const decisionResolver: Resolver = (step) =>
     step.type === 'Parallel' ? { result: { cancelled: true, branch: 0 } } : undefined;
 // op takes an argument only when a replay passes it the recorded decision
-const passesDecision: StepRunner = async (name, type, op) => (type === 'Parallel' ? op({ cancelled: false }) : op());
+const passesDecision: StepRunner = async (op, step) => (step.type === 'Parallel' ? op({ cancelled: false }) : op());
 
 // timeTravel returns what replayEffect returns for a trace, and takes the trace's own type
 expectType<Promise<Replay<SavedUser, ValidationError | DbError>>>(
@@ -1407,12 +1459,15 @@ runEffect(finalReadingTenant);
 Final(holdSeatCmd, () => releaseSeatCmd);
 
 // onBeforeCommand is called with the step, so a kill switch reads step.undo without a check.
-const killSwitch: CommandInterceptor = (command, context, step) => {
+const killSwitch: CommandInterceptor = (command, step) => {
     if (command.meta?.payment && !step.undo) throw new Error('payments are off');
 };
-killSwitch(releaseSeatCmd, {}, { attempts: [], branches: [], meta: undefined });
+const releaseStep = { name: 'cmdRelease', type: 'Command', path: '0' } as const;
+killSwitch(releaseSeatCmd, { ...releaseStep, attempts: [], branches: [], meta: undefined, context: { tenant: 't' } });
+// @ts-expect-error a test that builds the step itself names it and gives its type and path, as the runtime does
+killSwitch(releaseSeatCmd, { attempts: [], branches: [], meta: undefined, context: {} });
 // @ts-expect-error code that calls a hook itself passes step on, or a veto would stop every undo
-killSwitch(releaseSeatCmd, {});
+killSwitch(releaseSeatCmd);
 
 // onUndoFailed is typed from its failure, and undefined is accepted under exactOptionalPropertyTypes.
 configureEffect({
@@ -1430,7 +1485,7 @@ configureEffect({ onUndoFailed: undefined });
 
 // A failed undo is kept in the trace as data
 expectType<string | undefined>(rec.toTrace().undoFailed?.[0]?.name);
-expectType<UndoFailureListener>(rec.onUndoFailed);
+expectType<UndoFailureListener>(rec.hooks.onUndoFailed);
 
 // onUndoStart hears each decision as a path and whether the undo started, and undefined is accepted under
 // exactOptionalPropertyTypes.
@@ -1453,7 +1508,7 @@ expectType<string[]>(answers({ a: { result: 1 } }).names());
 
 // The flight recorder hands its sink why it kept each trace, and a sink written for one argument still fits.
 import { enableRecording } from '../flight-recorder.js';
-import type { KeptRun, RecordingOptions } from '../flight-recorder.js';
+import type { KeptRun, RecordedRun, RecordingOptions } from '../flight-recorder.js';
 enableRecording({
     sink: (trace, kept) => {
         expectType<KeptRun>(kept);
@@ -1464,5 +1519,20 @@ enableRecording({
     sample: { baseline: 10, flows: { report: { baseline: Infinity }, search: { baseline: false } } }
 });
 expectAssignable<RecordingOptions>({ sink: (trace: TraceLog) => void trace });
+// keep gets the outcome and the run, whose kind is the one sample counts
+enableRecording({
+    keep: (result, run) => {
+        expectType<RecordedRun>(run);
+        expectType<'undoFailed' | 'threw' | 'failed' | 'succeeded'>(run.kind);
+        expectType<string>(run.flowName);
+        expectType<TraceEntry[]>(run.entries);
+        return result.type === 'Failure' || run.kind !== 'succeeded';
+    }
+});
+// @ts-expect-error keep takes the outcome and the run, so a third parameter has nothing to receive
+enableRecording({ keep: (result, entries, flowName: string) => true });
+// a settled Parallel's decision lists the branches that collected a Failure
+const settledDecision: ParallelDecision = { cancelled: false, branches: 3, settled: true, failed: [0, 2] };
+expectType<readonly number[] | undefined>(settledDecision.cancelled === false ? settledDecision.failed : undefined);
 // @ts-expect-error: a baseline is minutes, Infinity or false, never true
 enableRecording({ sample: { baseline: true } });

@@ -934,7 +934,7 @@ describe('effectGen: stopping', function () {
         );
         const flow = () => Parallel([sibling(undefined), bug]);
         const recording = recorder();
-        await assert.rejects(runEffect(flow(), {}, { onStep: recording.onStep }), /^Error: the real bug$/);
+        await assert.rejects(runEffect(flow(), {}, { onStep: recording.hooks.onStep }), /^Error: the real bug$/);
         assert.deepEqual(seen, []);
         const trace = JSON.parse(JSON.stringify(recording.toTrace()));
         await assert.rejects(replayEffect(flow(), trace), /^Error: the real bug$/);
@@ -971,7 +971,7 @@ describe('effectGen: stopping', function () {
         });
         const flow = () => Parallel([swallowing(undefined), declined, bug]);
         const recording = recorder();
-        await assert.rejects(runEffect(flow(), {}, { onStep: recording.onStep }), /^Error: the real bug$/);
+        await assert.rejects(runEffect(flow(), {}, { onStep: recording.hooks.onStep }), /^Error: the real bug$/);
         const trace = JSON.parse(JSON.stringify(recording.toTrace()));
         await assert.rejects(replayEffect(flow(), trace), /^Error: the real bug$/);
         assert.deepEqual(seen, []);
@@ -1003,7 +1003,7 @@ describe('effectGen: stopping', function () {
         });
         const flow = () => Parallel([branch(undefined), failing]);
         const recording = recorder();
-        const production = await runEffect(flow(), {}, { onStep: recording.onStep });
+        const production = await runEffect(flow(), {}, { onStep: recording.hooks.onStep });
         assert.equal(production.type, 'Failure');
         assert.deepEqual([...seen].sort(), ['leaf x finally', 'leaf y finally']);
         seen = [];
@@ -1218,8 +1218,8 @@ describe('effectGen: the same as a pipeline', function () {
                 flow(input),
                 {},
                 {
-                    onStep: async (name, type, op, path) => {
-                        steps[i].push(`${type} ${name} ${path}`);
+                    onStep: async (op, step) => {
+                        steps[i].push(`${step.type} ${step.name} ${step.path}`);
                         return op();
                     }
                 }
@@ -1260,8 +1260,8 @@ describe('effectGen: the same as a pipeline', function () {
             registerUserGen(input),
             {},
             {
-                onRun: async (op, _flowName, given) => {
-                    initialInput = given;
+                onRun: async (op, run) => {
+                    initialInput = run.initialInput;
                     return op();
                 }
             }

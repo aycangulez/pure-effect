@@ -3,7 +3,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { configureEffect, recorder, Failure } from './index.js';
 
-/** @import { EffectConfiguration, RunWrapper, StepRunner, TraceEntry, TraceLog, SuccessState, FailureState, RecorderOptions, UndoFailureListener, UndoStartListener } from "./index.js" */
+/** @import { EffectConfiguration, RunWrapper, StepRunner, TraceEntry, TraceLog, SuccessState, FailureState, RecorderOptions, UndoFailureListener, UndoStartListener, ParallelDecision } from "./index.js" */
 
 /**
  * The flight recorder: records every run of an application without touching any call site, one trace per run, and
@@ -25,8 +25,8 @@ import { configureEffect, recorder, Failure } from './index.js';
  *           replay can say whether it ends the same way. On by default; `false` leaves it out.
  * @property {string | undefined} [version] - Commit or build id, attached to each trace, so `timeTravel` can warn
  *           when it replays a trace against another build.
- * @property {((result: SuccessState<any> | FailureState<any>, entries: TraceEntry[], flowName: string, undoFailed: UndoFailure[]) => boolean) | undefined} [keep] - Decides
- *           which runs reach the sink, from the outcome, the trace's entries, the run's name and its failed undos,
+ * @property {((result: SuccessState<any> | FailureState<any>, run: RecordedRun) => boolean) | undefined} [keep] - Decides
+ *           which runs reach the sink, from the outcome and the run: its name, kind, trace entries and failed undos,
  *           in place of `sample`'s defaults, so it keeps no baseline unless it keeps successful runs itself. Return
  *           `true` to keep everything. A run whose own code threw is offered as a Failure carrying the thrown error.
  *           Not given with `sample`.
@@ -58,13 +58,20 @@ import { configureEffect, recorder, Failure } from './index.js';
  */
 
 /**
+ * What `keep` is told about a run beside its outcome: its `flowName`, `''` for a run with none, its kind as `sample`
+ * counts it, its trace's entries, and its failed undos, `[]` for none.
+ * @typedef {{ flowName: string, kind: RunKind, entries: TraceEntry[], undoFailed: UndoFailure[] }} RecordedRun
+ */
+
+/**
  * The share of each kind of run to keep, from 0 to 1, a baseline of successful runs, and a cap. Every run is one kind: `undoFailed` if an undo in it failed, else
- * `threw` if a Command in it threw or its own code did, whatever it ended in, else `failed` or `succeeded` by its
- * outcome.
+ * `threw` if a Command in it threw or its own code did, whatever it ended in, else `failed` if it ended in a Failure
+ * or a settled Parallel in it collected one, else `succeeded`.
  * @typedef {Object} SampleRates
  * @property {number | undefined} [undoFailed] - The share of runs in which an undo failed. 1 by default.
  * @property {number | undefined} [threw] - The share of runs in which something threw. 1 by default.
- * @property {number | undefined} [failed] - The share of runs that ended in a Failure a step returned. 1 by default.
+ * @property {number | undefined} [failed] - The share of runs that ended in a Failure a step returned, or in which a
+ *           settled Parallel collected one. 1 by default.
  * @property {number | undefined} [succeeded] - The share of runs that succeeded. 0 by default.
  * @property {number | undefined} [perMinute] - The most traces one flow stores in a minute, of every kind together.
  *           No cap by default.
@@ -217,6 +224,14 @@ export function recordingHooks(options = {}) {
         onUndoFailed,
         onWarning = (message) => console.warn(message)
     } = options;
+    // `keep` is called with two arguments, so a third parameter, as one written for its older shape declares, would
+    // always be undefined.
+    if (typeof keep === 'function' && keep.length > 2) {
+        throw new TypeError(
+            `recordingHooks' keep declares ${keep.length} parameters, and it is called with two: (result, run), and ` +
+                'run holds its flowName, kind, entries and undoFailed.'
+        );
+    }
     if (sample !== undefined && options.keep !== undefined) {
         throw new TypeError(
             'recordingHooks takes sample or keep, not both: sample keeps a share of each kind of run, and keep ' +
@@ -233,16 +248,23 @@ export function recordingHooks(options = {}) {
                   /** @type {SuccessState<any> | FailureState<any>} */ result,
                   /** @type {TraceEntry[]} */ entries,
                   /** @type {UndoFailure[]} */ undoFailed
-              ) => (keep(result, entries, flowName, undoFailed) ? { baseline: false } : undefined);
+              ) => (keep(result, { flowName, kind, entries, undoFailed }) ? { baseline: false } : undefined);
     // One recorder per run, found through async-local scope: a single shared recorder would mix concurrent runs.
     // `head` holds the trace's own fields, packaged as the run starts rather than after it.
-    /** @type {AsyncLocalStorage<{ rec: ReturnType<typeof recorder>, head: TraceLog, failed: UndoFailure[] }>} */
+    // `collected` notes a settled Parallel that collected a Failure, which the run's outcome does not show.
+    /** @type {AsyncLocalStorage<{ rec: ReturnType<typeof recorder>, head: TraceLog, failed: UndoFailure[], collected: boolean }>} */
     const scope = new AsyncLocalStorage();
     /** Warnings already given, as `kind:flowName`. */
     const warned = new Set();
+    /** Warns once per kind of warning and flow. */
+    const warnOnce = (/** @type {string} */ kind, /** @type {string} */ flowName, /** @type {string} */ message) => {
+        if (warned.has(`${kind}:${flowName}`)) return;
+        warned.add(`${kind}:${flowName}`);
+        onWarning(`Recording '${flowName || 'flow'}': ${message}`, flowName);
+    };
 
     /** @type {RunWrapper} */
-    const onRun = async (op, flowName, initialInput, context) => {
+    const onRun = async (op, { flowName, initialInput, context }) => {
         const rec = recorder({ redact, maxEntries, stack });
         // Packaged before the run, so a Command that changes its input or context cannot rewrite what the trace says
         // the run received, and a run that stops before its first Command keeps both. `toTrace` never throws, which
@@ -251,7 +273,8 @@ export function recordingHooks(options = {}) {
         const head = rec.toTrace({ flowName, initialInput, context, version });
         /** @type {UndoFailure[]} The run's failed undos as the core reported them, with their live errors. */
         const failed = [];
-        return scope.run({ rec, head, failed }, async () => {
+        const store = { rec, head, failed, collected: false };
+        return scope.run(store, async () => {
             /** @type {{ result: SuccessState<any> | FailureState<any> } | { error: unknown }} */
             let outcome;
             try {
@@ -273,6 +296,16 @@ export function recordingHooks(options = {}) {
                 }
             }
             try {
+                // Checked for every run, kept or not, since the name decides how runs are counted, not only stored.
+                if (!flowName) {
+                    warnOnce(
+                        'unnamed',
+                        '',
+                        'the run has no flowName, so its traces, shares, baseline and perMinute cap are pooled with ' +
+                            "every other unnamed run. Name each run in runEffect's call configuration, as in " +
+                            "runEffect(flow, context, { flowName: 'placeOrder' })."
+                    );
+                }
                 const { dropped = 0, trace } = tail;
                 const threw = 'error' in outcome || trace.some((entry) => entry.threw === true);
                 const kind =
@@ -280,7 +313,7 @@ export function recordingHooks(options = {}) {
                         ? 'undoFailed'
                         : threw
                           ? 'threw'
-                          : result.type === 'Failure'
+                          : result.type === 'Failure' || store.collected
                             ? 'failed'
                             : 'succeeded';
                 const kept = decide(kind, flowName ?? '', result, trace, [...failed]);
@@ -320,14 +353,10 @@ export function recordingHooks(options = {}) {
      * @param {boolean} noOutcome - Whether `recordOutcome` could not record how the run ended
      */
     const warnAboutReplay = (flowName, initialInput, dropped, trace, unrecorded, noOutcome) => {
-        const warnOnce = (/** @type {string} */ kind, /** @type {string} */ message) => {
-            if (warned.has(`${kind}:${flowName}`)) return;
-            warned.add(`${kind}:${flowName}`);
-            onWarning(`Recording '${flowName || 'flow'}': ${message}`, flowName);
-        };
         if (initialInput === undefined) {
             warnOnce(
                 'input',
+                flowName,
                 'the flow carries no input, so its traces hold none and timeTravel rebuilds it from undefined. ' +
                     'If the flow takes an input, build its outermost flow with effectPipe, even as a one-step ' +
                     'pipeline.'
@@ -336,6 +365,7 @@ export function recordingHooks(options = {}) {
         if (dropped > 0) {
             warnOnce(
                 'capped',
+                flowName,
                 `a kept trace dropped ${dropped} entries under maxEntries (${maxEntries}), so it replays only up to ` +
                     'the first step it lacks. Raise maxEntries for this flow to replay whole runs.'
             );
@@ -343,6 +373,7 @@ export function recordingHooks(options = {}) {
         if (unrecorded > 0) {
             warnOnce(
                 'unrecorded',
+                flowName,
                 `${unrecorded} of the values a kept trace holds could not be recorded, because redact threw on them or ` +
                     'returned undefined, or they could not be copied, so it replays only up to the first of them. ' +
                     'Make redact handle every value it is given, null included, and return a value for each, and ' +
@@ -352,6 +383,7 @@ export function recordingHooks(options = {}) {
         if (noOutcome) {
             warnOnce(
                 'outcome',
+                flowName,
                 'a kept trace holds no outcome, because redact threw on it or returned undefined, or it could not be ' +
                     'copied, so a replay cannot say whether it ends the same way. Make redact handle the value ' +
                     "named 'outcome', and keep what the flow returns to plain data."
@@ -361,6 +393,7 @@ export function recordingHooks(options = {}) {
         if (anonymous > 0) {
             warnOnce(
                 'anonymous',
+                flowName,
                 `${anonymous} of its steps are named 'anonymous', usually inline arrow Commands, so a replay cannot ` +
                     'tell them apart and would not notice two of them trading places. Name them with a const, as in ' +
                     'const cmdLoadOrder = () => ..., or with meta.name.'
@@ -391,13 +424,19 @@ export function recordingHooks(options = {}) {
     };
 
     /**
-     * Outside a recorded run there is no store, so the Command runs untouched. `path` must be passed on: a replay
-     * matches steps on it. `step` is passed on as any wrapper's is.
+     * Outside a recorded run there is no store, so the Command runs untouched. `step` must be passed on: a replay
+     * matches steps on its path. A Parallel's `op` returns its decision, whose `failed` marks the run for `sample`.
      * @type {StepRunner}
      */
-    const onStep = async (name, type, op, path, step) => {
+    const onStep = async (op, step) => {
         const store = scope.getStore();
-        return store ? await store.rec.onStep(name, type, op, path, step) : await op();
+        if (!store) return await op();
+        const returned = await store.rec.hooks.onStep(op, step);
+        if (step.type === 'Parallel') {
+            const decision = /** @type {ParallelDecision} */ (returned);
+            if (!decision.cancelled && decision.failed?.length) store.collected = true;
+        }
+        return returned;
     };
 
     /**
@@ -409,7 +448,7 @@ export function recordingHooks(options = {}) {
         const store = scope.getStore();
         if (!store) return;
         store.failed.push(failure);
-        return store.rec.onUndoFailed(failure, context);
+        return store.rec.hooks.onUndoFailed(failure, context);
     };
 
     /**
@@ -419,7 +458,7 @@ export function recordingHooks(options = {}) {
     const onUndoStartHook = (start, context) => {
         const store = scope.getStore();
         if (!store) return;
-        return store.rec.onUndoStart(start, context);
+        return store.rec.hooks.onUndoStart(start, context);
     };
 
     return { onRun, onStep, onUndoFailed: onUndoFailedHook, onUndoStart: onUndoStartHook };

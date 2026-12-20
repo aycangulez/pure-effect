@@ -225,7 +225,7 @@ assert.equal(result.error.message, 'Database unavailable.'); // the Failure goes
 assert.deepEqual(answer.names(), ['cmdHoldSeat', 'cmdChargeCard', 'cmdSaveBooking', 'cmdRefundCard', 'cmdReleaseSeat']);
 ```
 
-Inside a `Parallel`, `names()` lists Commands in the order they finished. Check membership there, or the paths `asked()` lists. Whether a cancelled branch started an undo depends on timing, so inside a `Parallel` there is no default: a table for a failing run that undoes work in a branch also answers `'Undo'` with `{ result: 'started' }` or `{ result: 'refused' }`; see [`pure-effect/testing`](../REFERENCE.md#pure-effecttesting).
+Inside a `Parallel`, `names()` lists Commands in the order they finished. Check membership there, or the paths `asked()` lists. A table that does not name `'Undo'` starts each undo as a live run would, so a branch already cancelled refuses its undo and the boundary around it starts it. To test a particular outcome, answer `'Undo'` with `{ result: 'started' }` or `{ result: 'refused' }`; see [`pure-effect/testing`](../REFERENCE.md#pure-effecttesting).
 
 **An undo also runs when its own step fails.** The undo is set up before its step runs, since a call that timed out may have gone through. So write every undo to be safe when there is nothing to undo. An undo by ID is:
 
@@ -439,7 +439,7 @@ A few more details about the hook:
 **What else to know.**
 
 - A `Retry` attempt that fails undoes its own work before the `Retry` tries again.
-- A branch of a settled `Parallel` that fails is undone before `next`, since the flow goes on.
+- A branch of a settled `Parallel` that fails is undone before `next`, since the flow goes on. When `stopIf` stops the batch, the flow does not go on, so every branch hands its undos on, as without `settled`.
 - A cancelled branch starts no undo. It hands its undos on, to be run outside the `Parallel`.
 - What is inside an `Undo` is the tree it wraps, a Command's `next` included, as with `Retry`. So `Undo(Command(cmdHoldSeat, (seat) => holdRoom(seat)), undo)` puts the room inside the seat's unit, and once the unit succeeds, only the seat's undo runs. Continue in a later step instead.
 - It is not a transaction. Other requests see a hold before it is released, and nothing survives a crash.
@@ -697,7 +697,7 @@ const reserveAndCharge = (order) =>
 
 Prefer an ID the flow has before the call, such as the order's, where the service accepts one. A call that timed out after it went through returns no value, so an undo that reads the value cannot put it back. That case is left to the [recovery job](#a-recovery-job-for-runs-that-rejected).
 
-A test answers each Command, and, inside a `Parallel`, each decision to start an undo, as [Undoing work when a flow fails](#undoing-work-when-a-flow-fails) says. A walk reaches each branch's `Undo` through `effects`:
+A test answers each Command, and the replay decides each undo's start as a live run would, as [Undoing work when a flow fails](#undoing-work-when-a-flow-fails) says. A walk reaches each branch's `Undo` through `effects`:
 
 ```js
 const order = { id: 'order_1', customerId: 'cus_1', items: [], total: 120 };
@@ -706,8 +706,7 @@ const order = { id: 'order_1', customerId: 'cus_1', items: [], total: 120 };
 const outOfStock = answers({
     cmdReserveStock: { result: { ok: false } },
     cmdChargeOrder: { result: { ok: true, chargeId: 'ch_1' } },
-    cmdRefundCharge: { result: { refunded: true } },
-    Undo: { result: 'started' }
+    cmdRefundCharge: { result: { refunded: true } }
 });
 const { result } = await replayEffect(reserveAndCharge(order), outOfStock);
 assert.deepEqual(result, Failure('out_of_stock'));

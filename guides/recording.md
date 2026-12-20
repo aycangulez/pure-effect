@@ -32,7 +32,7 @@ enableRecording({
 
 To install it beside other hooks, such as the [telemetry example](hooks.md#tracing-with-opentelemetry)'s, pass `recordingHooks` to `configureEffect` instead. It takes the same options, and [Hooks](hooks.md#hooks) shows how hooks installed together run.
 
-The flight recorder keeps the trace of a run that failed, in which a Command threw, or in which an undo failed, and a [baseline](#keeping-a-baseline-of-successful-runs) of successful runs: the first of each flow, then one an hour. It passes every value through `redact`, caps a trace at `maxEntries`, reports a storage failure to `onSinkError` and a failed undo to `onUndoFailed`, which default to `console.error`, and warns once per flow about a trace that has no input, was capped, is missing values, or has steps named `'anonymous'`. Each trace also holds how its run ended, unless it is given `recordOutcome: false`, so a replay can say whether it ends the same way; see [Checking that a replay ends the same way](time-travel.md#checking-that-a-replay-ends-the-same-way).
+The flight recorder keeps the trace of a run that failed, in which a Command threw, in which an undo failed, or in which a settled `Parallel` collected a `Failure`, and a [baseline](#keeping-a-baseline-of-successful-runs) of successful runs: the first of each flow, then one an hour. It passes every value through `redact`, caps a trace at `maxEntries`, reports a storage failure to `onSinkError` and a failed undo to `onUndoFailed`, which default to `console.error`, and warns once per flow about a trace that has no input, was capped, is missing values, or has steps named `'anonymous'`. It also warns once about a run with no `flowName`, kept or not, because unnamed runs share one name, so their traces, shares, baseline and `perMinute` cap are pooled across flows. Each trace also holds how its run ended, unless it is given `recordOutcome: false`, so a replay can say whether it ends the same way; see [Checking that a replay ends the same way](time-travel.md#checking-that-a-replay-ends-the-same-way).
 
 A trace stores every value as JSON, so return plain data from Commands; [Keeping a replay faithful](time-travel.md#keeping-a-replay-faithful) shows how.
 
@@ -64,14 +64,14 @@ enableRecording({
 
 What to know:
 
-- **Every run is one kind.** A run in which an undo failed is `undoFailed`, whatever else happened in it. Otherwise a run in which a Command threw is `threw`, even when a `Retry` then made it succeed. Any other run is `failed` or `succeeded`, by how it ended.
+- **Every run is one kind.** A run in which an undo failed is `undoFailed`, whatever else happened in it. Otherwise a run in which a Command threw is `threw`, even when a `Retry` then made it succeed. Any other run is `failed` if it ended in a `Failure` or a settled `Parallel` in it collected one, since a batch whose items failed is worth a look though it succeeded, and `succeeded` otherwise.
 - **A share is counted, not picked at random.** One in ten is a flow's first run of that kind, then its eleventh, so a failure is stored the first time it happens.
 - **A key left out keeps what the flight recorder stores without `sample`:** 1 for `undoFailed`, `threw` and `failed`, 0 for `succeeded`, a `baseline` of 60 minutes, and no cap.
 - **The cap comes after the shares.** It counts one flow's traces of every kind together, so a fault that makes every run throw cannot fill your storage.
 - **`sample` saves storage, not work.** The choice is made once a run has ended, since a failure is not known before then, so every run is still recorded in memory.
 - **Each process counts for itself.** Ten servers with `perMinute: 20` can store 200 traces of a flow in a minute.
 
-`sample` takes the place of `keep`, so pass one or the other. For a choice `sample` cannot make, such as one that reads the result, write a `keep`; it gets the run's `flowName` as its third argument, and its failed undos as its fourth. A `keep` of your own decides alone, so it keeps no baseline unless it keeps successful runs itself.
+`sample` takes the place of `keep`, so pass one or the other. For a choice `sample` cannot make, such as one that reads the result, write a `keep(result, run)`; `run` holds the run's `flowName`, its `kind` as `sample` counts it, its trace's `entries` and its failed undos as `undoFailed`. A `keep` of your own decides alone, so it keeps no baseline unless it keeps successful runs itself.
 
 Exact rules: [the flight recorder](../REFERENCE.md#pure-effectflight-recorder).
 
@@ -139,3 +139,64 @@ A replay rebuilds the flow from the redacted input and context. So a field a ste
 Some checks have no such stand-in. A webhook's signature check needs the real signature and the secret. Make that check a Command, as in `const cmdVerifySignature = () => verifySignature(event, secret)`. The trace then records its verdict, and a replay uses the recorded verdict instead of checking the redacted field again.
 
 Exact rules: [what `redact` gets](../REFERENCE.md#what-redact-gets).
+
+## Keeping traces small
+
+A trace stores every value a Command returned, whole. One call to an API that answers with a large JSON document puts all of it in the trace, once per branch and once per attempt, so a batch of a hundred lookups can store megabytes. `maxEntries` does not help here, because it caps how many entries a trace holds, not how big they are.
+
+Most of each response is never read. `redact`, the option that keeps secrets out of a trace, gets each Command's name as its second argument, so it can trim one Command's result down to the fields the flow reads. The example uses `recordEffect` and `replayEffect` from `pure-effect` and `assertReproduced` from `pure-effect/testing`, and `catalog` stands for your API client:
+
+```js
+import { Success, Command, effectPipe, recordEffect, replayEffect } from 'pure-effect';
+import { assertReproduced } from 'pure-effect/testing';
+
+// The catalog answers with the whole work: its title and authors, and a description, covers, subjects and links.
+const fetchWork = (key) => {
+    const cmdFetchWork = () => catalog.getWork(key);
+    return Command(cmdFetchWork);
+};
+
+// The flow reads only the key, the title and the authors.
+const toListing = (work) => Success({ key: work.key, title: work.title, authors: work.authors.length });
+const listWork = (key) => effectPipe(fetchWork, toListing)(key);
+
+// Keeps the three fields the flow reads, and each author's key. A value of any other shape, such as null for a lookup
+// that found nothing, is kept whole: a redact that throws leaves the value out of the trace, so its replay stops there.
+const trimWork = (work) =>
+    work !== null && typeof work === 'object' && Array.isArray(work.authors)
+        ? { key: work.key, title: work.title, authors: work.authors.map((author) => ({ key: author?.key })) }
+        : work;
+const redact = (value, name, kind) => (kind === 'result' && name === 'cmdFetchWork' ? trimWork(value) : value);
+
+// The records worth replaying most are the malformed ones, so the trim copes with them.
+assert.equal(trimWork(null), null);
+assert.deepEqual(trimWork({ key: 'w1', authors: [null] }).authors, [{ key: undefined }]);
+
+// In a test: record a run with the trim, then replay it. A field toListing reads that the trim dropped fails here.
+const { trace } = await recordEffect(listWork('/works/OL45804W'), { redact });
+assertReproduced(await replayEffect(listWork(trace.initialInput), trace));
+```
+
+Four things to get right:
+
+- **Keep every field a later step reads.** A replay hands each step the trimmed value in place of the real one. If the trim dropped a field a step reads, the step does something else or throws, and the replay no longer matches the run. The test in the example catches that, so keep one for each flow you trim, and run it again when a step starts reading a new field.
+- **Trim the outcome too when the flow returns the value.** A trace also stores how the run ended, through `redact` under the name `'outcome'`. A flow that returns the fetched value records the whole value as its outcome, but its replay ends with the trimmed one, so `assertReproduced` reports the difference. Trim `'outcome'` the same way, as the `redact` in [Keeping secrets out of a trace](#keeping-secrets-out-of-a-trace) masks it.
+- **Never throw from the trim.** A value `redact` throws on is left out of the trace, and a replay stops at it. The run most worth replaying is often one with a malformed record, a `null` where an object belongs, so check each shape before reading from it, and keep whole any value the trim does not expect, as `trimWork` does.
+- **Trim in `redact`, not in the Command's function.** Tests never run a Command's function, so code added there goes untested. Trimming there would also hand the live run less than the API returned, while `redact` changes only what the trace keeps.
+
+A flow has one `redact`, so the same function masks secrets and trims results.
+
+A trace is JSON, which compresses well, so a sink can also compress each trace before storing it:
+
+```js
+import { gzipSync } from 'node:zlib';
+import { enableRecording } from 'pure-effect/flight-recorder';
+
+enableRecording({
+    // Read a trace back with JSON.parse(gunzipSync(stored)) before handing it to replayEffect or timeTravel.
+    sink: (trace) => putObject(`traces/${trace.flowName}/${randomUUID()}.json.gz`, gzipSync(JSON.stringify(trace))),
+    redact
+});
+```
+
+Exact rules: [the flight recorder](../REFERENCE.md#pure-effectflight-recorder) and [what `redact` gets](../REFERENCE.md#what-redact-gets).

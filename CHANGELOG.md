@@ -2,6 +2,25 @@
 
 All notable changes to Pure Effect are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and from 1.0.0 the project follows [Semantic Versioning](https://semver.org/). Before 1.0.0 a minor version could change behaviour; each such change is marked below.
 
+## [0.26.0] - 2026-12-20
+
+### Added
+
+- `Parallel` takes `stopIf` beside `settled: true`: a failure it returns `true` for stops the batch as a `Parallel` without `settled` stops, and the rest are collected.
+- A settled `Parallel`'s decision, which an `onStep` hook gets from `op`, lists the branches that collected a `Failure` as `failed`.
+- The flight recorder warns once when it records a run with no `flowName`, since unnamed runs pool their traces, shares, baseline and `perMinute` cap.
+- `onStep` and `onBeforeCommand` hooks get the run's context as `step.context`, so a hook can log which request a step belongs to without an `AsyncLocalStorage` scope.
+- A Resolver's `'UndoStart'` step has `live`, what a live run would decide there: `'started'`, or `'refused'` in a branch already cancelled.
+
+### Changed
+
+- Breaking: `onStep` is called as `onStep(op, step)`, `onBeforeCommand` as `onBeforeCommand(command, step)` and `onRun` as `onRun(op, run)`, with the step's `name`, `type` and `path` on `step`, the context on `step.context`, and `flowName`, `initialInput` and `context` on `run`. Rewrite each such hook to take two arguments, since one that declares more is refused when it is installed.
+- Breaking: the flight recorder calls `keep(result, run)`, with the run's `flowName`, `kind`, `entries` and `undoFailed` on `run`, in place of `keep(result, entries, flowName, undoFailed)`. Rewrite a `keep` of your own to read them from `run`, since one that declares more than two parameters is refused.
+- Breaking: `recorder()` returns its hooks only together, as `hooks`, so install `rec.hooks.onStep` and the others where you installed `rec.onStep`, `rec.onUndoFailed` or `rec.onUndoStart`.
+- The flight recorder counts a run in which a settled `Parallel` collected a `Failure` as `failed`, so its default keeps such a run though it ended in a `Success`. Lower `sample.failed` if your batches fail items routinely.
+- `answers` decides whether an undo starts as a live run would when its table does not name `'Undo'`, inside a `Parallel` too, so a table no longer needs an `'Undo'` entry to test a rollback in a branch.
+- `assertStep(result, 'Failure')` throws when the `Failure` holds a `ReplayError` or a `TimeParadox`, so a table missing an answer is no longer taken for the flow's own failure.
+
 ## [0.25.0] - 2026-12-03
 
 ### Added
@@ -405,6 +424,7 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 
 - Initial release: `Success`, `Failure`, `Command`, `effectPipe`, and `runEffect`.
 
+[0.26.0]: https://github.com/aycangulez/pure-effect/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/aycangulez/pure-effect/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/aycangulez/pure-effect/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/aycangulez/pure-effect/compare/v0.22.0...v0.23.0

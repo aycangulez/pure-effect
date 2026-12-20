@@ -377,7 +377,7 @@ describe('Recording', function () {
                 (/** @type {any} */ v) => Success(v)
             ),
             {},
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
         );
         assert.equal(result.type, 'Success', "a redaction bug is not the flow's problem");
         assert.equal(valueOf(result), 'ok');
@@ -1023,7 +1023,7 @@ describe('Recording', function () {
     it('should cap a runaway trace and report how many steps were dropped', async function () {
         const { flow } = makeFlow();
         const rec = recorder({ maxEntries: 1 });
-        await runEffect(flow({ id: 'x' }), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart });
+        await runEffect(flow({ id: 'x' }), {}, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart });
         const trace = rec.toTrace({ initialInput: { id: 'x' } });
         assert.equal(trace.trace.length, 1);
         assert.equal(trace.dropped, 1);
@@ -1034,8 +1034,8 @@ describe('Recording', function () {
         const first = recorder();
         const second = recorder();
         await Promise.all([
-            runEffect(flow({ id: 'a' }), {}, { onStep: first.onStep, onUndoStart: first.onUndoStart }),
-            runEffect(flow({ id: 'b' }), {}, { onStep: second.onStep, onUndoStart: second.onUndoStart })
+            runEffect(flow({ id: 'a' }), {}, { onStep: first.hooks.onStep, onUndoStart: first.hooks.onUndoStart }),
+            runEffect(flow({ id: 'b' }), {}, { onStep: second.hooks.onStep, onUndoStart: second.hooks.onUndoStart })
         ]);
         assert.equal(first.entries.length, 2);
         assert.equal(second.entries.length, 2);
@@ -1201,8 +1201,8 @@ describe('Recording how a run ended', function () {
     it("should record the outcome a recorder's toTrace is given", async function () {
         const rec = recorder();
         const result = await runEffect(flow({ id: 1 }), undefined, {
-            onStep: rec.onStep,
-            onUndoStart: rec.onUndoStart
+            onStep: rec.hooks.onStep,
+            onUndoStart: rec.hooks.onUndoStart
         });
         assert.deepEqual(rec.toTrace({ outcome: result }).outcome, { type: 'Success', value: valueOf(result) });
         assert.equal('outcome' in rec.toTrace(), false);
@@ -1263,7 +1263,7 @@ describe('Recorded values are snapshots', function () {
                 (/** @type {any} */ r) => Success(r)
             ),
             {},
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
         );
         row.tags.push('b');
         row.id = 99;
@@ -1294,7 +1294,7 @@ describe('Recorded values are snapshots', function () {
                 (/** @type {any} */ r) => Success(r)
             ),
             {},
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
         );
         assert.equal(result.type, 'Success', 'an uncloneable result must not fail the run');
         row.ok = false;
@@ -1375,7 +1375,7 @@ describe('Recorded values are snapshots', function () {
                 (/** @type {any} */ r) => Success(r.response.status)
             ),
             {},
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
         );
         assert.deepEqual(rec.entries[0].result, {
             method: 'POST',
@@ -1653,7 +1653,7 @@ describe('Recorded step timings', function () {
     it('should record how long each Command took', async function () {
         const rec = recorder();
         const started = performance.now();
-        await runEffect(slow(15), {}, { onStep: rec.onStep, onUndoStart: rec.onUndoStart });
+        await runEffect(slow(15), {}, { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart });
         const wall = performance.now() - started;
         assert.equal(rec.entries.length, 1);
         const { durationMs } = rec.entries[0];
@@ -1681,7 +1681,7 @@ describe('Recorded step timings', function () {
                 (/** @type {any} */ v) => Success(v)
             ),
             {},
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
         );
         const wall = performance.now() - started;
         assert.equal(result.type, 'Failure');
@@ -1720,7 +1720,7 @@ describe('Recorded step timings', function () {
                 (/** @type {any} */ v) => Success(v)
             ),
             {},
-            { onStep: rec.onStep, onUndoStart: rec.onUndoStart }
+            { onStep: rec.hooks.onStep, onUndoStart: rec.hooks.onUndoStart }
         );
         assert.equal(result.type, 'Success');
         assert.equal(valueOf(result), 'ok');
@@ -1728,9 +1728,26 @@ describe('Recorded step timings', function () {
     });
 });
 
+/**
+ * Keeps the default `onWarning`'s warning about a run with no `flowName` out of the test output, for a suite whose tests
+ * leave their runs unnamed. Every other warning still prints.
+ */
+const quietUnnamedRuns = () => {
+    const warn = console.warn;
+    beforeEach(() => {
+        console.warn = (/** @type {unknown} */ message, /** @type {unknown[]} */ ...rest) => {
+            if (!String(message).includes('the run has no flowName')) warn(message, ...rest);
+        };
+    });
+    afterEach(() => {
+        console.warn = warn;
+    });
+};
+
 describe('pure-effect/flight-recorder', function () {
     beforeEach(() => configureEffect());
     afterEach(() => configureEffect());
+    quietUnnamedRuns();
 
     it('should load through the package exports and record into the core the application imports', async function () {
         // An application imports the core as 'pure-effect', so enableRecording must install into that same instance.
@@ -1916,14 +1933,20 @@ describe('pure-effect/flight-recorder', function () {
                 })
             )(input);
 
-        const withContext = await runEffect(charge({ amount: 5 }), uncopyable({ tenant: 'acme' }));
+        const withContext = await runEffect(charge({ amount: 5 }), uncopyable({ tenant: 'acme' }), {
+            flowName: 'charge'
+        });
         assert.deepEqual(withContext, Success(5));
         assert.equal(calls, 1, 'the Command ran');
         assert.equal(written.length, 1, 'the trace was still kept');
         assert.equal(written[0].context, undefined);
         assert.deepEqual(written[0].unrecorded, { context: 'copy' });
 
-        const withInput = await runEffect(charge(uncopyable({ amount: 7 })), { tenant: 'acme' });
+        const withInput = await runEffect(
+            charge(uncopyable({ amount: 7 })),
+            { tenant: 'acme' },
+            { flowName: 'charge' }
+        );
         assert.deepEqual(withInput, Success(7));
         assert.equal(calls, 2, 'the run started');
         assert.equal(written.length, 2);
@@ -2167,9 +2190,28 @@ describe('pure-effect/flight-recorder', function () {
         );
     });
 
-    it('should hand keep the trace entries, so a settled batch whose items failed can be kept', async function () {
-        // A settled Parallel's failures reach next as outcomes, so the run succeeds and no Command threw; only a keep
-        // that reads the result can tell.
+    it('should count a Command whose result looks like a decision as succeeded, since only a Parallel has one', async function () {
+        /** @type {string[]} */
+        const kinds = [];
+        enableRecording({
+            sink: async (/** @type {any} */ t, /** @type {any} */ kept) => void kinds.push(kept.kind),
+            sample: { succeeded: 1, baseline: false }
+        });
+        const lookalike = Command(() => ({ cancelled: false, failed: [0] }), { name: 'cmdLookalike' });
+        await runEffect(lookalike, {}, { flowName: 'lookalike' });
+        assert.deepEqual(kinds, ['succeeded']);
+    });
+
+    it('should run a step untouched when its onStep runs outside a recorded run', async function () {
+        // Without its onRun there is no recorder for the run, so the step runs as if nothing were installed.
+        const { onStep } = recordingHooks({ keep: () => true });
+        const read = Command(() => 'value', { name: 'cmdRead' });
+        assert.deepEqual(await runEffect(read, {}, { onStep }), Success('value'));
+    });
+
+    it('should count a run whose settled batch collected a Failure as failed, and tell keep so', async function () {
+        // A settled Parallel's failures reach next as outcomes, so the run succeeds and no Command threw. Its decision
+        // lists the branches that failed, so the flight recorder counts the run as failed.
         /** @type {any[]} */
         const written = [];
         /** @type {any[]} */
@@ -2181,27 +2223,36 @@ describe('pure-effect/flight-recorder', function () {
                 },
                 (/** @type {boolean} */ fine) => (fine ? Success('ok') : Failure('bad row'))
             );
-        const batch = effectPipe(
-            () => Parallel([item(true), item(false)], { settled: true }),
-            (/** @type {any[]} */ outcomes) => Success({ failed: outcomes.filter((o) => o.type === 'Failure').length })
+        const batch = (/** @type {boolean[]} */ rows) =>
+            effectPipe(
+                () => Parallel(rows.map(item), { settled: true }),
+                (/** @type {any[]} */ outcomes) =>
+                    Success({ failed: outcomes.filter((o) => o.type === 'Failure').length })
+            );
+        enableRecording({
+            sink: async (/** @type {any} */ t, /** @type {any} */ kept) => void written.push([t, kept.kind]),
+            sample: { baseline: false }
+        });
+        await runEffect(batch([true, false])('by-default'), {}, { flowName: 'import' });
+        await runEffect(batch([true, true])('all-fine'), {}, { flowName: 'import' });
+        assert.deepEqual(
+            written.map(([t, kind]) => [t.initialInput, kind]),
+            [['by-default', 'failed']],
+            'the batch whose item failed is kept, and the one with none is not'
         );
-        enableRecording({ sink: async (/** @type {any} */ t) => void written.push(t), sample: { baseline: false } });
-        await runEffect(batch('by-default'));
-        assert.equal(written.length, 0, "the default's shares see no Failure and no throw");
+        const decision = written[0][0].trace.find((/** @type {any} */ e) => e.command === 'Parallel');
+        assert.deepEqual(decision.result, { cancelled: false, branches: 2, settled: true, failed: [1] });
         configureEffect();
         enableRecording({
             sink: async (/** @type {any} */ t) => void written.push(t),
-            keep: (result, entries) => {
-                seen.push(entries.map((e) => e.command));
-                return result.type === 'Failure' || /** @type {any} */ (result).value.failed > 0;
-            }
+            keep: (result, run) => (seen.push([run.kind, run.entries.map((e) => e.command)]), false)
         });
-        await runEffect(batch('read-the-result'));
-        assert.deepEqual(
-            written.map((t) => t.initialInput),
-            ['read-the-result']
-        );
-        assert.deepEqual(seen, [['cmdImport', 'cmdImport', 'Parallel']]);
+        await runEffect(batch([false, true])('to-keep'), {}, { flowName: 'import' });
+        await runEffect(batch([true, true])('to-keep'), {}, { flowName: 'import' });
+        assert.deepEqual(seen, [
+            ['failed', ['cmdImport', 'cmdImport', 'Parallel']],
+            ['succeeded', ['cmdImport', 'cmdImport', 'Parallel']]
+        ]);
     });
 
     it('should warn once per flow when it keeps a trace whose flow carried no input', async function () {
@@ -2320,6 +2371,36 @@ describe('pure-effect/flight-recorder', function () {
         assert.match(warnings[0][0], /meta\.name/);
     });
 
+    it('should warn once when it records a run with no flowName, kept or not', async function () {
+        // Unnamed runs share one name, so their traces, shares, baseline and perMinute cap are pooled across flows. In
+        // a December 2026 DX round an agent found that only by reading its trace filenames.
+        /** @type {[string, string | undefined][]} */
+        const warnings = [];
+        /** @type {any[]} */
+        const written = [];
+        enableRecording({
+            keep: () => false,
+            sink: (/** @type {any} */ t) => void written.push(t),
+            onWarning: (message, flowName) => void warnings.push([message, flowName])
+        });
+        const flow = effectPipe(() =>
+            Command(function cmdRead() {
+                return 1;
+            })
+        );
+        await runEffect(flow({ id: 1 }), undefined, { flowName: 'named' });
+        assert.deepEqual(warnings, []);
+        await runEffect(flow({ id: 2 }));
+        await runEffect(flow({ id: 3 }), undefined, { flowName: '' });
+        assert.deepEqual(written, [], 'no trace was kept');
+        assert.equal(warnings.length, 1);
+        assert.equal(warnings[0][1], '');
+        assert.match(
+            warnings[0][0],
+            /^Recording 'flow': the run has no flowName, so its traces, shares, baseline and perMinute cap are pooled with every other unnamed run\. Name each run in runEffect's call configuration, as in runEffect\(flow, context, \{ flowName: 'placeOrder' \}\)\.$/
+        );
+    });
+
     it('should give concurrent runs separate traces', async function () {
         /** @type {any[]} */
         const written = [];
@@ -2363,10 +2444,8 @@ describe('pure-effect/flight-recorder', function () {
         const written = [];
         configureEffect(
             {
-                onStep: async (/** @type {any} */ n, /** @type {any} */ t, /** @type {any} */ op) => (
-                    spans.push(n),
-                    await op()
-                )
+                /** @type {import('../index.js').StepRunner} */
+                onStep: async (op, step) => (spans.push(step.name), await op())
             },
             recordingHooks({ sink: async (/** @type {any} */ t) => void written.push(t) })
         );
@@ -2388,7 +2467,7 @@ describe('pure-effect/flight-recorder', function () {
     });
 
     it('should record paths so a Parallel flow replays from the trace it ships', async function () {
-        // A hand-rolled `onStep` wrapper that calls the inner hook with three arguments drops the fourth,
+        // A hand-rolled `onStep` wrapper that calls the inner hook without passing `step` on drops the step's
         // `path`, and the trace it ships carries none. Such a trace replays positionally, which cannot
         // tell Parallel branches apart, so the positional resolver refuses it. This is the hazard the
         // hook contract in CLAUDE.md names, and the reference wiring is the first place it has to be right.
@@ -2758,6 +2837,15 @@ describe('pure-effect/flight-recorder', function () {
             assert.doesNotThrow(() => recordingHooks({ sample: { baseline } }));
         }
         refused({ sample: {}, keep: () => true }, /takes sample or keep, not both/);
+        // keep is called with two arguments, so one declaring more, as one written for its older shape does, is refused.
+        refused(
+            {
+                keep: /** @type {any} */ (
+                    (/** @type {any} */ result, /** @type {any} */ entries, /** @type {any} */ flowName) => true
+                )
+            },
+            /^recordingHooks' keep declares 3 parameters, and it is called with two: \(result, run\), and run holds its flowName, kind, entries and undoFailed\.$/
+        );
         // `undefined` is a key left out, so a sample read from configuration can sit beside no keep.
         assert.doesNotThrow(() => recordingHooks({ sample: undefined, keep: () => true }));
         assert.doesNotThrow(() =>
@@ -2772,7 +2860,7 @@ describe('pure-effect/flight-recorder', function () {
         const names = [];
         enableRecording({
             sink: (t) => void written.push(t),
-            keep: (result, entries, flowName) => {
+            keep: (result, { flowName }) => {
                 names.push(flowName);
                 return flowName === 'checkout';
             }
@@ -2831,12 +2919,12 @@ describe('pure-effect/flight-recorder', function () {
             }
         });
 
-        it("should hand keep the run's failed undos as its fourth argument", async function () {
+        it("should hand keep the run's failed undos as run.undoFailed", async function () {
             /** @type {any[]} */
             const seen = [];
             const off = enableRecording({
                 ...quiet,
-                keep: (result, entries, flowName, undoFailed) => (seen.push([flowName, undoFailed]), false)
+                keep: (result, { flowName, undoFailed }) => (seen.push([flowName, undoFailed]), false)
             });
             await runEffect(undoFailsThenSucceeds(), undefined, { flowName: 'attempt' });
             await runEffect(
@@ -3060,6 +3148,7 @@ describe('pure-effect/flight-recorder', function () {
 describe('pure-effect/flight-recorder: undo decisions', function () {
     beforeEach(() => configureEffect());
     afterEach(() => configureEffect());
+    quietUnnamedRuns();
 
     it("should keep a run's undo decisions in its trace", async function () {
         /** @type {any[]} */
