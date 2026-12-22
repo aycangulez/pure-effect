@@ -1536,3 +1536,19 @@ const settledDecision: ParallelDecision = { cancelled: false, branches: 3, settl
 expectType<readonly number[] | undefined>(settledDecision.cancelled === false ? settledDecision.failed : undefined);
 // @ts-expect-error: a baseline is minutes, Infinity or false, never true
 enableRecording({ sample: { baseline: true } });
+// journal gets one event at a time, told apart by `event`, and unfinishedRuns takes its lines or the events
+import { unfinishedRuns } from '../flight-recorder.js';
+import type { JournalEvent, UnfinishedRun } from '../flight-recorder.js';
+enableRecording({
+    journal: (event) => {
+        expectType<JournalEvent>(event);
+        expectType<string>(event.run);
+        if (event.event === 'entry') expectType<TraceEntry>(event.entry);
+        if (event.event === 'start') expectType<string>(event.command);
+    }
+});
+enableRecording({ journal: undefined });
+expectType<UnfinishedRun[]>(unfinishedRuns(['{}']));
+expectType<TraceLog>(unfinishedRuns([] as JournalEvent[])[0].trace);
+// @ts-expect-error a journal is a function, not a file's path
+enableRecording({ journal: './journal.log' });

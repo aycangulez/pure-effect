@@ -2,6 +2,12 @@
 
 All notable changes to Pure Effect are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and from 1.0.0 the project follows [Semantic Versioning](https://semver.org/). Before 1.0.0 a minor version could change behaviour; each such change is marked below.
 
+## [Unreleased]
+
+### Added
+
+- The flight recorder takes `journal`, which is handed each step as it starts and as it ends, and `unfinishedRuns` rebuilds from it the runs a killed process never finished, with the steps they were in the middle of.
+
 ## [0.26.0] - 2026-12-20
 
 ### Added

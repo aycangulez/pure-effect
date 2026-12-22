@@ -35,6 +35,7 @@ The rules for writing a correct flow, and where the README and the guides cover 
 - Loop over a list: [Writing Loops](README.md#writing-loops)
 - End a flow early with a result that isn't an error: [Ending a flow early without an error](README.md#ending-a-flow-early-without-an-error)
 - Record every run in production: [Recording in Production](guides/recording.md#recording-in-production)
+- Find out what a killed process was doing: [Seeing what a crashed run was doing](guides/recording.md#seeing-what-a-crashed-run-was-doing)
 - Keep secrets out of a trace: [Keeping secrets out of a trace](guides/recording.md#keeping-secrets-out-of-a-trace)
 - Keep traces small: [Keeping traces small](guides/recording.md#keeping-traces-small)
 - Turn a production incident into a test: [Time-Travel Debugging](guides/time-travel.md#time-travel-debugging)

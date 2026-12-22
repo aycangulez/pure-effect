@@ -34,8 +34,12 @@ import { configureEffect, recorder, Failure } from './index.js';
  *           runs, with a cap on how many traces a flow stores in a minute, and other shares for the flows `flows`
  *           names. Without `sample` or `keep`, its defaults decide: every run that failed, threw or had a failed
  *           undo, and a successful run of each flow an hour.
+ * @property {((event: JournalEvent) => void) | undefined} [journal] - Receives each step of every run as it starts and
+ *           as it ends, to append to a file, so a process that is killed leaves behind what its runs were doing. Read
+ *           it back with `unfinishedRuns`. It must be synchronous, since a write still pending when the process dies
+ *           is lost. Off by default.
  * @property {((error: unknown, flowName?: string) => void) | undefined} [onSinkError] - Receives an error thrown by `keep` or
- *           `sink`. Defaults to `console.error`.
+ *           `sink`, and the first `journal` throws in a run. Defaults to `console.error`.
  * @property {((failures: UndoFailure[], flowName: string) => Promise<void> | void) | undefined} [onUndoFailed] - Receives the
  *           run's failed undos with their live errors, once per run that had any, kept or not. Defaults to
  *           `console.error`, which prints the errors as the trace keeps them, after `redact`. A throw from it goes to
@@ -64,6 +68,26 @@ import { configureEffect, recorder, Failure } from './index.js';
  */
 
 /**
+ * What `journal` is handed, each with the `run` it belongs to, an ID of its own, and the time as an ISO string: a run
+ * starting, with its trace so far, a step starting, a step or a decision to undo recorded, one `maxEntries` left out,
+ * an undo that failed, and a run that ended, its trace stored if it was kept. All of it has been through `redact`.
+ * @typedef {{ run: string, at: string } & (
+ *     | { event: 'run', trace: TraceLog }
+ *     | { event: 'start', command: string, path: string }
+ *     | { event: 'entry', entry: TraceEntry }
+ *     | { event: 'dropped', path: string }
+ *     | { event: 'undoFailed', failure: NonNullable<TraceLog['undoFailed']>[number] }
+ *     | { event: 'end' }
+ * )} JournalEvent
+ */
+
+/**
+ * A run the journal holds no end for: its ID, when it started, the trace of what it finished, and the steps that had
+ * started and not ended. Such a step may or may not have taken effect.
+ * @typedef {{ run: string, startedAt: string, trace: TraceLog, inFlight: { command: string, path: string, startedAt: string }[] }} UnfinishedRun
+ */
+
+/**
  * The share of each kind of run to keep, from 0 to 1, a baseline of successful runs, and a cap. Every run is one kind: `undoFailed` if an undo in it failed, else
  * `threw` if a Command in it threw or its own code did, whatever it ended in, else `failed` if it ended in a Failure
  * or a settled Parallel in it collected one, else `succeeded`.
@@ -87,6 +111,21 @@ import { configureEffect, recorder, Failure } from './index.js';
  */
 
 /** @typedef {'undoFailed' | 'threw' | 'failed' | 'succeeded'} RunKind */
+
+/**
+ * An event before the run and the time are added, for each kind of event on its own.
+ * @template E
+ * @typedef {E extends unknown ? Omit<E, 'run' | 'at'> : never} Unstamped
+ */
+
+/**
+ * What the hooks tell a run's journal.
+ * @typedef {Object} RunJournal
+ * @property {(event: Unstamped<JournalEvent>) => void} write
+ * @property {(command: string, path: string) => void} started
+ * @property {(path: string) => void} deciding
+ * @property {(path: string) => void} ended
+ */
 
 /** What `sample` keeps when a key is left out, which is what the flight recorder keeps without `sample` or `keep`. */
 const defaultRates = { undoFailed: 1, threw: 1, failed: 1, succeeded: 0, perMinute: Infinity, baseline: 60 };
@@ -220,6 +259,7 @@ export function recordingHooks(options = {}) {
         version,
         sample,
         keep,
+        journal,
         onSinkError = (error, flowName) => console.error(`Recording failed for '${flowName || 'flow'}':`, error),
         onUndoFailed,
         onWarning = (message) => console.warn(message)
@@ -238,6 +278,9 @@ export function recordingHooks(options = {}) {
                 'decides each run itself.'
         );
     }
+    if (journal !== undefined && typeof journal !== 'function') {
+        throw new TypeError(`recordingHooks' journal must be a function, got ${describe(journal)}.`);
+    }
     // Without either, `sample`'s defaults decide. A keep written by hand decides alone, and keeps no baseline.
     const decide =
         keep === undefined
@@ -252,7 +295,8 @@ export function recordingHooks(options = {}) {
     // One recorder per run, found through async-local scope: a single shared recorder would mix concurrent runs.
     // `head` holds the trace's own fields, packaged as the run starts rather than after it.
     // `collected` notes a settled Parallel that collected a Failure, which the run's outcome does not show.
-    /** @type {AsyncLocalStorage<{ rec: ReturnType<typeof recorder>, head: TraceLog, failed: UndoFailure[], collected: boolean }>} */
+    // `journal` writes the run to the journal, when there is one.
+    /** @type {AsyncLocalStorage<{ rec: ReturnType<typeof recorder>, head: TraceLog, failed: UndoFailure[], collected: boolean, journal: RunJournal | undefined }>} */
     const scope = new AsyncLocalStorage();
     /** Warnings already given, as `kind:flowName`. */
     const warned = new Set();
@@ -261,6 +305,62 @@ export function recordingHooks(options = {}) {
         if (warned.has(`${kind}:${flowName}`)) return;
         warned.add(`${kind}:${flowName}`);
         onWarning(`Recording '${flowName || 'flow'}': ${message}`, flowName);
+    };
+
+    /**
+     * Writes one run to the journal. A journal that throws changes nothing about the run, and is reported once for it,
+     * since a full disk would otherwise report every step.
+     * @param {(event: JournalEvent) => void} journal
+     * @param {ReturnType<typeof recorder>} rec
+     * @param {string} flowName
+     */
+    const runJournal = (journal, rec, flowName) => {
+        const run = crypto.randomUUID();
+        let reported = false;
+        const report = (/** @type {unknown} */ error) => {
+            if (!reported) reportSinkError(error, flowName);
+            reported = true;
+        };
+        const write = (/** @type {Unstamped<JournalEvent>} */ event) => {
+            try {
+                const returned = /** @type {unknown} */ (journal({ run, at: new Date().toISOString(), ...event }));
+                if (!(returned instanceof Promise)) return;
+                returned.catch(report);
+                warnOnce(
+                    'journal',
+                    flowName,
+                    'journal returned a Promise. It must be synchronous, as appendFileSync is, since a write still ' +
+                        'pending when the process dies is lost.'
+                );
+            } catch (error) {
+                report(error);
+            }
+        };
+        /** The paths of the steps that have started and have no entry yet. @type {Set<string>} */
+        const open = new Set();
+        let written = 0;
+        /** Writes the entries recorded since the last call. Branches share one list, so some may be another's. */
+        const writeEntries = () => {
+            for (; written < rec.entries.length; written++) {
+                const entry = rec.entries[written];
+                open.delete(/** @type {string} */ (entry.path));
+                write({ event: 'entry', entry });
+            }
+        };
+        return {
+            write,
+            started: (/** @type {string} */ command, /** @type {string} */ path) => {
+                open.add(path);
+                write({ event: 'start', command, path });
+            },
+            /** A decision to undo has no start of its own, being made at once. */
+            deciding: (/** @type {string} */ path) => void open.add(path),
+            /** Called once a step has ended: one still open then is one `maxEntries` left out. */
+            ended: (/** @type {string} */ path) => {
+                writeEntries();
+                if (open.delete(path)) write({ event: 'dropped', path });
+            }
+        };
     };
 
     /** @type {RunWrapper} */
@@ -273,7 +373,9 @@ export function recordingHooks(options = {}) {
         const head = rec.toTrace({ flowName, initialInput, context, version });
         /** @type {UndoFailure[]} The run's failed undos as the core reported them, with their live errors. */
         const failed = [];
-        const store = { rec, head, failed, collected: false };
+        const journalled = journal && runJournal(journal, rec, flowName);
+        journalled?.write({ event: 'run', trace: head });
+        const store = { rec, head, failed, collected: false, journal: journalled };
         return scope.run(store, async () => {
             /** @type {{ result: SuccessState<any> | FailureState<any> } | { error: unknown }} */
             let outcome;
@@ -338,6 +440,8 @@ export function recordingHooks(options = {}) {
             } catch (error) {
                 reportSinkError(error, flowName);
             }
+            // Last, so a process killed while its sink was storing the trace leaves the run in the journal.
+            journalled?.write({ event: 'end' });
             if ('error' in outcome) throw outcome.error;
             return outcome.result;
         });
@@ -431,7 +535,14 @@ export function recordingHooks(options = {}) {
     const onStep = async (op, step) => {
         const store = scope.getStore();
         if (!store) return await op();
-        const returned = await store.rec.hooks.onStep(op, step);
+        store.journal?.started(step.name, step.path);
+        /** @type {unknown} */
+        let returned;
+        try {
+            returned = await store.rec.hooks.onStep(op, step);
+        } finally {
+            store.journal?.ended(step.path);
+        }
         if (step.type === 'Parallel') {
             const decision = /** @type {ParallelDecision} */ (returned);
             if (!decision.cancelled && decision.failed?.length) store.collected = true;
@@ -448,7 +559,9 @@ export function recordingHooks(options = {}) {
         const store = scope.getStore();
         if (!store) return;
         store.failed.push(failure);
-        return store.rec.hooks.onUndoFailed(failure, context);
+        store.rec.hooks.onUndoFailed(failure, context);
+        const recorded = store.journal && store.rec.toTrace().undoFailed?.at(-1);
+        if (recorded) store.journal?.write({ event: 'undoFailed', failure: recorded });
     };
 
     /**
@@ -458,7 +571,9 @@ export function recordingHooks(options = {}) {
     const onUndoStartHook = (start, context) => {
         const store = scope.getStore();
         if (!store) return;
-        return store.rec.hooks.onUndoStart(start, context);
+        store.journal?.deciding(start.path);
+        store.rec.hooks.onUndoStart(start, context);
+        store.journal?.ended(start.path);
     };
 
     return { onRun, onStep, onUndoFailed: onUndoFailedHook, onUndoStart: onUndoStartHook };
@@ -473,3 +588,65 @@ export function recordingHooks(options = {}) {
 export function enableRecording(options) {
     return configureEffect(recordingHooks(options));
 }
+
+/**
+ * Reads back what `journal` was handed and rebuilds each run that never ended, oldest first: the trace of the steps it
+ * finished, and the steps it was in the middle of. A run still going in a live process looks the same as one that died.
+ *
+ * @param {Iterable<string | JournalEvent>} events - The journal's lines, or the events themselves. A line that is not
+ *        a journal event, such as one cut short as the process died, is skipped.
+ * @returns {UnfinishedRun[]}
+ */
+export function unfinishedRuns(events) {
+    if (typeof events === 'string') {
+        throw new TypeError("unfinishedRuns takes the journal's lines, got one string. Pass text.split('\\n').");
+    }
+    /** @type {Map<string, UnfinishedRun>} */
+    const runs = new Map();
+    for (const line of events) {
+        const event = typeof line === 'string' ? parseEvent(line) : line;
+        if (!event) continue;
+        const { run: id, at } = event;
+        if (event.event === 'end') {
+            runs.delete(id);
+            continue;
+        }
+        let run = runs.get(id);
+        if (!run) {
+            // Without its first line a run's input and context are unknown, so its trace says so and is not rebuilt
+            // from `undefined`.
+            const head =
+                event.event === 'run' ? event.trace : { unrecorded: { initialInput: 'journal', context: 'journal' } };
+            runs.set(id, (run = { run: id, startedAt: at, trace: { ...head, dropped: 0, trace: [] }, inFlight: [] }));
+        }
+        const { trace } = run;
+        const close = (/** @type {string | undefined} */ path) => {
+            run.inFlight = run.inFlight.filter((step) => step.path !== path);
+        };
+        if (event.event === 'start') run.inFlight.push({ command: event.command, path: event.path, startedAt: at });
+        else if (event.event === 'entry') {
+            trace.trace.push(event.entry);
+            close(event.entry.path);
+        } else if (event.event === 'dropped') {
+            trace.dropped = (trace.dropped ?? 0) + 1;
+            close(event.path);
+        } else if (event.event === 'undoFailed') (trace.undoFailed ??= []).push(event.failure);
+    }
+    return [...runs.values()];
+}
+
+const eventNames = ['run', 'start', 'entry', 'dropped', 'undoFailed', 'end'];
+
+/**
+ * The journal event a line holds, or `undefined` for any other line.
+ * @param {string} line
+ * @returns {JournalEvent | undefined}
+ */
+const parseEvent = (line) => {
+    try {
+        const event = JSON.parse(line);
+        return eventNames.includes(event?.event) && typeof event.run === 'string' ? event : undefined;
+    } catch {
+        return undefined;
+    }
+};

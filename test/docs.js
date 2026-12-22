@@ -25,6 +25,7 @@ import { readFileSync } from 'node:fs';
 import { posix } from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { effectPipeOverloads, currentOverloads } from '../scripts/effect-pipe-overloads.js';
+import { unfinishedRuns } from '../flight-recorder.js';
 import { rulesFile, rulesSection, githubAnchor, headingAnchors, GUIDES } from '../scripts/rules-file.js';
 import { errorOf, consumerFilesTypeErrors } from './helpers.js';
 
@@ -249,6 +250,19 @@ describe('README examples', function () {
         sink: () => {},
         telemetryHooks: () => ({}),
         recordingHooks: () => ({}),
+        // The journal example's folder: one file, of a run killed in the middle of a charge.
+        mkdirSync: () => {},
+        appendFileSync: () => {},
+        unlinkSync: () => {},
+        readdirSync: () => ['r1.ndjson'],
+        readFileSync: () =>
+            [
+                { event: 'run', run: 'r1', at: '2026-12-22T09:00:00.000Z', trace: { flowName: 'checkout', trace: [] } },
+                { event: 'start', run: 'r1', at: '2026-12-22T09:00:00.100Z', command: 'cmdChargeCard', path: '1' }
+            ]
+                .map((event) => JSON.stringify(event))
+                .join('\n'),
+        unfinishedRuns,
         enableRecording: () => () => {},
         enableTelemetry: () => () => {},
         startTelemetrySdk: async () => ({ shutdown: async () => {} }),

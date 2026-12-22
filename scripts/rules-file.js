@@ -46,6 +46,7 @@ const TASKS = /** @type {[string, string[]][]} */ ([
     ['Loop over a list', ['Writing Loops']],
     ["End a flow early with a result that isn't an error", ['Ending a flow early without an error']],
     ['Record every run in production', ['Recording in Production']],
+    ['Find out what a killed process was doing', ['Seeing what a crashed run was doing']],
     ['Keep secrets out of a trace', ['Keeping secrets out of a trace']],
     ['Keep traces small', ['Keeping traces small']],
     ['Turn a production incident into a test', ['Time-Travel Debugging']],

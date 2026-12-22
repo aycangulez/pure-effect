@@ -864,6 +864,18 @@ The maintainer's choice, made in December 2026. A settled `Parallel` hands its f
 
 A run with no `flowName` gets a warning too, once, kept or not, since the name decides how runs are counted as well as where their traces go: every unnamed run shares `''`, so `sample`'s shares, the baseline and `perMinute` pool across flows. In the third December 2026 DX round an agent found that only from its trace filenames. Defaulting the name to the flow's function name was weighed and dropped. A run is handed a built flow, and `effectPipe`'s result does not carry the name of the `const` it was assigned to, so only a named generator function would have one, and a bundler that renames functions, or a refactor, would move a flow's runs into another bucket without a word. A Command's name falls back to its function's, but replay refuses an unnamed one and the flight recorder warns about it, for the same reason.
 
+### The journal writes steps down as they happen
+
+The maintainer's choice, made in December 2026. The recorder keeps a run's entries in memory until the run ends, so a killed process left no trace of the runs it was in the middle of. In that month's isolated DX round, three of four agents killed their own process as a rehearsal, found nothing stored, and wrote a step log by hand.
+
+- `journal` is a callback, not a file writer: where a crash record can live depends on the deployment, and the flight recorder already leaves storage to `sink`. It costs `index.js` nothing, since the recorder builds each entry, through `redact`, as its step ends.
+- It is synchronous. A step's start has to be on disk before its I/O, and an awaited write would delay every step and could still be pending at the kill. One that returns a Promise is warned about rather than refused, since the run has already begun.
+- `unfinishedRuns` ships because working out which steps were in flight copies library rules: which entry closes which start, that branches share one list of entries, and that a step past `maxEntries` ended though it has no entry, which is what the `'dropped'` event says.
+- `'end'` is written after the sink, so a process killed while storing a trace leaves the run in the journal.
+- A failing journal is reported once per run, not per step, since a full disk fails every write. Later events are still tried: a missing entry only makes its step look in flight, which the docs say may or may not have happened.
+- A run whose first line is missing is listed rather than skipped, since leaving out a crashed run is the failure the journal exists to prevent. Its trace names its input and context as `unrecorded`, so `timeTravel` refuses it instead of rebuilding the flow from `undefined`.
+- It is for diagnosis, never for resuming. In the spike, replaying a journal's trace with `onMissing: 'execute'` did finish a simple run, but it charged again, charged a card number `redact` had masked as `***`, and refused a run killed inside a `Retry`, whose further attempts never run live. Durable execution also needs shared storage, an owner per run and something to restart the work, which is another product.
+
 ### The testing helpers
 
 `pure-effect/testing` holds `assertStep`, `assertCommand`, `answers` and `assertReproduced`, for tests only. It imports `'./index.js'`, as the flight recorder does, and its declarations are generated from its JSDoc.

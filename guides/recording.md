@@ -36,6 +36,8 @@ The flight recorder keeps the trace of a run that failed, in which a Command thr
 
 A trace stores every value as JSON, so return plain data from Commands; [Keeping a replay faithful](time-travel.md#keeping-a-replay-faithful) shows how.
 
+A run whose process is killed never reaches the sink; [Seeing what a crashed run was doing](#seeing-what-a-crashed-run-was-doing) covers those.
+
 Exact rules: [the flight recorder](../REFERENCE.md#pure-effectflight-recorder).
 
 ## Storing fewer traces
@@ -109,6 +111,50 @@ enableRecording({
 - **A baseline holds your users' data,** as a failed run's trace does, so the same `redact` covers it.
 
 Exact rules: [the flight recorder](../REFERENCE.md#pure-effectflight-recorder).
+
+## Seeing what a crashed run was doing
+
+The flight recorder stores a trace once its run has ended. So a process that is killed, by a deploy, by running out of memory or by a crash, takes the traces of the runs it was in the middle of with it. `journal` writes each step down as it happens, and `unfinishedRuns` reads back the runs that never ended:
+
+```js
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { enableRecording, unfinishedRuns } from 'pure-effect/flight-recorder';
+
+// One file per run, deleted when the run ends, so a file left behind is a run that never did.
+const folder = 'journal';
+const fileOf = (name) => `${folder}/${name}`;
+
+// At startup, before this process journals runs of its own: what was the last process doing when it died?
+mkdirSync(folder, { recursive: true });
+const lines = readdirSync(folder).flatMap((name) => readFileSync(fileOf(name), 'utf8').split('\n'));
+for (const { trace, startedAt, inFlight } of unfinishedRuns(lines)) {
+    const steps = inFlight.map((step) => step.command).join(', ');
+    console.error(`${trace.flowName}, started ${startedAt}, never ended. In flight: ${steps || 'nothing'}`);
+}
+
+enableRecording({
+    sink, // your function that stores a trace, as in Recording in Production
+    redact, // the journal holds only what it lets through
+    journal: (event) => {
+        const file = fileOf(`${event.run}.ndjson`);
+        if (event.event === 'end') unlinkSync(file);
+        else appendFileSync(file, JSON.stringify(event) + '\n');
+    }
+});
+```
+
+It prints a line such as `checkout, started 2026-12-22T09:00:00.000Z, never ended. In flight: cmdChargeCard`. Each run's `trace` also replays with `timeTravel`, which shows what every finished step returned and stops at a step in flight.
+
+What to know:
+
+- **A step in flight may or may not have happened.** The process died between starting the charge and hearing back, so the journal can't say whether the card was charged. Ask the service, or undo it with an undo that is safe when there is nothing to undo.
+- **It shows what happened and doesn't finish the run.** Leave that to a [recovery job](failures.md#a-recovery-job-for-runs-that-rejected). Don't replay the trace with `onMissing: 'execute'` to carry on from it: that runs the step in flight again, and hands later steps the values `redact` masked, so a charge could go out with a card number of `***`.
+- **Move or delete each file once you have read it,** or the next start reports the same run again.
+- **Give each process its own folder.** A run still going in another process looks the same as one that died. The disk has to outlive the process too, which a container's own often does not.
+- **The write must be synchronous,** as `appendFileSync` is, since one still waiting when the process dies is lost. So a slow disk holds up the whole process. Each step writes two lines, and every run is written, kept or not.
+- **It survives a killed process, not always a power cut,** since the operating system may still hold the last lines in memory.
+
+Exact rules: [the journal](../REFERENCE.md#the-journal).
 
 ## Keeping secrets out of a trace
 

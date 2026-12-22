@@ -1,6 +1,10 @@
 // @ts-check
 
 import { strict as assert } from 'assert';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
     Success,
     Failure,
@@ -18,7 +22,7 @@ import {
     timeTravel
 } from '../index.js';
 import { valueOf, errorOf, makeFlow, jsTypeErrors, importInProject, consumerFilesTypeErrors } from './helpers.js';
-import { enableRecording, recordingHooks } from '../flight-recorder.js';
+import { enableRecording, recordingHooks, unfinishedRuns } from '../flight-recorder.js';
 import ts from 'typescript';
 
 describe('Recording', function () {
@@ -3206,5 +3210,311 @@ describe('pure-effect/flight-recorder: undo decisions', function () {
         );
         assert.deepEqual(await runEffect(flow(null)), Failure('b refused'));
         assert.deepEqual(ran, ['a', 'ua'], 'the undo started as it would with no listener');
+    });
+});
+
+describe('pure-effect/flight-recorder: journal', function () {
+    /** @import { JournalEvent, RecordingOptions } from '../flight-recorder.js' */
+    beforeEach(() => configureEffect());
+    afterEach(() => configureEffect());
+
+    const cmd = (/** @type {string} */ name, /** @type {() => any} */ fn = () => name) =>
+        Command(async () => fn(), undefined, { name });
+    const hang = () => new Promise(() => {});
+    const boom = () => {
+        throw new Error('down');
+    };
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+    const named = { flowName: 'order' };
+
+    /**
+     * Installs a flight recorder that journals to a list of lines, as an application writes them to a file.
+     * @param {RecordingOptions} [options]
+     */
+    const journalled = (options = {}) => {
+        /** @type {string[]} */
+        const lines = [];
+        enableRecording({ journal: (event) => void lines.push(JSON.stringify(event)), ...options });
+        const events = () => lines.map((line) => /** @type {JournalEvent} */ (JSON.parse(line)));
+        return { lines, events };
+    };
+    const inFlight = (/** @type {{ inFlight: { command: string, path: string }[] }} */ run) =>
+        run.inFlight.map(({ command, path }) => `${command}@${path}`);
+    const commands = (/** @type {{ trace: { trace: { command: string }[] } }} */ run) =>
+        run.trace.trace.map((entry) => entry.command);
+
+    it('should write each step before it starts and as soon as it ends', async function () {
+        /** @type {unknown[]} */
+        const reported = [];
+        const { events } = journalled({ onSinkError: (error) => void reported.push(error) });
+        /** @type {string[]} */
+        let seenByCharge = [];
+        const flow = effectPipe(
+            () => cmd('hold'),
+            () => cmd('charge', () => void (seenByCharge = events().map((e) => e.event)))
+        );
+        await runEffect(flow({ id: 1 }), {}, named);
+        assert.deepEqual(seenByCharge, ['run', 'start', 'entry', 'start'], 'hold was written before charge ran');
+        assert.deepEqual(
+            events().map((e) => e.event),
+            ['run', 'start', 'entry', 'start', 'entry', 'end']
+        );
+        assert.equal(new Set(events().map((e) => e.run)).size, 1);
+        for (const { at } of events()) assert.equal(new Date(at).toISOString(), at);
+        assert.deepEqual(unfinishedRuns(events()), []);
+        assert.deepEqual(reported, [], 'a journal that works reports nothing');
+    });
+
+    it('should write the entries the stored trace holds, through redact', async function () {
+        /** @type {any[]} */
+        const kept = [];
+        const { lines, events } = journalled({
+            keep: () => true,
+            sink: (trace) => void kept.push(trace),
+            redact: (value) => (value?.card ? { ...value, card: '***' } : value)
+        });
+        const flow = effectPipe(
+            () => cmd('hold', () => ({ card: '4111' })),
+            () => cmd('charge', boom)
+        );
+        await runEffect(flow({ card: '4111' }), { card: '4111' }, named);
+        const entries = events().flatMap((e) => (e.event === 'entry' ? [e.entry] : []));
+        assert.equal(entries.length, 2);
+        assert.deepEqual(entries, kept[0].trace);
+        assert.ok(!lines.join().includes('4111'), 'nothing redact masks reaches the journal');
+    });
+
+    it('should rebuild a trace that replays up to the step in flight', async function () {
+        const { lines, events } = journalled({ version: 'v1' });
+        let io = 0;
+        const flow = effectPipe(
+            () => cmd('hold', () => (io++, 'seat')),
+            () =>
+                Retry(
+                    cmd('rates', () => (io++ === 1 ? boom() : 2)),
+                    { delay: 0 }
+                ),
+            () => cmd('charge', hang)
+        );
+        void runEffect(flow({ id: 7 }), { tenant: 't' }, named);
+        await settle();
+        const [run, ...others] = unfinishedRuns(lines);
+        assert.deepEqual(others, []);
+        assert.deepEqual(unfinishedRuns(events()), [run], 'the events read the same as their lines');
+        assert.deepEqual(commands(run), ['hold', 'rates', 'rates']);
+        assert.deepEqual(inFlight(run), ['charge@2']);
+        assert.equal(run.trace.flowName, 'order');
+        assert.equal(run.trace.version, 'v1');
+        assert.deepEqual(run.trace.initialInput, { id: 7 });
+        assert.deepEqual(run.trace.context, { tenant: 't' });
+        assert.ok(run.startedAt <= run.inFlight[0].startedAt);
+        assert.equal(new Date(run.startedAt).toISOString(), run.startedAt);
+
+        io = 0;
+        const { result, unreached } = await replayEffect(flow(run.trace.initialInput), run.trace);
+        const error = /** @type {any} */ (errorOf(result));
+        assert.equal(error.name, 'ReplayError');
+        assert.equal(error.path, '2', 'the replay stops at the step in flight');
+        assert.deepEqual(unreached, []);
+        assert.equal(io, 0);
+    });
+
+    it('should name every branch in flight, and the Parallel', async function () {
+        const { lines } = journalled();
+        const flow = effectPipe((/** @type {number[]} */ list) =>
+            Parallel(
+                list.map((i) => cmd(`send${i}`, i > 1 ? hang : undefined)),
+                (outcomes) => Success(outcomes.length),
+                { settled: true }
+            )
+        );
+        void runEffect(flow([0, 1, 2, 3]), {}, named);
+        await settle();
+        const [run] = unfinishedRuns(lines);
+        assert.deepEqual(commands(run).sort(), ['send0', 'send1']);
+        assert.deepEqual(inFlight(run), ['Parallel@0p', 'send2@0p2/0', 'send3@0p3/0']);
+    });
+
+    it('should close a Parallel that ended', async function () {
+        const { lines } = journalled();
+        const flow = effectPipe(
+            () => Parallel([cmd('a'), cmd('b')]),
+            () => cmd('charge', hang)
+        );
+        void runEffect(flow(1), {}, named);
+        await settle();
+        assert.deepEqual(inFlight(unfinishedRuns(lines)[0]), ['charge@1']);
+    });
+
+    it('should keep the decision to undo and the undos that failed', async function () {
+        const { lines } = journalled({
+            onUndoFailed: () => {},
+            redact: (v) => (v?.message ? { ...v, message: 'x' } : v)
+        });
+        const flow = effectPipe(
+            () => Undo(cmd('hold'), () => cmd('release', hang)),
+            () => Undo(cmd('charge'), () => cmd('refund', boom)),
+            () => cmd('save', boom)
+        );
+        void runEffect(flow(1), {}, named);
+        await settle();
+        const [run] = unfinishedRuns(lines);
+        assert.deepEqual(commands(run), ['hold', 'charge', 'save', 'Undo', 'refund', 'Undo']);
+        assert.deepEqual(inFlight(run), ['release@0u/0']);
+        assert.equal(run.trace.undoFailed?.length, 1);
+        assert.equal(run.trace.undoFailed?.[0].name, 'refund');
+        assert.equal(/** @type {any} */ (run.trace.undoFailed?.[0].error).message, 'x', 'through redact');
+        const { result } = await replayEffect(flow(1), run.trace);
+        assert.equal(/** @type {any} */ (errorOf(result)).path, '0u/0');
+    });
+
+    it('should count a step past maxEntries as dropped, not in flight', async function () {
+        const { lines } = journalled({ maxEntries: 1, onUndoFailed: () => {} });
+        const flow = effectPipe(
+            () => Undo(cmd('hold'), () => cmd('release', hang)),
+            () => cmd('save', boom)
+        );
+        void runEffect(flow(1), {}, named);
+        await settle();
+        const [run] = unfinishedRuns(lines);
+        assert.deepEqual(commands(run), ['hold']);
+        assert.equal(run.trace.dropped, 2, 'the save and the decision to undo');
+        assert.deepEqual(inFlight(run), ['release@0u/0']);
+    });
+
+    it('should keep concurrent runs apart, and end each whatever it ended in', async function () {
+        const { lines, events } = journalled({ onSinkError: () => {} });
+        const flow = effectPipe(
+            (/** @type {string} */ how) =>
+                cmd(`a-${how}`, how === 'throws' ? boom : how === 'hangs' ? hang : undefined),
+            (/** @type {string} */ value) => {
+                if (value === 'a-rejects') throw new TypeError('bug');
+                return Success(value);
+            }
+        );
+        void runEffect(flow('hangs'), {}, named);
+        await Promise.allSettled(['ok', 'throws', 'rejects'].map((how) => runEffect(flow(how), {}, named)));
+        assert.equal(events().filter((e) => e.event === 'end').length, 3);
+        const runs = unfinishedRuns(lines);
+        assert.deepEqual(runs.map(inFlight), [['a-hangs@0']]);
+        assert.equal(runs[0].trace.initialInput, 'hangs');
+    });
+
+    it('should end a run only once its trace has reached the sink', async function () {
+        /** @type {(value?: any) => void} */
+        let stored = () => {};
+        const { events } = journalled({
+            keep: () => true,
+            sink: () => new Promise((resolve) => void (stored = resolve))
+        });
+        const run = runEffect(effectPipe(() => cmd('a'))(1), {}, named);
+        await settle();
+        assert.equal(events().at(-1)?.event, 'entry', 'a process killed here still leaves the run in the journal');
+        stored();
+        await run;
+        assert.equal(events().at(-1)?.event, 'end');
+    });
+
+    it('should leave a run alone when the journal throws, and report it once per run', async function () {
+        /** @type {any[]} */
+        const reported = [];
+        enableRecording({
+            journal: () => {
+                throw new Error('disk full');
+            },
+            onSinkError: (error, flowName) => void reported.push([/** @type {Error} */ (error).message, flowName])
+        });
+        const flow = effectPipe(
+            () => cmd('a'),
+            () => cmd('b')
+        );
+        assert.deepEqual(await runEffect(flow(1), {}, named), Success('b'));
+        assert.deepEqual(reported, [['disk full', 'order']]);
+        await runEffect(flow(1), {}, named);
+        assert.equal(reported.length, 2);
+    });
+
+    it('should warn about a journal that returns a Promise, and report one that rejects', async function () {
+        /** @type {string[]} */
+        const warnings = [];
+        /** @type {any[]} */
+        const reported = [];
+        enableRecording({
+            journal: async () => boom(),
+            onWarning: (message) => void warnings.push(message),
+            onSinkError: (error) => void reported.push(/** @type {Error} */ (error).message)
+        });
+        assert.deepEqual(await runEffect(effectPipe(() => cmd('a'))(1), {}, named), Success('a'));
+        await settle();
+        assert.equal(warnings.length, 1);
+        assert.match(warnings[0], /journal returned a Promise.*synchronous/);
+        assert.deepEqual(reported, ['down'], 'not an unhandled rejection');
+    });
+
+    it('should refuse a journal that is not a function', function () {
+        assert.throws(
+            () => recordingHooks({ journal: /** @type {any} */ ('./journal.log') }),
+            /^TypeError: recordingHooks' journal must be a function, got "\.\/journal\.log"\.$/
+        );
+        assert.doesNotThrow(() => recordingHooks({ journal: undefined }));
+    });
+
+    it('should skip a line cut short and lines that are not its own', async function () {
+        const { lines } = journalled();
+        void runEffect(effectPipe(() => cmd('charge', hang))(1), {}, named);
+        await settle();
+        const cut = lines[1].slice(0, 20);
+        const other = [
+            '',
+            'null',
+            '7',
+            '"text"',
+            '{"level":"info"}',
+            '{"event":"other","run":"r1"}',
+            '{"event":"start"}'
+        ];
+        const [run, ...others] = unfinishedRuns([...other, ...lines, cut]);
+        assert.deepEqual(others, []);
+        assert.deepEqual(inFlight(run), ['charge@0']);
+        assert.throws(() => unfinishedRuns(/** @type {any} */ (lines.join('\n'))), /TypeError: .*split\('\\n'\)/);
+    });
+
+    it('should still show a run whose first line is missing, and refuse to rebuild its flow', async function () {
+        const { lines } = journalled();
+        const flow = effectPipe(
+            () => cmd('hold'),
+            () => cmd('charge', hang)
+        );
+        void runEffect(flow(1), {}, named);
+        await settle();
+        const [run] = unfinishedRuns(lines.slice(1));
+        assert.deepEqual(commands(run), ['hold']);
+        assert.deepEqual(inFlight(run), ['charge@1']);
+        await assert.rejects(timeTravel(flow, run.trace, { log: () => {} }), /holds no initialInput/);
+    });
+
+    it('should outlive a process killed in the middle of a step', function () {
+        const folder = mkdtempSync(join(tmpdir(), 'journal-'));
+        try {
+            const file = join(folder, 'runs.ndjson');
+            const program = [
+                "import { appendFileSync } from 'node:fs';",
+                "import { Command, effectPipe, runEffect } from './index.js';",
+                "import { enableRecording } from './flight-recorder.js';",
+                `const file = ${JSON.stringify(file)};`,
+                "enableRecording({ journal: (event) => appendFileSync(file, JSON.stringify(event) + '\\n') });",
+                'const cmdHold = async () => ({ seat: 4 });',
+                "const cmdCharge = () => { process.kill(process.pid, 'SIGKILL'); return new Promise(() => {}); };",
+                'const flow = effectPipe(() => Command(cmdHold), () => Command(cmdCharge));',
+                "await runEffect(flow({ id: 1 }), {}, { flowName: 'order' });"
+            ].join('\n');
+            const { signal } = spawnSync(process.execPath, ['--input-type=module', '-e', program]);
+            assert.equal(signal, 'SIGKILL');
+            const [run] = unfinishedRuns(readFileSync(file, 'utf8').split('\n'));
+            assert.deepEqual(run.trace.trace[0].result, { seat: 4 });
+            assert.deepEqual(inFlight(run), ['cmdCharge@1']);
+        } finally {
+            rmSync(folder, { recursive: true });
+        }
     });
 });
