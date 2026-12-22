@@ -2535,7 +2535,10 @@ describe('Undo: recorded start decisions', function () {
     beforeEach(() => configureEffect());
 
     /** The decision entries of a trace, which are the ones recorded as an `Undo` command. */
-    const decisions = (/** @type {any} */ trace) => trace.trace.filter((/** @type {any} */ e) => e.command === 'Undo');
+    const decisions = (/** @type {any} */ trace) =>
+        trace.trace
+            .filter((/** @type {any} */ e) => e.command === 'Undo')
+            .map((/** @type {any} */ { startedAt, ...entry }) => entry);
 
     it('should record each undo decision as an entry', async () => {
         const t = track();

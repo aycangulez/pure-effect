@@ -401,20 +401,24 @@ Returns `{ hooks, entries, toTrace }`: `hooks` records every step of a run, pass
 - `entries`: the steps recorded so far, one per Command, one per `Parallel` and one per decision about an undo. A replay matches each on its `path`, the step's position in the flow.
 
 ```text
-{ command, path, result, durationMs }                                    a Command that returned
-{ command, path, threw: true, error, durationMs }                        a Command that threw
-{ command: 'Parallel', path, result: { cancelled, branch, branches, settled }, durationMs }
+{ command, path, result, ... }                                           a Command that returned
+{ command, path, threw: true, error, ... }                               a Command that threw
+{ command: 'Parallel', path, result: { cancelled, branch, branches, settled }, ... }
                                                                          which branch, if any, cancelled the others, how many
                                                                          branches there were, and whether it was settled;
                                                                          and 'threw: true' in 'result' when a branch threw
-{ command: 'Undo', path, result: 'started' | 'refused' }                 whether a boundary started an undo or handed it on
-{ command, path, unrecorded, durationMs }                                a Command whose result or error could not be recorded,
+{ command: 'Undo', path, result: 'started' | 'refused', ... }            whether a boundary started an undo or handed it on
+{ command, path, unrecorded, ... }                                       a Command whose result or error could not be recorded,
                                                                          because 'redact' threw on it or the 'copy' failed
 ```
 
+- Each entry also holds the following, which are for whoever reads the trace. A replay ignores them.
+    - `startedAt`: when the step started, as an ISO time such as `'2026-12-22T14:07:28.413Z'`, to line it up with a log.
+    - `durationMs`: how long it took. An `'Undo'` entry has none.
+    - `meta`: the Command's [`meta`](#commandcmdfn-nextfn-meta) without its `name`, through `redact`, to tell apart steps that share a name. It is left out when there is nothing else in it, and when it could not be recorded.
 - An older entry with `error` and no `threw` still counts as a throw.
-- `toTrace(meta)`: the entries as a trace, with `meta`'s `initialInput`, `context`, `flowName` and `version`, its `outcome` when given, and the run's failed undos as `undoFailed` when there were any, copied into the form JSON stores when it is called. If a Command can change the input or the context, as an ORM save that adds an id does, call it before the run as well, as `recordEffect` does.
-- `options.redact(value, name, kind)`: returns what the trace stores in place of `value`. `kind` is `'result'`, `'error'`, `'initialInput'` or `'context'`, and `name` is the Command's name, or the kind. How the run ended comes as a `'result'` or an `'error'` named `'outcome'`, and a failed undo's error as an `'error'` named after the Command that failed in the undo, else the last Command it ran, else `'undo'`. See [Keeping secrets out of a trace](guides/recording.md#keeping-secrets-out-of-a-trace).
+- `toTrace(meta)`: the entries as a trace, with `meta`'s `initialInput`, `context`, `flowName` and `version`, its `outcome` when given, `startedAt`, when the recorder was built, and the run's failed undos as `undoFailed` when there were any, copied into the form JSON stores when it is called. If a Command can change the input or the context, as an ORM save that adds an id does, call it before the run as well, as `recordEffect` does.
+- `options.redact(value, name, kind)`: returns what the trace stores in place of `value`. `kind` is `'result'`, `'error'`, `'meta'`, `'initialInput'` or `'context'`, and `name` is the Command's name, or the kind for the last two. Return `undefined` for a `'meta'` to keep it out of the trace. How the run ended comes as a `'result'` or an `'error'` named `'outcome'`, and a failed undo's error as an `'error'` named after the Command that failed in the undo, else the last Command it ran, else `'undo'`. See [Keeping secrets out of a trace](guides/recording.md#keeping-secrets-out-of-a-trace).
 - `options.maxEntries`: the most entries a trace keeps; the rest are counted in `dropped`, and a replay stops at the first step the trace lacks.
 - `options.stack`: record stack traces for thrown errors (off by default).
 - A value `redact` throws on or returns `undefined` for, or one JSON cannot hold, is left out and marked `unrecorded`: on its entry, or for the input, context and outcome in the trace's `unrecorded`, as in `{ context: 'copy' }`. A replay stops there with a `ReplayError` rather than hand the flow a stand-in. An error `redact` returns `undefined` for is recorded as a throw with nothing to show. See [What a trace keeps](#what-a-trace-keeps) for what a copy keeps.
@@ -466,7 +470,7 @@ A stale read replays exactly. A race between two requests does not, because a tr
 
 ### `timeTravel(flowFn, traceLog, options?)`
 
-Replays a trace and narrates it as a tree of the flow, each Command under the `Parallel` branch or `Retry` attempt it ran in, with its recorded duration to a tenth of a millisecond (`<0.1ms` for a faster step). Returns `{ result, unreached }`, as `replayEffect` does for a trace.
+Replays a trace and narrates it as a tree of the flow, each Command under the `Parallel` branch or `Retry` attempt it ran in, with its recorded `meta` and its recorded duration to a tenth of a millisecond (`<0.1ms` for a faster step). Returns `{ result, unreached }`, as `replayEffect` does for a trace.
 
 - Names any recorded steps that were never reached.
 - Warns when the trace's `version` differs from `options.version`, and when steps are named `'anonymous'`.
@@ -493,8 +497,8 @@ Options, each optional:
 - `recordOutcome` (default `true`): stores how each run ended in its trace, as `recordEffect`'s does, so a replay can say whether it ends the same way; `false` leaves it out.
 - `version`: a commit or build id attached to each trace, so `timeTravel` warns when it replays a trace against another build.
 - `journal(event)`: receives each step of every run as it starts and as it ends, to append to a file, so a process that is killed leaves behind what its runs were doing. Off by default. See [The journal](#the-journal).
-- `onSinkError`: receives an error thrown by `keep` or `sink`, and the first one `journal` throws in a run. Defaults to `console.error`.
-- `onUndoFailed(failures, flowName)`: receives a run's failed undos, as `{ name, path, error }`, once for each run that had any, whether its trace is kept or not. Defaults to `console.error`, which prints the errors as the trace keeps them, after `redact`, rather than the live ones this hook receives. A throw from it goes to `onSinkError`.
+- `onSinkError(error, run)`: receives an error thrown by `keep` or `sink`, and the first one `journal` throws in a run. `run` is `{ flowName, context }`: the run's name, `''` for one with none, and the context it ran with, to find the request by. That context is the live object, not the trace's copy, so `redact` has not seen it. Defaults to `console.error`.
+- `onUndoFailed(failures, run)`: receives a run's failed undos, as `{ name, path, error }`, and the run, as `onSinkError` gets it, once for each run that had any, whether its trace is kept or not. Defaults to `console.error`, which prints the errors as the trace keeps them, after `redact`, rather than the live ones this hook receives. A throw from it goes to `onSinkError`.
 - `onWarning`: receives a warning, once per flow, about a kept trace that will not replay as recorded, and once about a run with no `flowName`. Defaults to `console.warn`.
 
 What the flight recorder does with each run:

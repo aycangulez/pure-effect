@@ -1558,6 +1558,10 @@ export type TraceEntry = {
     command: string;
     /** The step's position in the flow, which a replay matches on. */
     path?: string;
+    /** When the step started, as an ISO time. A replay ignores it. */
+    startedAt?: string;
+    /** The Command's `meta` without its `name`, after `redact`. A replay ignores it, and `timeTravel` prints it. */
+    meta?: unknown;
     result?: unknown;
     /** Marks a step that threw; `false` is the same as leaving it out. */
     threw?: boolean;
@@ -1572,6 +1576,8 @@ export type TraceEntry = {
 export type TraceLog<I = unknown, C = unknown> = {
     flowName?: string;
     version?: string;
+    /** When the run started, as an ISO time. */
+    startedAt?: string;
     initialInput?: I;
     context?: C;
     /** How the run ended, unless it was recorded with `recordOutcome: false`. */
@@ -1593,9 +1599,11 @@ export type RecordedOutcome = { type: string; value?: unknown; error?: unknown }
 export interface RecorderOptions {
     /**
      * Scrubs each value before it enters a trace; `kind` says which. It gets a copy, so editing it in place is safe.
-     * How the run ended comes as a result or an error named `'outcome'`.
+     * How the run ended comes as a result or an error named `'outcome'`. Return `undefined` for a `'meta'` to leave it out.
      */
-    redact?: ((value: any, name: string, kind: 'result' | 'error' | 'initialInput' | 'context') => unknown) | undefined;
+    redact?:
+        | ((value: any, name: string, kind: 'result' | 'error' | 'meta' | 'initialInput' | 'context') => unknown)
+        | undefined;
     /** Cap trace length; further steps are counted in `dropped`, not stored. */
     maxEntries?: number | undefined;
     /** Record stack traces for thrown errors. Off by default. */

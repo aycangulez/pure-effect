@@ -341,6 +341,13 @@ assert.deepEqual(failedLater.result, Failure('a later step failed'));
 assert.deepEqual(savedThenFailed.names(), ['cmdHoldSeat', 'cmdChargeCard', 'cmdSaveBooking']);
 ```
 
+Take `Final` out once, to see the test fail. If it still passes, one of two things is true:
+
+- **The test is too weak.** Nothing in it fails after the unit, or it doesn't check that no undo ran.
+- **The unit doesn't need `Final`.** An undo that acts only when its own step failed, by checking its second argument, `failure`, already ignores a later failure. Leave `Final` out there, since it would promise a protection that comes from somewhere else.
+
+[Checking every way a flow can fail](#checking-every-way-a-flow-can-fail) runs the same check for every way the unit can go.
+
 A bug in a step after the point of no return rejects the run. A rejected run undoes nothing, so the saved booking stands. The recovery job decides from the booking's own state.
 
 **How the step failed.** The undo function's second argument, `failure`, is the step's `Failure`, as a run's result would hold it. It is `undefined` when the step succeeded or never finished. Use it to skip an undo after a refusal that left nothing behind, such as a declined card. Undo after anything else, since a timeout may have charged the card.
@@ -509,7 +516,29 @@ await assert.rejects(
 );
 ```
 
-Use it for a flow where failing halfway costs something. It takes the place of the tests that each set up one failure and check the same cleanup. Keep a test or two with `answers` that show what the flow does, and test a flow with nothing to undo that way too. It has limits:
+**Checking `Final`.** [`Final`](../REFERENCE.md#finaleffect) matters only when something fails after the unit it wraps. So a rule checked on the flow alone passes with or without it. Add a step that always fails after the flow, and write a rule about what must stay:
+
+```js
+const thenFails = (flow) => effectPipe(flow, () => Failure('a later step failed'));
+
+// The rule: a booking that was saved is never refunded.
+const keepsWhatItSaved = ({ asked }) => {
+    const saved = asked.some((step) => step.name === 'cmdSaveBooking' && step.outcome === ok);
+    const refunded = asked.some((step) => step.name === 'cmdRefundCard');
+    assert.ok(!(saved && refunded), 'refunded a saved booking');
+};
+
+const payAndSaveFinal = (booking) => Final(payAndSave(booking));
+await everyRun(thenFails(payAndSaveFinal)(booking), { outcomes, check: keepsWhatItSaved });
+
+// Without Final, the later failure refunds a booking that stands.
+await assert.rejects(
+    everyRun(thenFails(payAndSave)(booking), { outcomes, check: keepsWhatItSaved }),
+    /refunded a saved booking/
+);
+```
+
+Use `everyRun` for a flow where failing halfway costs something. It takes the place of the tests that each set up one failure and check the same cleanup. Keep a test or two with `answers` that show what the flow does, and test a flow with nothing to undo that way too. It has limits:
 
 - **It tries only the answers you list.** It may also try a mix a real service never gives, such as a charge that times out and is then declined when tried again. Decide whether yours can, and if not, have `check` return early for that mix.
 - **It does not see what a Command sends,** since a replay never runs a Command's function. A charge for the wrong amount passes; see [Testing what a Command sends](../README.md#testing-what-a-command-sends).

@@ -4,6 +4,12 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Changed
+
+- Breaking: a trace stores each Command's `meta`, apart from its `name`, and `timeTravel` prints it. If your `meta` holds personal data, mask it in `redact`, which gets it with the new kind `'meta'`, or return `undefined` for that kind to store none.
+- Breaking: the flight recorder's `onUndoFailed` and `onSinkError` get the run, `{ flowName, context }`, as their second argument in place of `flowName`. Read `run.flowName` there.
+- A trace and each of its entries hold `startedAt`, an ISO time.
+
 ### Added
 
 - `everyRun(flow, { outcomes, check })` in `pure-effect/testing` replays a flow for every combination of the outcomes its Commands can have, and fails on the first run that breaks the rule in `check`.

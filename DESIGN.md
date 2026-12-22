@@ -547,8 +547,9 @@ Without a copy, a later step that mutates a returned object rewrites what the tr
 
 ### `redact` sees everything a trace holds
 
-`redact` sees results, serialized errors, the trace's own `initialInput` and `context`, how the run ended, and the run's failed undos, told apart by its `kind` argument and, for the outcome, its `name`. **Keep that coverage complete if the trace format grows a field**, since a field `redact` cannot see is a field that leaks.
+`redact` sees results, serialized errors, each Command's `meta`, the trace's own `initialInput` and `context`, how the run ended, and the run's failed undos, told apart by its `kind` argument and, for the outcome, its `name`. **Keep that coverage complete if the trace format grows a field**, since a field `redact` cannot see is a field that leaks.
 
+- A Command's `meta` has a kind of its own, `'meta'`, and is left out unmarked when it cannot be recorded; see [An entry says when it started and what its Command said of itself](#an-entry-says-when-it-started-and-what-its-command-said-of-itself).
 - `undoFailed`, which `Undo` added, goes through `recordError` as an `'error'` named after the Command that failed in the undo, else the last Command it ran, else `'undo'`, so a `redact` that masks errors by kind covers it unchanged and the error stays an `Error` through it. One `redact` throws on, or whose copy throws, keeps its `name` and `path` and is marked `unrecorded` in place of `error`. The list is data for whoever reads the trace, and a replay ignores it. It is not counted against `maxEntries`, since it holds one item per failed undo, and the steps of an undo that ran a Command are entries under its `u/` path as well.
 
 - An absent `initialInput` or `context` stays `undefined`, so a redact that spreads its argument cannot invent an empty object.
@@ -852,6 +853,14 @@ The maintainer's choice, made in December 2026, before 1.0, with [The wrapping h
 - `kind` is the run's kind as `sample` counts it, which `sink` already got. The rule now reads a settled `Parallel`'s decisions, so a `keep` without it would copy a library rule.
 - `recordingHooks` refuses a `keep` declaring more than two parameters, as `checkConfiguration` refuses such a wrapping hook: one written for the older shape would read `run` as its entries and throw on every run, each throw reported to `onSinkError`.
 
+### A report says which run it is about
+
+The maintainer's choice, made in December 2026, before 1.0. `onUndoFailed` was `(failures, flowName)` and `onSinkError` `(error, flowName)`, and in that month's third DX round two agents of four had a failed-refund alert they could not trace to a request. Both take the run second, as `keep` does: `{ flowName, context }`, so the next thing they need is a field.
+
+- `context` is the live object, as a hook's `step.context` is, not the trace's redacted copy: a report runs in the application, which has it already. `flowName` is `''` for a run with none, as `keep`'s is.
+- `onWarning` keeps `(message, flowName)`: it warns once per flow, not about a run.
+- Nothing refuses a handler written for the older shape, since both shapes take two arguments: in JavaScript one prints `[object Object]`, and TypeScript refuses one that types `flowName` as a string.
+
 ### A settled batch that collected a `Failure` counts as failed
 
 The maintainer's choice, made in December 2026. A settled `Parallel` hands its failures to `next`, so a batch whose items failed ends in a `Success` with nothing thrown, and the flight recorder counted it `succeeded`: kept only as a baseline, if at all. A round 4 DX agent named it what it hated most, since the README recommended a `keep` that read the result, and `keep` cannot be given with `sample`, so keeping those runs meant giving up the default shares and the baseline.
@@ -1122,6 +1131,18 @@ Given `initialInput` and the recorded results, the flow runs the same way again,
 - A guardrail vetoes on the context or on `meta`, which `onBeforeCommand` receives.
 - A cache hook reads `meta`, which `onStep` gets in `step`, not recorded arguments.
 - Recording arguments would double a trace's PII surface for no replay benefit, since arguments are usually the sensitive half of a call.
+
+A Command's `meta` is recorded, since December 2026, and is not an argument: it is what the author chose to say about the step. See [An entry says when it started and what its Command said of itself](#an-entry-says-when-it-started-and-what-its-command-said-of-itself).
+
+### An entry says when it started and what its Command said of itself
+
+The maintainer's choice, made in December 2026, before 1.0. Agents in every DX round that month asked for start times or `meta` on an entry: a trace could not be lined up with a log, and several reads of one cache under one name could not be told apart.
+
+- `startedAt` is an ISO string, as the journal's `at` is, on each entry, an undo's decision included, and on the trace, where it is when its recorder was built, since each run has its own. `durationMs` stays measured with `performance.now()`, which a clock change cannot bend.
+- `meta` is stored without `name`, which the entry holds as `command`, and not at all when nothing else is in it. `timeTravel` prints it after the Command's name.
+- It is on by default, as `recordOutcome` is, since an option would be found after the incident that needed it. The cost is that a `redact` written before it does not know its kind, and people do put IDs and amounts in `meta`, so the changelog calls it breaking.
+- It has a kind of its own, `'meta'`, where the outcome has only a name. An outcome is a result or an error, so a `redact` for those covers it. A `meta` has neither's shape, and a `redact` that trims `cmdFetchWork`'s result by name would be handed its `meta` too.
+- One that cannot be copied, or that `redact` throws on or returns `undefined` for, is left out with no mark (`recordMeta`). `unrecorded` stops a replay, and a replay reads neither field, so a mark would cost a replay for a label. Returning `undefined` is also how a `redact` keeps `meta` out.
 
 ### A trace keeps data, not objects
 

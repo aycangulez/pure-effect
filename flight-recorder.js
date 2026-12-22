@@ -38,10 +38,10 @@ import { configureEffect, recorder, Failure } from './index.js';
  *           as it ends, to append to a file, so a process that is killed leaves behind what its runs were doing. Read
  *           it back with `unfinishedRuns`. It must be synchronous, since a write still pending when the process dies
  *           is lost. Off by default.
- * @property {((error: unknown, flowName?: string) => void) | undefined} [onSinkError] - Receives an error thrown by `keep` or
- *           `sink`, and the first `journal` throws in a run. Defaults to `console.error`.
- * @property {((failures: UndoFailure[], flowName: string) => Promise<void> | void) | undefined} [onUndoFailed] - Receives the
- *           run's failed undos with their live errors, once per run that had any, kept or not. Defaults to
+ * @property {((error: unknown, run: ReportedRun) => void) | undefined} [onSinkError] - Receives an error thrown by `keep` or
+ *           `sink`, and the first `journal` throws in a run, with the run it happened in. Defaults to `console.error`.
+ * @property {((failures: UndoFailure[], run: ReportedRun) => Promise<void> | void) | undefined} [onUndoFailed] - Receives the
+ *           run's failed undos with their live errors, and the run, once per run that had any, kept or not. Defaults to
  *           `console.error`, which prints the errors as the trace keeps them, after `redact`. A throw from it goes to
  *           `onSinkError`.
  * @property {((message: string, flowName?: string) => void) | undefined} [onWarning] - Receives a warning, once per flow, about a
@@ -65,6 +65,12 @@ import { configureEffect, recorder, Failure } from './index.js';
  * What `keep` is told about a run beside its outcome: its `flowName`, `''` for a run with none, its kind as `sample`
  * counts it, its trace's entries, and its failed undos, `[]` for none.
  * @typedef {{ flowName: string, kind: RunKind, entries: TraceEntry[], undoFailed: UndoFailure[] }} RecordedRun
+ */
+
+/**
+ * Which run a report is about: its `flowName`, `''` for a run with none, and the context it ran with, the live object
+ * rather than the copy a trace keeps, so it has not been through `redact`.
+ * @typedef {{ flowName: string, context: any }} ReportedRun
  */
 
 /**
@@ -260,7 +266,7 @@ export function recordingHooks(options = {}) {
         sample,
         keep,
         journal,
-        onSinkError = (error, flowName) => console.error(`Recording failed for '${flowName || 'flow'}':`, error),
+        onSinkError = (error, run) => console.error(`Recording failed for '${run.flowName || 'flow'}':`, error),
         onUndoFailed,
         onWarning = (message) => console.warn(message)
     } = options;
@@ -312,13 +318,13 @@ export function recordingHooks(options = {}) {
      * since a full disk would otherwise report every step.
      * @param {(event: JournalEvent) => void} journal
      * @param {ReturnType<typeof recorder>} rec
-     * @param {string} flowName
+     * @param {ReportedRun} reportedRun
      */
-    const runJournal = (journal, rec, flowName) => {
+    const runJournal = (journal, rec, reportedRun) => {
         const run = crypto.randomUUID();
         let reported = false;
         const report = (/** @type {unknown} */ error) => {
-            if (!reported) reportSinkError(error, flowName);
+            if (!reported) reportSinkError(error, reportedRun);
             reported = true;
         };
         const write = (/** @type {Unstamped<JournalEvent>} */ event) => {
@@ -328,7 +334,7 @@ export function recordingHooks(options = {}) {
                 returned.catch(report);
                 warnOnce(
                     'journal',
-                    flowName,
+                    reportedRun.flowName,
                     'journal returned a Promise. It must be synchronous, as appendFileSync is, since a write still ' +
                         'pending when the process dies is lost.'
                 );
@@ -366,6 +372,7 @@ export function recordingHooks(options = {}) {
     /** @type {RunWrapper} */
     const onRun = async (op, { flowName, initialInput, context }) => {
         const rec = recorder({ redact, maxEntries, stack });
+        const reportedRun = { flowName: flowName ?? '', context };
         // Packaged before the run, so a Command that changes its input or context cannot rewrite what the trace says
         // the run received, and a run that stops before its first Command keeps both. `toTrace` never throws, which
         // matters here, where a throw would stop the run before it started: a value it cannot record is left out and
@@ -373,7 +380,7 @@ export function recordingHooks(options = {}) {
         const head = rec.toTrace({ flowName, initialInput, context, version });
         /** @type {UndoFailure[]} The run's failed undos as the core reported them, with their live errors. */
         const failed = [];
-        const journalled = journal && runJournal(journal, rec, flowName);
+        const journalled = journal && runJournal(journal, rec, reportedRun);
         journalled?.write({ event: 'run', trace: head });
         const store = { rec, head, failed, collected: false, journal: journalled };
         return scope.run(store, async () => {
@@ -392,9 +399,9 @@ export function recordingHooks(options = {}) {
             // A throw from the report, like one from `keep`, goes to `onSinkError`, and neither stops the other.
             if (failed.length > 0) {
                 try {
-                    await reportUndoFailed([...failed], tail.undoFailed ?? [], flowName ?? '');
+                    await reportUndoFailed([...failed], tail.undoFailed ?? [], reportedRun);
                 } catch (error) {
-                    reportSinkError(error, flowName);
+                    reportSinkError(error, reportedRun);
                 }
             }
             try {
@@ -438,7 +445,7 @@ export function recordingHooks(options = {}) {
                     );
                 }
             } catch (error) {
-                reportSinkError(error, flowName);
+                reportSinkError(error, reportedRun);
             }
             // Last, so a process killed while its sink was storing the trace leaves the run in the journal.
             journalled?.write({ event: 'end' });
@@ -510,20 +517,20 @@ export function recordingHooks(options = {}) {
      * through `redact`, since a live error can hold what `redact` keeps out of stored traces.
      * @param {UndoFailure[]} failures - As the core reported them
      * @param {NonNullable<TraceLog['undoFailed']>} copies - As the trace keeps them
-     * @param {string} flowName
+     * @param {ReportedRun} run
      */
-    const reportUndoFailed = async (failures, copies, flowName) => {
-        if (onUndoFailed) return await onUndoFailed(failures, flowName);
+    const reportUndoFailed = async (failures, copies, run) => {
+        if (onUndoFailed) return await onUndoFailed(failures, run);
         console.error(
-            `Undo failed in '${flowName || 'flow'}': ` + copies.map((copy) => copy.path).join(', '),
+            `Undo failed in '${run.flowName || 'flow'}': ` + copies.map((copy) => copy.path).join(', '),
             ...copies.map((copy) => ('error' in copy ? copy.error : copy))
         );
     };
 
     /** A reporter that throws does not change the run either. */
-    const reportSinkError = (/** @type {unknown} */ error, /** @type {string} */ flowName) => {
+    const reportSinkError = (/** @type {unknown} */ error, /** @type {ReportedRun} */ run) => {
         try {
-            onSinkError(error, flowName);
+            onSinkError(error, run);
         } catch {}
     };
 

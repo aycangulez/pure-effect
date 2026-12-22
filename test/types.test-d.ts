@@ -1105,6 +1105,9 @@ expectAssignable<TraceLog>(importedFixture);
 replayEffect(typedFlow(importedFixture.initialInput), importedFixture);
 // A value the recorder could not record is marked rather than stored, and declared as JSON imports widen it, as `threw` is
 expectType<string | undefined>(rec.entries[0].unrecorded);
+expectType<string | undefined>(rec.entries[0].startedAt);
+expectType<unknown>(rec.entries[0].meta);
+expectType<string | undefined>(rec.toTrace().startedAt);
 expectType<{ initialInput?: string; context?: string; outcome?: string } | undefined>(rec.toTrace().unrecorded);
 // A fixture imported as JSON widens its outcome's type to a string, and still replays
 declare const fixtureWithOutcome: { trace: []; outcome: { type: string; value: { id: number } } };
@@ -1119,7 +1122,7 @@ expectAssignable<TraceLog>(unrecordedFixture);
 const redactor: RecorderOptions['redact'] = (value, name, kind) => {
     expectType<any>(value);
     expectType<string>(name);
-    expectType<'result' | 'error' | 'initialInput' | 'context'>(kind);
+    expectType<'result' | 'error' | 'meta' | 'initialInput' | 'context'>(kind);
     return value;
 };
 // @ts-expect-error 'argument' is not a kind a trace records
@@ -1508,7 +1511,13 @@ expectType<string[]>(answers({ a: { result: 1 } }).names());
 
 // The flight recorder hands its sink why it kept each trace, and a sink written for one argument still fits.
 import { enableRecording } from '../flight-recorder.js';
-import type { KeptRun, RecordedRun, RecordingOptions } from '../flight-recorder.js';
+import type {
+    KeptRun,
+    RecordedRun,
+    RecordingOptions,
+    ReportedRun,
+    UndoFailure as RecordedFailure
+} from '../flight-recorder.js';
 enableRecording({
     sink: (trace, kept) => {
         expectType<KeptRun>(kept);
@@ -1531,6 +1540,20 @@ enableRecording({
 });
 // @ts-expect-error keep takes the outcome and the run, so a third parameter has nothing to receive
 enableRecording({ keep: (result, entries, flowName: string) => true });
+// a report says which run it is about, by name and context
+enableRecording({
+    onUndoFailed: (failures, run) => {
+        expectType<RecordedFailure[]>(failures);
+        expectType<ReportedRun>(run);
+        expectType<string>(run.flowName);
+        expectType<any>(run.context);
+    },
+    onSinkError: (error, run) => expectType<ReportedRun>(run)
+});
+// @ts-expect-error a report's second argument is the run, no longer its name
+enableRecording({ onUndoFailed: (failures, flowName: string) => {} });
+// @ts-expect-error a report's second argument is the run, no longer its name
+enableRecording({ onSinkError: (error, flowName: string) => {} });
 // a settled Parallel's decision lists the branches that collected a Failure
 const settledDecision: ParallelDecision = { cancelled: false, branches: 3, settled: true, failed: [0, 2] };
 expectType<readonly number[] | undefined>(settledDecision.cancelled === false ? settledDecision.failed : undefined);

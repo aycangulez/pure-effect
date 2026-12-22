@@ -79,16 +79,16 @@ export type RecordingOptions = {
     journal?: ((event: JournalEvent) => void) | undefined;
     /**
      * - Receives an error thrown by `keep` or
-     * `sink`, and the first `journal` throws in a run. Defaults to `console.error`.
+     * `sink`, and the first `journal` throws in a run, with the run it happened in. Defaults to `console.error`.
      */
-    onSinkError?: ((error: unknown, flowName?: string) => void) | undefined;
+    onSinkError?: ((error: unknown, run: ReportedRun) => void) | undefined;
     /**
      * - Receives the
-     * run's failed undos with their live errors, once per run that had any, kept or not. Defaults to
+     * run's failed undos with their live errors, and the run, once per run that had any, kept or not. Defaults to
      * `console.error`, which prints the errors as the trace keeps them, after `redact`. A throw from it goes to
      * `onSinkError`.
      */
-    onUndoFailed?: ((failures: UndoFailure[], flowName: string) => Promise<void> | void) | undefined;
+    onUndoFailed?: ((failures: UndoFailure[], run: ReportedRun) => Promise<void> | void) | undefined;
     /**
      * - Receives a warning, once per flow, about a
      * kept trace that will not replay as recorded: it has no input, `maxEntries` cut it short, some of its values
@@ -122,6 +122,14 @@ export type RecordedRun = {
     kind: RunKind;
     entries: TraceEntry[];
     undoFailed: UndoFailure[];
+};
+/**
+ * Which run a report is about: its `flowName`, `''` for a run with none, and the context it ran with, the live object
+ * rather than the copy a trace keeps, so it has not been through `redact`.
+ */
+export type ReportedRun = {
+    flowName: string;
+    context: any;
 };
 /**
  * What `journal` is handed, each with the `run` it belongs to, an ID of its own, and the time as an ISO string: a run

@@ -2661,10 +2661,13 @@ const isReplayOutcome = (value) => isObject(value) && ('result' in value || 'err
  * A recorded step: a Command's result or error, or a Parallel's decision, recorded as `command` 'Parallel' at the
  * Parallel's own path. An undo's start decision is recorded as `command` 'Undo' at the decision's path, with `result`
  * 'started' or 'refused' and no timing. `threw` marks a throw, since JSON drops an `error` key whose value is `undefined`.
- * `unrecorded` says why the entry holds no value. `durationMs` is rounded to microseconds.
+ * `unrecorded` says why the entry holds no value. `startedAt` is an ISO time, `meta` the Command's own without its
+ * `name`, and `durationMs` is rounded to microseconds; a replay reads none of the three.
  * @typedef {{
  *   command: string,
  *   path?: string,
+ *   startedAt?: string,
+ *   meta?: any,
  *   result?: any,
  *   threw?: true,
  *   error?: any,
@@ -2675,11 +2678,12 @@ const isReplayOutcome = (value) => isObject(value) && ('result' in value || 'err
 
 /**
  * The reference trace format produced by `recorder`. A convenience, not a contract: `replayEffect` takes a Resolver,
- * so any storage shape works. `outcome` is how the run ended, unless it was recorded with `recordOutcome: false`, and
+ * so any storage shape works. `startedAt` is when the run started, and `outcome` how it ended, unless it was recorded with `recordOutcome: false`, and
  * `unrecorded` says why the trace holds no `initialInput`, `context` or `outcome`.
  * @typedef {{
  *   flowName?: string,
  *   version?: string,
+ *   startedAt?: string,
  *   initialInput?: any,
  *   context?: any,
  *   outcome?: RecordedOutcome,
@@ -2827,8 +2831,8 @@ const revived = (value) => {
 /**
  * @typedef {Object} RecorderOptions
  * @property {(value: any, name: string, kind: string) => any} [redact] - Scrubs every value a trace holds. `kind` is
- *           `'result'`, `'error'`, `'initialInput'` or `'context'`, and `name` is the Command's name for the first
- *           two and the kind for the others. It is handed a copy; a value it throws on is left out and marked.
+ *           `'result'`, `'error'`, `'meta'`, `'initialInput'` or `'context'`, and `name` is the Command's name for the
+ *           first three and the kind for the others. It is handed a copy; a value it throws on is left out and marked.
  * @property {number} [maxEntries] - Caps trace length; further steps are counted in `dropped`, not stored.
  * @property {boolean} [stack] - Records stack traces for thrown errors.
  */
@@ -2975,17 +2979,20 @@ const recorder = (options = {}) => {
     /** @type {TraceEntry[]} */
     const entries = [];
     let dropped = 0;
+    // Each run has its own recorder, so its start is the run's.
+    const runStartedAt = isoNow();
 
     /**
      * Records each step it wraps and changes nothing about it: `op` runs, its result is returned, and its error
      * propagates.
      * @type {StepRunner}
      */
-    const onStep = async (op, { name, type, path }) => {
+    const onStep = async (op, { name, type, path, meta }) => {
+        const startedAt = isoNow();
         const started = performance.now();
         const keep = (/** @type {boolean} */ threw, /** @type {any} */ outcome) => {
             const durationMs = Math.round((performance.now() - started) * 1000) / 1000;
-            const entry = traceEntry(settings, { name, type, path, durationMs }, threw, outcome);
+            const entry = traceEntry(settings, { name, type, path, meta, startedAt, durationMs }, threw, outcome);
             if (entries.length < maxEntries) entries.push(entry);
             else dropped++;
         };
@@ -3022,12 +3029,12 @@ const recorder = (options = {}) => {
      */
     const onUndoStart = ({ path, started }) => {
         if (entries.length < maxEntries)
-            entries.push({ command: 'Undo', path, result: started ? 'started' : 'refused' });
+            entries.push({ command: 'Undo', path, startedAt: isoNow(), result: started ? 'started' : 'refused' });
         else dropped++;
     };
 
     /** @param {TraceMeta} [meta] */
-    const toTrace = (meta = {}) => packTrace(settings, meta, entries, dropped, undoFailed);
+    const toTrace = (meta = {}) => packTrace(settings, meta, runStartedAt, entries, dropped, undoFailed);
     return { hooks: { onStep, onUndoFailed, onUndoStart }, entries, toTrace };
 };
 
@@ -3037,23 +3044,29 @@ const recorder = (options = {}) => {
  * @typedef {{ redact: (value: any, name: string, kind: string) => any, stack: boolean }} RecorderSettings
  */
 
+/** The time now as an ISO string, which sorts as text and lines up with a log's. */
+const isoNow = () => new Date().toISOString();
+
 /**
  * The trace entry for one step: its result or error, copied and redacted, or why it holds neither. A Parallel's
  * decision holds no user data and must survive intact for a replay, so it is not redacted.
  * @param {RecorderSettings} settings
- * @param {{ name: string, type: string, path: string | undefined, durationMs: number }} step
+ * @param {{ name: string, type: string, path: string | undefined, meta?: any, startedAt: string, durationMs: number }} step
  * @param {boolean} threw
  * @param {any} outcome - What the step returned, or what it threw
  * @returns {TraceEntry}
  */
-const traceEntry = (settings, { name, type, path, durationMs }, threw, outcome) => {
+const traceEntry = (settings, { name, type, path, meta, startedAt, durationMs }, threw, outcome) => {
     const recorded = threw
         ? recordError(settings, outcome, name)
         : type === 'Parallel'
           ? recordPart('copy', () => snapshot(outcome))
           : copyAndRedact(settings, outcome, name, 'result');
     /** @type {TraceEntry} */
-    const entry = threw ? { command: name, path, threw: true } : { command: name, path };
+    const entry = { command: name, path, startedAt };
+    const recordedMeta = recordMeta(settings, meta, name);
+    if (recordedMeta !== undefined) entry.meta = recordedMeta;
+    if (threw) entry.threw = true;
     if ('unrecorded' in recorded) return { ...entry, unrecorded: recorded.unrecorded, durationMs };
     return threw ? { ...entry, error: recorded.value, durationMs } : { ...entry, result: recorded.value, durationMs };
 };
@@ -3071,6 +3084,27 @@ const copyAndRedact = (settings, value, name, kind) => {
     if ('unrecorded' in copied) return copied;
     const redacted = recordPart('redact', () => redactCopy(settings.redact, copied.value, name, kind));
     return droppedByRedact(copied.value, redacted) ? { unrecorded: 'redact' } : redacted;
+};
+
+/**
+ * A Command's `meta` as its entry holds it, copied and redacted, without the `name` the entry holds as `command`, or
+ * `undefined` for one with nothing else in it. One it cannot record is left out unmarked, since `unrecorded` stops a
+ * replay and a replay does not read `meta`.
+ * @param {RecorderSettings} settings
+ * @param {any} meta - Unchecked, so it may be anything
+ * @param {string} name
+ * @returns {any}
+ */
+const recordMeta = (settings, meta, name) => {
+    if (!isObject(meta)) return undefined;
+    const copied = recordPart('copy', () => {
+        const { name: _, ...rest } = meta;
+        const copy = snapshot(rest);
+        return Object.keys(copy).length > 0 ? copy : undefined;
+    });
+    if ('unrecorded' in copied || copied.value === undefined) return undefined;
+    const redacted = recordPart('redact', () => redactCopy(settings.redact, copied.value, name, 'meta'));
+    return 'value' in redacted ? redacted.value : undefined;
 };
 
 /**
@@ -3145,12 +3179,13 @@ const recordOutcome = (settings, outcome) => {
  * left alone, so a redact that spreads its argument cannot invent an empty object.
  * @param {RecorderSettings} settings
  * @param {TraceMeta} meta
+ * @param {string} startedAt
  * @param {TraceEntry[]} entries
  * @param {number} dropped
  * @param {RecordedUndoFailure[]} undoFailed - The recorder's failed undos, left out of the trace when there are none
  * @returns {TraceLog}
  */
-const packTrace = (settings, meta, entries, dropped, undoFailed) => {
+const packTrace = (settings, meta, startedAt, entries, dropped, undoFailed) => {
     const field = (/** @type {any} */ value, /** @type {string} */ kind) =>
         value === undefined ? { value } : copyAndRedact(settings, value, kind, kind);
     const initialInput = field(meta.initialInput, 'initialInput');
@@ -3164,6 +3199,7 @@ const packTrace = (settings, meta, entries, dropped, undoFailed) => {
     return {
         flowName: meta.flowName,
         version: meta.version,
+        startedAt,
         initialInput: 'value' in initialInput ? initialInput.value : undefined,
         context: 'value' in context ? context.value : undefined,
         ...(outcome !== undefined && 'value' in outcome ? { outcome: outcome.value } : {}),
@@ -4141,7 +4177,7 @@ const timeTravel = async (flowFn, traceLog, options = {}) => {
     log(`Initial input: ${formatForLog(initialInput)}`);
     /** @type {NarratedStep[]} */
     const narrated = [];
-    const timing = stepTimings(trace);
+    const recordedAt = recordedEntries(trace);
     let replay;
     try {
         if (buildFault) throw buildFault.error;
@@ -4153,10 +4189,13 @@ const timeTravel = async (flowFn, traceLog, options = {}) => {
                 // A step the trace does not hold is refused or run live by `replayEffect`, not narrated here.
                 if (outcome === undefined) return;
                 // Written now, before the flow is handed the answer and can change it.
+                const recorded = recordedAt(step);
+                const label =
+                    recorded?.meta === undefined ? step.name : `${step.name} ${formatForLog(recorded.meta, 0)}`;
                 const line =
                     'error' in outcome
-                        ? `${step.name} threw${timing(step)} ${formatForLog(outcome.error, 0)}`
-                        : `${step.name} returned${timing(step)} ${formatForLog(outcome.result, 0)}`;
+                        ? `${label} threw${timing(recorded)} ${formatForLog(outcome.error, 0)}`
+                        : `${label} returned${timing(recorded)} ${formatForLog(outcome.result, 0)}`;
                 narrated.push({ step, line });
             }
         });
@@ -4327,19 +4366,25 @@ const traceWarnings = (traceLog, trace, version, inputKept) => {
 };
 
 /**
- * Looks up how long each recorded step took, for narration: by path, or by position for a trace without paths. It is
- * printed to a tenth of a millisecond, since timer jitter swamps the microseconds the trace keeps.
+ * Looks up the entry each step was answered from, for narration: by path, or by position for a trace without paths.
  * @param {TraceEntry[]} trace
- * @returns {(step: ReplayStep) => string}
+ * @returns {(step: ReplayStep) => TraceEntry | undefined}
  */
-const stepTimings = (trace) => {
+const recordedEntries = (trace) => {
     const byPath = new Map(trace.filter(hasPath).map((e) => [e.path, e]));
-    return (step) => {
-        const recorded = byPath.get(step.path) ?? trace[step.index];
-        if (typeof recorded?.durationMs !== 'number') return '';
-        const shown = recorded.durationMs.toFixed(1);
-        return ` in ${shown === '0.0' ? '<0.1' : shown}ms`;
-    };
+    return (step) => byPath.get(step.path) ?? trace[step.index];
+};
+
+/**
+ * How long a recorded step took, for narration, to a tenth of a millisecond, since timer jitter swamps the
+ * microseconds the trace keeps.
+ * @param {TraceEntry | undefined} recorded
+ * @returns {string}
+ */
+const timing = (recorded) => {
+    if (typeof recorded?.durationMs !== 'number') return '';
+    const shown = recorded.durationMs.toFixed(1);
+    return ` in ${shown === '0.0' ? '<0.1' : shown}ms`;
 };
 
 /**

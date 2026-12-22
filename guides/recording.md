@@ -34,6 +34,20 @@ To install it beside other hooks, such as the [telemetry example](hooks.md#traci
 
 The flight recorder keeps the trace of a run that failed, in which a Command threw, in which an undo failed, or in which a settled `Parallel` collected a `Failure`, and a [baseline](#keeping-a-baseline-of-successful-runs) of successful runs: the first of each flow, then one an hour. It passes every value through `redact`, caps a trace at `maxEntries`, reports a storage failure to `onSinkError` and a failed undo to `onUndoFailed`, which default to `console.error`, and warns once per flow about a trace that has no input, was capped, is missing values, or has steps named `'anonymous'`. It also warns once about a run with no `flowName`, kept or not, because unnamed runs share one name, so their traces, shares, baseline and `perMinute` cap are pooled across flows. Each trace also holds how its run ended, unless it is given `recordOutcome: false`, so a replay can say whether it ends the same way; see [Checking that a replay ends the same way](time-travel.md#checking-that-a-replay-ends-the-same-way).
 
+Both reports also say which run they are about, as `{ flowName, context }`, so an alert can name the request:
+
+```js
+import { recordingHooks } from 'pure-effect/flight-recorder';
+
+const pages = []; // stands for your pager
+const reporting = recordingHooks({
+    onUndoFailed: (failures, run) => {
+        const undos = failures.map((failure) => failure.name).join(', ');
+        pages.push(`${run.flowName} ${run.context.requestId}: ${undos} failed`);
+    }
+});
+```
+
 A trace stores every value as JSON, so return plain data from Commands; [Keeping a replay faithful](time-travel.md#keeping-a-replay-faithful) shows how.
 
 A run whose process is killed never reaches the sink; [Seeing what a crashed run was doing](#seeing-what-a-crashed-run-was-doing) covers those.
@@ -158,7 +172,7 @@ Exact rules: [the journal](../REFERENCE.md#the-journal).
 
 ## Keeping secrets out of a trace
 
-`redact` sees everything a trace stores: each result, each thrown error, the flow's input, the context, and how the run ended, as a result or an error named `'outcome'`, told apart by `kind`.
+`redact` sees everything a trace stores: each result, each thrown error, each Command's `meta`, the flow's input, the context, and how the run ended, as a result or an error named `'outcome'`, told apart by `kind`.
 
 Check a value before replacing a field in it, since `{ ...value, email: '[redacted]' }` turns a `null` into an object and the replay takes the other branch:
 
@@ -171,6 +185,7 @@ const redact = (value, name, kind) => {
     if (kind === 'initialInput') return mask(value, 'cardNumber');
     if (kind === 'context') return mask(value, 'authToken');
     if (kind === 'error') return mask(value, 'attempted');
+    if (kind === 'meta') return mask(value, 'email');
     // The flow returns the user it fetched, so its outcome holds the email too.
     return name === 'cmdFetchUser' || name === 'outcome' ? mask(value, 'email') : value;
 };
@@ -179,6 +194,8 @@ const redact = (value, name, kind) => {
 assert.equal(redact(null, 'cmdFetchUser', 'result'), null); // still nothing found
 assert.equal(redact('card_declined', 'cmdCharge', 'error'), 'card_declined'); // still a string
 ```
+
+A trace keeps each Command's `meta`, apart from its `name`, so that you can tell two steps with the same name apart. If you put an email or an amount there, mask it, as above, or return `undefined` when `kind` is `'meta'` to store none of it. A replay doesn't read `meta`, so nothing in it needs a stand-in.
 
 A replay rebuilds the flow from the redacted input and context. So a field a step checks, such as a password, needs a stand-in the check treats the same way, as the `redact` in [Recording in Production](#recording-in-production) does. A context field an `Ask` reads should stay.
 

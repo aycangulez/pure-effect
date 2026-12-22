@@ -676,7 +676,7 @@ await replayEffect(bookAndPublish(booking), publishFails, { context: { bookingId
 assert.deepEqual(publishFails.names(), ['cmdHoldSeat', 'cmdChargeCard', 'cmdPublishBooked']);
 ```
 
-Keep a test like this even when nothing after the unit can fail today: put a step that returns a `Failure` after the unit, so that a change that drops `Final` fails the test.
+Keep a test like this even when nothing after the unit can fail today: put a step that returns a `Failure` after the unit, so that a change that drops `Final` fails the test. [Checking every way a flow can fail](guides/failures.md#checking-every-way-a-flow-can-fail) does it for every way the unit can go. Then take `Final` out once, to see the test fail. If it still passes, the test is too weak or the unit doesn't need `Final`.
 
 A unit whose undos depend on each other, made final, is `Final(Undo(unit, undo))`. The [recovery job template](guides/failures.md#a-recovery-job-for-runs-that-rejected) builds one, and its job runs the same undo for a run that rejected.
 
