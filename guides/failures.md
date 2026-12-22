@@ -345,6 +345,8 @@ A bug in a step after the point of no return rejects the run. A rejected run und
 
 **How the step failed.** The undo function's second argument, `failure`, is the step's `Failure`, as a run's result would hold it. It is `undefined` when the step succeeded or never finished. Use it to skip an undo after a refusal that left nothing behind, such as a declined card. Undo after anything else, since a timeout may have charged the card.
 
+Under a `Retry`, `failure` tells you only about the last attempt. An earlier one may have timed out after charging the card. So skip the undo only if a retry of a charge that went through returns that charge, never a decline, as a gateway that remembers the booking's ID does. If yours may decline it, always refund: the refund does nothing when nothing was charged.
+
 Where the declined card's code sits depends on how the step gave up. After a `Retry` gave up, `failure.error` is `{ retryExhausted, lastError, retries }`, so the code is `failure.error.lastError.code`:
 
 ```js
@@ -357,7 +359,8 @@ const chargeWithRetry = (booking) => {
             retryIf: (error) => error.code !== 'card_declined'
         }
     );
-    // A declined card charged nothing. Anything else, a timeout included, may have charged it.
+    // A decline means no attempt charged the card, because this gateway answers a repeated booking ID with the first
+    // charge. Anything else, a timeout included, may have charged it.
     return Undo(charge, (_, failure) =>
         failure?.error.lastError?.code === 'card_declined' ? Success(null) : refundCard(booking.id)
     );
@@ -377,6 +380,7 @@ const chargeWithFallback = (booking) => {
             onExhausted: (gaveUp) => Failure(gaveUp.lastError.code === 'card_declined' ? 'card_declined' : gaveUp)
         }
     );
+    // Skipping the refund relies on the same gateway rule as chargeWithRetry.
     return Undo(charge, (_, failure) => (failure?.error === 'card_declined' ? Success(null) : refundCard(booking.id)));
 };
 
