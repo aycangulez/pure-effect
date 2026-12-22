@@ -13,7 +13,7 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 ### Added
 
 - `everyRun(flow, { outcomes, check })` in `pure-effect/testing` replays a flow for every combination of the outcomes its Commands can have, and fails on the first run that breaks the rule in `check`.
-- The flight recorder takes `journal`, which is handed each step as it starts and as it ends, and `unfinishedRuns` rebuilds from it the runs a killed process never finished, with the steps they were in the middle of.
+- The flight recorder takes `journal`, which is handed each step as it starts and as it ends, and `unfinishedRuns` rebuilds from it the runs a killed process never finished, with the steps they were in the middle of and each one's `meta`.
 
 ## [0.26.0] - 2026-12-20
 

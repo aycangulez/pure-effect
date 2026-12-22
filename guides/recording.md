@@ -142,7 +142,7 @@ const fileOf = (name) => `${folder}/${name}`;
 mkdirSync(folder, { recursive: true });
 const lines = readdirSync(folder).flatMap((name) => readFileSync(fileOf(name), 'utf8').split('\n'));
 for (const { trace, startedAt, inFlight } of unfinishedRuns(lines)) {
-    const steps = inFlight.map((step) => step.command).join(', ');
+    const steps = inFlight.map((step) => `${step.command} ${JSON.stringify(step.meta ?? {})}`).join(', ');
     console.error(`${trace.flowName}, started ${startedAt}, never ended. In flight: ${steps || 'nothing'}`);
 }
 
@@ -157,7 +157,7 @@ enableRecording({
 });
 ```
 
-It prints a line such as `checkout, started 2026-12-22T09:00:00.000Z, never ended. In flight: cmdChargeCard`. Each run's `trace` also replays with `timeTravel`, which shows what every finished step returned and stops at a step in flight.
+It prints a line such as `checkout, started 2026-12-22T09:00:00.000Z, never ended. In flight: cmdChargeCard {"orderId":"o1"}`. The order's ID is there because the Command was built with it in its `meta`, as in `Command(cmdChargeCard, next, { orderId: order.id })`. Each run's `trace` also replays with `timeTravel`, which shows what every finished step returned and stops at a step in flight.
 
 What to know:
 

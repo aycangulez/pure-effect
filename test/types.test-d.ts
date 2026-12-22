@@ -1568,10 +1568,12 @@ enableRecording({
         expectType<string>(event.run);
         if (event.event === 'entry') expectType<TraceEntry>(event.entry);
         if (event.event === 'start') expectType<string>(event.command);
+        if (event.event === 'start') expectType<unknown>(event.meta);
     }
 });
 enableRecording({ journal: undefined });
 expectType<UnfinishedRun[]>(unfinishedRuns(['{}']));
 expectType<TraceLog>(unfinishedRuns([] as JournalEvent[])[0].trace);
+expectType<unknown>(unfinishedRuns([])[0].inFlight[0].meta);
 // @ts-expect-error a journal is a function, not a file's path
 enableRecording({ journal: './journal.log' });

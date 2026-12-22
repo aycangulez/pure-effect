@@ -148,6 +148,7 @@ export type JournalEvent = {
           event: 'start';
           command: string;
           path: string;
+          meta?: unknown;
       }
     | {
           event: 'entry';
@@ -176,6 +177,7 @@ export type UnfinishedRun = {
     inFlight: {
         command: string;
         path: string;
+        meta?: unknown;
         startedAt: string;
     }[];
 };
@@ -231,7 +233,7 @@ export type Unstamped<E> = E extends unknown ? Omit<E, 'run' | 'at'> : never;
  */
 export type RunJournal = {
     write: (event: Unstamped<JournalEvent>) => void;
-    started: (command: string, path: string) => void;
+    started: (command: string, path: string, meta: unknown) => void;
     deciding: (path: string) => void;
     ended: (path: string) => void;
 };

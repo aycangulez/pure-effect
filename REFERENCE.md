@@ -530,7 +530,7 @@ The sink gets a trace once its run has ended, so a run whose process was killed,
 
 - Every event has `event`, its kind; `run`, an ID the flight recorder gives the run; and `at`, the time as an ISO string. The kinds are:
     - `'run'`: a run started. `trace` holds its `flowName`, `version`, `initialInput` and `context`.
-    - `'start'`: a step is about to start, a Command or a `Parallel`, with its `command` and `path`.
+    - `'start'`: a step is about to start, a Command or a `Parallel`, with its `command` and `path`, and the Command's `meta` as its entry in the trace holds it.
     - `'entry'`: a step ended, or a decision to undo was made. `entry` is what the trace holds for it.
     - `'dropped'`: the step at `path` ended, and `maxEntries` kept it out of the trace.
     - `'undoFailed'`: an undo failed. `failure` is what the trace holds for it.
@@ -544,7 +544,7 @@ The sink gets a trace once its run has ended, so a run whose process was killed,
 `unfinishedRuns(events)` takes the journal's lines, or the events themselves, in the order they were written, and returns a list of `{ run, startedAt, trace, inFlight }`, one for each run with no `'end'`:
 
 - `trace` holds the steps that ended, as a trace for `timeTravel` or `replayEffect`, whose replay stops with a `ReplayError` at a step in flight. It has no `outcome`, since the run had none.
-- `inFlight` lists each step that started and has no entry, as `{ command, path, startedAt }`. It may or may not have taken effect. It is empty for a run stopped between steps, or while its sink was storing its trace.
+- `inFlight` lists each step that started and has no entry, as `{ command, path, startedAt }`, with the Command's `meta` when there is one. It may or may not have taken effect. It is empty for a run stopped between steps, or while its sink was storing its trace.
 - A run still going in a live process looks the same as one that died, so tell them apart by the process that wrote the journal, or by `startedAt`.
 - A line that is not a journal event is skipped, such as one cut short as the process died. A run whose first line is missing is still listed, with no input or context, so `timeTravel` refuses its trace.
 - One string in place of the lines throws a `TypeError`.

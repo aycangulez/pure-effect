@@ -79,7 +79,7 @@ import { configureEffect, recorder, Failure } from './index.js';
  * an undo that failed, and a run that ended, its trace stored if it was kept. All of it has been through `redact`.
  * @typedef {{ run: string, at: string } & (
  *     | { event: 'run', trace: TraceLog }
- *     | { event: 'start', command: string, path: string }
+ *     | { event: 'start', command: string, path: string, meta?: unknown }
  *     | { event: 'entry', entry: TraceEntry }
  *     | { event: 'dropped', path: string }
  *     | { event: 'undoFailed', failure: NonNullable<TraceLog['undoFailed']>[number] }
@@ -90,7 +90,7 @@ import { configureEffect, recorder, Failure } from './index.js';
 /**
  * A run the journal holds no end for: its ID, when it started, the trace of what it finished, and the steps that had
  * started and not ended. Such a step may or may not have taken effect.
- * @typedef {{ run: string, startedAt: string, trace: TraceLog, inFlight: { command: string, path: string, startedAt: string }[] }} UnfinishedRun
+ * @typedef {{ run: string, startedAt: string, trace: TraceLog, inFlight: { command: string, path: string, meta?: unknown, startedAt: string }[] }} UnfinishedRun
  */
 
 /**
@@ -128,7 +128,7 @@ import { configureEffect, recorder, Failure } from './index.js';
  * What the hooks tell a run's journal.
  * @typedef {Object} RunJournal
  * @property {(event: Unstamped<JournalEvent>) => void} write
- * @property {(command: string, path: string) => void} started
+ * @property {(command: string, path: string, meta: unknown) => void} started
  * @property {(path: string) => void} deciding
  * @property {(path: string) => void} ended
  */
@@ -314,6 +314,24 @@ export function recordingHooks(options = {}) {
     };
 
     /**
+     * A Command's `meta` as its entry will hold it, for the line written before the entry exists, or `undefined` for
+     * one with nothing to say or that cannot be recorded. A recorder of its own packs it, as an input whose `redact`
+     * is told it is a `meta`, so the copying and the rule for a `redact` that throws stay the core's.
+     * @param {string} command
+     * @param {unknown} meta
+     */
+    const recordedMeta = (command, meta) => {
+        if (meta === null || typeof meta !== 'object') return undefined;
+        const packed = recorder({
+            redact: ({ name, ...rest }) => {
+                if (Object.keys(rest).length === 0) return undefined;
+                return redact ? redact(rest, command, 'meta') : rest;
+            }
+        });
+        return packed.toTrace({ initialInput: meta }).initialInput;
+    };
+
+    /**
      * Writes one run to the journal. A journal that throws changes nothing about the run, and is reported once for it,
      * since a full disk would otherwise report every step.
      * @param {(event: JournalEvent) => void} journal
@@ -355,9 +373,10 @@ export function recordingHooks(options = {}) {
         };
         return {
             write,
-            started: (/** @type {string} */ command, /** @type {string} */ path) => {
+            started: (/** @type {string} */ command, /** @type {string} */ path, /** @type {unknown} */ meta) => {
                 open.add(path);
-                write({ event: 'start', command, path });
+                const recorded = recordedMeta(command, meta);
+                write({ event: 'start', command, path, ...(recorded !== undefined && { meta: recorded }) });
             },
             /** A decision to undo has no start of its own, being made at once. */
             deciding: (/** @type {string} */ path) => void open.add(path),
@@ -542,7 +561,7 @@ export function recordingHooks(options = {}) {
     const onStep = async (op, step) => {
         const store = scope.getStore();
         if (!store) return await op();
-        store.journal?.started(step.name, step.path);
+        store.journal?.started(step.name, step.path, step.meta);
         /** @type {unknown} */
         let returned;
         try {
@@ -630,8 +649,10 @@ export function unfinishedRuns(events) {
         const close = (/** @type {string | undefined} */ path) => {
             run.inFlight = run.inFlight.filter((step) => step.path !== path);
         };
-        if (event.event === 'start') run.inFlight.push({ command: event.command, path: event.path, startedAt: at });
-        else if (event.event === 'entry') {
+        if (event.event === 'start') {
+            const { command, path, meta } = event;
+            run.inFlight.push({ command, path, ...(meta !== undefined && { meta }), startedAt: at });
+        } else if (event.event === 'entry') {
             trace.trace.push(event.entry);
             close(event.entry.path);
         } else if (event.event === 'dropped') {

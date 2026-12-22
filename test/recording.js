@@ -3470,6 +3470,68 @@ describe('pure-effect/flight-recorder: journal', function () {
         assert.deepEqual(reported, ['down'], 'not an unhandled rejection');
     });
 
+    describe("a started step's meta", function () {
+        const tagged = (/** @type {any} */ meta) => Command(hang, undefined, meta);
+        const started = async (/** @type {any} */ meta, /** @type {RecordingOptions} */ options = {}) => {
+            const { lines, events } = journalled(options);
+            void runEffect(effectPipe(() => tagged(meta))(1), {}, named);
+            await settle();
+            const start = events().find((event) => event.event === 'start');
+            const [run] = unfinishedRuns(lines);
+            return { start: /** @type {any} */ (start), step: run.inFlight[0] };
+        };
+
+        it('should say what a step in flight was about, without the name the event already holds', async function () {
+            const { start, step } = await started({ name: 'charge', orderId: 'o1' });
+            assert.deepEqual([start.command, start.meta], ['charge', { orderId: 'o1' }]);
+            assert.deepEqual([step.command, step.meta], ['charge', { orderId: 'o1' }]);
+        });
+
+        it("should hand it to redact as a 'meta' named after the Command, and keep a copy", async function () {
+            const meta = { name: 'charge', orderId: 'o1', card: '4242' };
+            /** @type {any[]} */
+            const seen = [];
+            const { start } = await started(meta, {
+                redact: (value, name, kind) => {
+                    if (kind !== 'meta') return value;
+                    seen.push([name, { ...value }]);
+                    value.card = '***';
+                    return value;
+                }
+            });
+            assert.deepEqual(seen, [['charge', { orderId: 'o1', card: '4242' }]]);
+            assert.deepEqual(start.meta, { orderId: 'o1', card: '***' });
+            assert.equal(meta.card, '4242');
+        });
+
+        it('should leave it out where there is nothing to say or it cannot be recorded', async function () {
+            const throwing = (/** @type {any} */ value, /** @type {string} */ _, /** @type {string} */ kind) => {
+                if (kind === 'meta') throw new Error('redact bug');
+                return value;
+            };
+            const dropping = (/** @type {any} */ value, /** @type {string} */ _, /** @type {string} */ kind) =>
+                kind === 'meta' ? undefined : value;
+            const spreading = (/** @type {any} */ value, /** @type {string} */ _, /** @type {string} */ kind) =>
+                kind === 'meta' ? { ...value } : value;
+            for (const [meta, options] of /** @type {[any, RecordingOptions][]} */ ([
+                [undefined, {}],
+                ['a string', {}],
+                [{ name: 'charge' }, {}],
+                [{ name: 'charge' }, { redact: spreading }],
+                [{ name: 'charge', big: 1n }, {}],
+                [{ name: 'charge', orderId: 'o1' }, { redact: throwing }],
+                [{ name: 'charge', orderId: 'o1' }, { redact: dropping }]
+            ])) {
+                configureEffect();
+                /** @type {unknown[]} */
+                const reported = [];
+                const { start, step } = await started(meta, { ...options, onSinkError: (e) => void reported.push(e) });
+                assert.ok(start && !('meta' in start) && !('meta' in step));
+                assert.deepEqual(reported, []);
+            }
+        });
+    });
+
     it('should refuse a journal that is not a function', function () {
         assert.throws(
             () => recordingHooks({ journal: /** @type {any} */ ('./journal.log') }),
