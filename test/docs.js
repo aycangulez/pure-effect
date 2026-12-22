@@ -777,14 +777,15 @@ describe('Documented sharp edges', function () {
             );
         const byClass = (/** @type {any} */ error) => error instanceof Unauthorized;
         const { result, trace } = await recordEffect(flow(byClass));
-        assert.equal(result.type, 'Failure', 'the run stopped its batch');
+        const names = (/** @type {any} */ { value }) => value.map((/** @type {any} */ o) => o.error?.name ?? o.value);
+        assert.deepEqual(names(result), ['Error', 'ParallelCancelled'], 'the run stopped its batch');
         const replay = await replayEffect(flow(byClass), trace);
         assert.equal(/** @type {any} */ (errorOf(replay.result)).name, 'TimeParadox');
         // Deciding on a field the trace keeps makes the same decision both times.
         const byMessage = (/** @type {any} */ error) => error.message === 'expired';
         const fields = await recordEffect(flow(byMessage));
         const replayed = await replayEffect(flow(byMessage), fields.trace);
-        assert.equal(/** @type {any} */ (errorOf(replayed.result)).message, 'expired');
+        assert.deepEqual(names(replayed.result), ['Error', 'ParallelCancelled']);
         assert.equal(replayed.changed, null);
     });
 

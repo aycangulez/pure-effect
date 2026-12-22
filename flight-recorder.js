@@ -571,7 +571,7 @@ export function recordingHooks(options = {}) {
         }
         if (step.type === 'Parallel') {
             const decision = /** @type {ParallelDecision} */ (returned);
-            if (!decision.cancelled && decision.failed?.length) store.collected = true;
+            if (decision.failed?.length) store.collected = true;
         }
         return returned;
     };

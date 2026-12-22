@@ -95,7 +95,7 @@ export type ParallelOptions = {
     limit?: number | undefined;
     /** Hand every branch's outcome to `next` instead of failing on the first one. */
     settled?: boolean | undefined;
-    /** Beside `settled: true`, whether a branch's failure stops the batch anyway, as a `Parallel` that is not settled stops. */
+    /** Beside `settled: true`, whether a branch's failure cancels the rest. `next` gets them as `ParallelCancelled` Failures. */
     stopIf?: ((error: any, index: number) => boolean) | undefined;
 };
 
@@ -293,11 +293,11 @@ export declare function Final<N extends AnyEffect>(
     effect: N
 ): UndoState<EffectValue<N>, EffectError<N>, EffectContext<N> & EffectContext<SuccessState<null>>, SuccessState<null>>;
 
-/** A settled `Parallel`'s options with a `stopIf`, which gets a branch's error or what its Command threw. */
-type StopOptions<B extends readonly unknown[]> = {
+/** A settled `Parallel`'s options, whose `stopIf` gets a branch's error or what its Command threw. */
+type SettledOptions<B extends readonly unknown[]> = {
     limit?: number | undefined;
     settled: true;
-    stopIf: (error: EffectError<B[number]> | Error, index: number) => boolean;
+    stopIf?: ((error: EffectError<B[number]> | Error, index: number) => boolean) | undefined;
 };
 
 // `settled?: false | undefined` keeps a `settled` typed boolean from matching; `| []` infers tuples on TypeScript 5.1.
@@ -305,36 +305,11 @@ type StopOptions<B extends readonly unknown[]> = {
 /**
  * Runs the branches at the same time and hands `next` their values in order. The first to fail cancels the rest, unless
  * `settled`, which hands `next` every outcome. Write `settled` as `true` or `false`; to choose at runtime, branch.
- * Beside `settled: true`, `stopIf` names the failures that still stop the batch.
+ * Beside `settled: true`, `stopIf` names the failures that cancel the rest; `next` still gets every outcome.
  */
 export declare function Parallel<B extends readonly unknown[] | []>(
     effects: ParallelBranches<B>,
-    options: StopOptions<B>
-): ParallelState<
-    ParallelValues<B>,
-    ParallelOutcomes<B>,
-    EffectError<B[number]>,
-    ParallelContext<B>,
-    ParallelOutcomes<B>,
-    EffectError<B[number]>
->;
-
-export declare function Parallel<B extends readonly unknown[] | [], N extends AnyEffect = Effect<any, never, unknown>>(
-    effects: ParallelBranches<B>,
-    next: (outcomes: ParallelOutcomes<B>) => N,
-    options: StopOptions<B>
-): ParallelState<
-    ParallelValues<B>,
-    EffectValue<N>,
-    EffectError<B[number]> | EffectError<N>,
-    ParallelContext<B> & EffectContext<N>,
-    ParallelOutcomes<B>,
-    EffectError<B[number]>
->;
-
-export declare function Parallel<B extends readonly unknown[] | []>(
-    effects: ParallelBranches<B>,
-    options: ParallelOptions & { settled: true; stopIf?: undefined }
+    options: SettledOptions<B>
 ): ParallelState<
     ParallelValues<B>,
     ParallelOutcomes<B>,
@@ -347,7 +322,7 @@ export declare function Parallel<B extends readonly unknown[] | []>(
 export declare function Parallel<B extends readonly unknown[] | [], N extends AnyEffect = Effect<any, never, unknown>>(
     effects: ParallelBranches<B>,
     next: (outcomes: ParallelOutcomes<B>) => N,
-    options: ParallelOptions & { settled: true; stopIf?: undefined }
+    options: SettledOptions<B>
 ): ParallelState<
     ParallelValues<B>,
     EffectValue<N>,
@@ -1447,6 +1422,10 @@ export type ParallelDecision =
           branches?: number | undefined;
           settled?: boolean | undefined;
           threw?: true | undefined;
+          /** The branches of a batch `stopIf` stopped that ended in a `Failure`, cancelled ones included. */
+          failed?: readonly number[] | undefined;
+          /** The path of each step that stop kept from starting, which a replay stops at too. */
+          cut?: readonly string[] | undefined;
       };
 
 /** What an `onRun` hook is told about its run. */

@@ -741,8 +741,8 @@ if (settledBatchResult.type === 'Failure') {
     expectType<'all_failed' | Error>(settledBatchResult.error);
 }
 
-// stopIf gets any branch's error, or what a Command threw, and a failure it stops on escapes, so the branches' errors
-// come back into the Parallel's error, with or without a next
+// stopIf gets any branch's error, or what a Command threw, and a failure it stops on still reaches next as an outcome,
+// so the branches' errors stay out of the Parallel's error, with or without a next
 const stoppable = Parallel([failsA, failsB], {
     settled: true,
     stopIf: (error, index) => {
@@ -755,7 +755,7 @@ expectType<
     ParallelState<
         [number, string],
         ParallelOutcomes<[typeof failsA, typeof failsB]>,
-        'a' | 'b',
+        never,
         unknown,
         ParallelOutcomes<[typeof failsA, typeof failsB]>,
         'a' | 'b'
@@ -768,7 +768,7 @@ const stoppableNext = Parallel([failsA, failsB], () => Failure('all_failed' as c
 });
 const stoppableResult = await runEffect(stoppableNext);
 if (stoppableResult.type === 'Failure') {
-    expectType<'a' | 'b' | 'all_failed' | Error>(stoppableResult.error);
+    expectType<'all_failed' | Error>(stoppableResult.error);
 }
 // @ts-expect-error stopIf needs settled: true, since without it every failure stops the batch
 Parallel([failsA], { stopIf: () => true });

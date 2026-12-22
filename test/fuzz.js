@@ -670,11 +670,8 @@ const ruleBreakers = (spec, ids = new Map()) => {
 const watchSteps = (log) => async (op, step) => {
     const { name, path } = step;
     if (step.type === 'Parallel') {
-        const decision =
-            /** @type {{ settled?: boolean, cancelled: boolean, branch?: number | null, threw?: true }} */ (await op());
-        // A settled Parallel its stopIf stopped hands its undos on, as one that is not settled does.
-        const stopped = decision.cancelled && decision.branch !== null && decision.threw !== true;
-        log.trail.push({ at: 'settled', scope: path, isSettled: decision.settled === true && !stopped });
+        const decision = /** @type {{ settled?: boolean }} */ (await op());
+        log.trail.push({ at: 'settled', scope: path, isSettled: decision.settled === true });
         return decision;
     }
     const { token, succeeded, failed } = step.meta ?? {};

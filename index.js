@@ -88,8 +88,8 @@
  */
 
 /**
- * `settled` hands branch outcomes to `next` instead of failing on the first one, except a failure `stopIf` stops the
- * batch on; `limit` caps how many branches run at once.
+ * `settled` hands branch outcomes to `next` instead of failing on the first one; `stopIf` says which failure cancels the
+ * branches still to finish; `limit` caps how many branches run at once.
  * @typedef {{ limit?: number, settled?: boolean, stopIf?: (error: any, index: number) => boolean }} ParallelOptions
  */
 
@@ -316,7 +316,8 @@ const Final = (effect, ...extra) => {
  * the `AbortSignal` it receives.
  *
  * `settled: true` runs every branch to completion and hands `next` each outcome as a `Success` or `Failure`. Beside it,
- * `stopIf(error, index)` names the failures that stop the batch anyway, as one that is not settled stops.
+ * `stopIf(error, index)` names the failures that cancel the other branches. `next` still gets every outcome, a cancelled
+ * branch's as a `Failure` named `ParallelCancelled`.
  * `limit: n` keeps at most `n` branches in flight. Results and paths follow array order either way.
  *
  * The second argument is `next` or the options, whichever it looks like. `undefined` or `null` there is a skipped
@@ -1577,10 +1578,12 @@ const cancelledBranch = () =>
  * means an enclosing Parallel did. Timing decides it, so it is recorded as the Parallel's own step for a replay to hand
  * back, and the count and `settled` let a replay see a branch added or removed and the option changed. `threw` says a
  * branch threw, which marked the scope, so a replay stops no generator flow there, as production did not once the
- * throw came. `failed` lists, in array order, the branches of a settled Parallel that collected a Failure, so a hook
- * or the flight recorder sees a batch whose items failed; it is absent when none did, and a replay does not check it.
+ * throw came. `failed` lists, in array order, the branches of a settled Parallel whose Failure `next` gets, so a hook
+ * or the flight recorder sees a batch whose items failed; it is absent when none did, and a replay does not check it. `cut`, on a batch `stopIf` stopped, holds the
+ * path of each step the stop kept from starting, since `next` gets those branches' outcomes, and one that would have run
+ * no Command leaves a trace nothing to tell a replay it was cancelled.
  * @typedef {{ cancelled: false, branches: number, settled?: boolean, failed?: number[] }
- *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true }
+ *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true, failed?: number[], cut?: string[] }
  * } ParallelDecision
  */
 
@@ -1623,6 +1626,7 @@ const asDecision = (value, branches) => {
     /** @type {ParallelDecision} */
     const decision = { cancelled: true, branch, branches };
     if (value.threw === true) decision.threw = true;
+    if (Array.isArray(value.cut)) decision.cut = value.cut;
     return decision;
 };
 
@@ -1867,7 +1871,8 @@ const callAfter = (fn, ms) => {
  * hooks a step calls, resolved from the installed wiring and the call's own configuration. `noContext` and `unnamed` are
  * set only by `replayEffect`: they build the fault an `Ask` raises in a replay with no context, and the one a Command
  * with no name raises in any replay. `undoDecision`, set only by `replayEffect` too, answers each decision to start an
- * undo from the record.
+ * undo from the record. `cuts` holds the path of each step a cancellation kept from starting, which `isCut` fills in a
+ * live run, and `runBranches` in a replay, from the decision of a batch `stopIf` stopped.
  * @typedef {{
  *   context: any,
  *   fastRetry: boolean,
@@ -1878,7 +1883,8 @@ const callAfter = (fn, ms) => {
  *   onUndoFailed: UndoFailureListener | undefined,
  *   onUndoStart: UndoStartListener | undefined,
  *   undoDecision: UndoDecision | undefined,
- *   undoSteps: Map<string, UndoSteps>
+ *   undoSteps: Map<string, UndoSteps>,
+ *   cuts: Set<string>
  * }} Runtime
  */
 
@@ -1933,7 +1939,8 @@ const interpret = async (
         onUndoFailed: resolved.onUndoFailed,
         onUndoStart: resolved.onUndoStart,
         undoDecision,
-        undoSteps: new Map()
+        undoSteps: new Map(),
+        cuts: new Set()
     };
     const onRun = resolved.onRun || defaultRunWrapper;
     const calls = trackCalls(async () => {
@@ -1971,6 +1978,19 @@ const stopAt = (node, result, signal) => {
     if (signal && thrownScopes.has(signal)) return result;
     stopListeners.get(node)?.forEach((listener) => listener(node));
     return result;
+};
+
+/**
+ * Whether a cancellation keeps the step at `path` from starting. A live run asks the signal and notes the path; in a
+ * replay nothing cancels, so the paths a recorded decision named answer.
+ * @param {Runtime} runtime
+ * @param {AbortSignal | undefined} signal
+ * @param {string} path
+ * @returns {boolean}
+ */
+const isCut = (runtime, signal, path) => {
+    if (signal?.aborted) runtime.cuts.add(path);
+    return runtime.cuts.has(path);
 };
 
 /**
@@ -2128,7 +2148,7 @@ const execute = async (runtime, eff, signal, path = '', undos = []) => {
     let from;
     while (isPending(eff)) {
         // A Command already in flight cannot be stopped, but the next one never starts.
-        if (signal?.aborted) return stopSkipped(eff, cancelledBranch(), signal);
+        if (isCut(runtime, signal, `${path}${step}`)) return stopSkipped(eff, cancelledBranch(), signal);
         const own = ownRun(eff);
         if (own !== eff) {
             eff = own;
@@ -2273,7 +2293,7 @@ const runRetry = async (runtime, retry, signal, stepPath, undos) => {
             await delayFor(runtime.fastRetry ? 0 : retryWait(opts, lastError, attempt), signal);
         }
         // After the wait, so a branch cancelled mid-backoff makes no further attempt.
-        if (signal?.aborted) return cancelledBranch();
+        if (isCut(runtime, signal, `${stepPath}r${attempt}/`)) return cancelledBranch();
         // The attempt's number in the path is what `stepInfo` hands a step hook.
         /** @type {UndoEntry[]} */
         const own = [];
@@ -2291,12 +2311,13 @@ const runRetry = async (runtime, retry, signal, stepPath, undos) => {
         await rollback(runtime, own, signal, undos, `${stepPath}r${attempt}/`);
         made = attempt;
         // A cancelled branch makes no further attempt, so `retryIf` is not asked about one.
-        if (attempt < retries && !signal?.aborted && !retriesAfter(retryIf, lastError, attempt + 1)) break;
+        if (attempt === retries || isCut(runtime, signal, `${stepPath}r${attempt + 1}/`)) continue;
+        if (!retriesAfter(retryIf, lastError, attempt + 1)) break;
     }
     const exhausted = { retryExhausted: true, lastError, retries: made };
     // A fault too, so an enclosing Retry retries this one.
     if (typeof onExhausted !== 'function') return IoFault(exhausted);
-    if (signal?.aborted) return cancelledBranch();
+    if (isCut(runtime, signal, `${stepPath}rf/`)) return cancelledBranch();
     // A failing fallback propagates as it is, not wrapped as another exhaustion.
     return execute(
         runtime,
@@ -2355,17 +2376,15 @@ const runParallel = async (runtime, parallel, signal, stepPath, undos) => {
         );
     }
     const { results, decision, thrown } = branchRun;
-    // A settled Parallel its `stopIf` stopped ends as one that is not settled does, its undos handed on with the failure.
-    const stopped = settled && decision.cancelled && decision.branch !== null;
     // Before the rethrow, which then rejects the run, so nothing handed on runs.
     for (const [i, own] of branchUndos.entries()) {
-        if (settled && !stopped && !thrown && results[i].type !== 'Success') {
+        if (settled && !thrown && results[i].type !== 'Success') {
             await rollback(runtime, own, signal, undos, `${branchPath}${i}/`);
         } else undos.push(...own);
     }
     // Rethrown only now, after the step has returned its decision, so the decision is recorded.
     if (thrown) throw thrown.error;
-    if (settled && !stopped) return Success(results.map(asOutcome));
+    if (settled) return Success(results.map(asOutcome));
     const failure =
         decision.cancelled && decision.branch !== null
             ? results[decision.branch]
@@ -2427,6 +2446,7 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
     }
     const forced = asDecision(recorded, effects.length);
     const reproducing = forced !== undefined && forced.cancelled;
+    if (reproducing) forced.cut?.forEach((path) => runtime.cuts.add(path));
     // Live, a throw cancels the others, and so does a failure, under `settled` only one `stopIf` stops on and that a
     // cancellation did not cause. Reproducing, nothing does, since the recording already says where each branch stops.
     const { results, thrown, trigger, cancelled } = await settleBranches(
@@ -2485,10 +2505,12 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
               : { cancelled: false, branches, settled: isSettled };
     // A throw from any branch marked the scope, whichever branch cancelled the others first.
     if (thrown !== undefined && decision.cancelled) decision.threw = true;
-    // Only a settled Parallel ends uncancelled with a branch that failed, since any other failure cancels.
-    if (!decision.cancelled) {
+    // Where `next` gets the outcomes: a settled Parallel no throw and no enclosing Parallel cancelled.
+    const collects = isSettled && !thrown && (!decision.cancelled || decision.branch !== null);
+    if (collects) {
         const failed = results.flatMap((result, i) => (result.type === 'Success' ? [] : [i]));
         if (failed.length > 0) decision.failed = failed;
+        if (decision.cancelled) decision.cut = [...runtime.cuts].filter((path) => path.startsWith(branchPath));
     }
     return { results, decision, thrown };
 };
@@ -2643,7 +2665,7 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
         return Failure(e);
     }
     // Again, since an interceptor can wait (a rate limiter, say) while a sibling fails.
-    if (signal?.aborted) return cancelledBranch();
+    if (isCut(runtime, signal, cmdPath)) return cancelledBranch();
     try {
         const returned = await runtime.onStep(calls.op, step);
         // A hook that returned without awaiting `op` is judged as though it had awaited it.
@@ -3778,6 +3800,8 @@ const stoppedInProduction = (recorded, stepPath) => {
         // The branch of the cancelled Parallel the step lies in, and the steps inside it.
         const i = segments.findIndex((segment) => segment.kind === 'Branch' && `${segment.node}p` === e.path);
         if (i === -1 || segments.slice(i + 1, -1).some((segment) => segment.kind === 'Undo')) return false;
+        // A decision that names its cuts has stopped every branch it cut, so a step reached past them ran in production.
+        if (e.result.cut !== undefined) return false;
         return e.result.branch === null || segments[i].n !== e.result.branch;
     });
 };

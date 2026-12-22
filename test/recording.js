@@ -2218,6 +2218,20 @@ describe('pure-effect/flight-recorder', function () {
         assert.deepEqual(await runEffect(read, {}, { onStep }), Success('value'));
     });
 
+    it('should count a run whose settled batch stopped as failed, though next carried on', async function () {
+        /** @type {string[]} */
+        const kinds = [];
+        enableRecording({ sink: (_trace, { kind }) => void kinds.push(kind) });
+        const refuses = Command(
+            () => 1,
+            () => Failure('down'),
+            { name: 'cmdRefuses' }
+        );
+        const batch = Parallel([refuses, Success(1)], () => Success('report'), { settled: true, stopIf: () => true });
+        assert.deepEqual(await runEffect(batch, {}, { flowName: 'sweep' }), Success('report'));
+        assert.deepEqual(kinds, ['failed']);
+    });
+
     it('should count a run whose settled batch collected a Failure as failed, and tell keep so', async function () {
         // A settled Parallel's failures reach next as outcomes, so the run succeeds and no Command threw. Its decision
         // lists the branches that failed, so the flight recorder counts the run as failed.
@@ -3281,14 +3295,14 @@ describe('pure-effect/flight-recorder: journal', function () {
             redact: (value) => (value?.card ? { ...value, card: '***' } : value)
         });
         const flow = effectPipe(
-            () => cmd('hold', () => ({ card: '4111' })),
+            () => cmd('hold', () => ({ card: 'card-4111' })),
             () => cmd('charge', boom)
         );
-        await runEffect(flow({ card: '4111' }), { card: '4111' }, named);
+        await runEffect(flow({ card: 'card-4111' }), { card: 'card-4111' }, named);
         const entries = events().flatMap((e) => (e.event === 'entry' ? [e.entry] : []));
         assert.equal(entries.length, 2);
         assert.deepEqual(entries, kept[0].trace);
-        assert.ok(!lines.join().includes('4111'), 'nothing redact masks reaches the journal');
+        assert.ok(!lines.join().includes('card-4111'), 'nothing redact masks reaches the journal');
     });
 
     it('should rebuild a trace that replays up to the step in flight', async function () {

@@ -726,7 +726,7 @@ Parallel(work, (outcomes) => Success(outcomes.map((o) => (o.type === 'Success' ?
 
 In TypeScript, each outcome is a `SuccessState<T> | FailureState<E>`. Both types are exported, for a function that reads the outcomes.
 
-**Collecting some failures and stopping on others.** Sometimes a batch should note a missing record and go on, yet stop everything when its credentials expire. For that, add `stopIf` beside `settled: true`. It gets each failure's error and the branch's index, and when it returns `true` the batch stops as one without `settled` does: the other branches are cancelled, `next` is skipped, and that `Failure` is the result. When it returns `false`, the failure is collected with the rest:
+**Collecting some failures and stopping on others.** Sometimes a batch should note a missing record and go on, yet stop everything when its credentials expire. For that, add `stopIf` beside `settled: true`. It gets each failure's error and the branch's index, and when it returns `true`, the other branches are cancelled. `next` still gets one outcome per branch, so what finished is not lost, and a branch that was cut short or never started is a `Failure` whose error is named `ParallelCancelled`. **A stop doesn't end the flow by itself**, so check for it in `next`:
 
 ```js
 // A missing user is collected; an expired token stops the batch.
@@ -741,12 +741,21 @@ const fetchProfile = (userId) => {
 
 const stopsBatch = (error) => error === 'auth_expired';
 
-const fetchProfiles = (userIds) => Parallel(userIds.map(fetchProfile), { limit: 4, settled: true, stopIf: stopsBatch });
+// Ends the flow on the failure that stopped the batch. To report what finished instead, return a Success.
+const checkProfiles = (outcomes) => {
+    const stopped = outcomes.find((outcome) => outcome.type === 'Failure' && stopsBatch(outcome.error));
+    return stopped ?? Success(outcomes);
+};
+
+const fetchProfiles = (userIds) =>
+    Parallel(userIds.map(fetchProfile), checkProfiles, { limit: 4, settled: true, stopIf: stopsBatch });
 
 const profiles = fetchProfiles(['u1', 'u2']);
 assert.deepEqual(profiles.effects[0].next({ status: 401 }), Failure('auth_expired'));
 assert.equal(stopsBatch('auth_expired'), true);
 assert.equal(stopsBatch('not_found'), false);
+assert.deepEqual(profiles.next([Success('ann'), Failure('auth_expired')]), Failure('auth_expired'));
+assert.deepEqual(profiles.next([Failure('not_found')]), Success([Failure('not_found')]));
 ```
 
 A Command whose function throws, such as on a network error, fails its branch too, so `stopIf` gets what it threw. Decide on the error's fields, such as `status` or `code`, rather than its class, because a replay hands `stopIf` the error as the trace stored it. A throw from `stopIf` itself, or an answer other than `true` or `false`, rejects the run, as a bug in a step does.

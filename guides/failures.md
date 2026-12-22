@@ -455,7 +455,7 @@ A few more details about the hook:
 **What else to know.**
 
 - A `Retry` attempt that fails undoes its own work before the `Retry` tries again.
-- A branch of a settled `Parallel` that fails is undone before `next`, since the flow goes on. When `stopIf` stops the batch, the flow does not go on, so every branch hands its undos on, as without `settled`.
+- A branch of a settled `Parallel` that fails is undone before `next`, since the flow goes on. So is a branch `stopIf` cancelled. A branch that succeeded keeps its work unless the flow fails later, as when `next` returns a `Failure`.
 - A cancelled branch starts no undo. It hands its undos on, to be run outside the `Parallel`.
 - What is inside an `Undo` is the tree it wraps, a Command's `next` included, as with `Retry`. So `Undo(Command(cmdHoldSeat, (seat) => holdRoom(seat)), undo)` puts the room inside the seat's unit, and once the unit succeeds, only the seat's undo runs. Continue in a later step instead.
 - It is not a transaction. Other requests see a hold before it is released, and nothing survives a crash.
