@@ -1502,6 +1502,28 @@ export interface EffectConfiguration {
 /** Adds a layer of hooks and returns a function that removes it. With no arguments, removes every layer. */
 export declare function configureEffect(...configs: (EffectConfiguration | undefined)[]): () => void;
 
+/** How a step or a run ended: its `result`, or, when `threw` is `true`, its `error`; and how long it took. */
+export type WatchedEnd<R = unknown> =
+    | { threw: false; result: R; error?: undefined; durationMs: number }
+    | { threw: true; error: unknown; result?: undefined; durationMs: number };
+
+export interface ObserverListeners {
+    /** Told of each Command and each `Parallel` as it ends. Not awaited. */
+    onStepEnd?: ((step: StepInfo, end: WatchedEnd) => unknown) | undefined;
+    /** Told of each run as it ends. `threw` means it rejected; a `Failure` is a `result`. Not awaited. */
+    onRunEnd?: ((run: RunInfo, end: WatchedEnd<SuccessState<unknown> | FailureState<unknown>>) => unknown) | undefined;
+    /** Told of each undo that ended in a Failure, and awaited, so an alert is sent before the run returns. */
+    onUndoFailed?: ((failure: UndoFailure, context: any) => unknown) | undefined;
+    /** Told what another listener threw or rejected with, which one, and the run's context. */
+    onError: (error: unknown, source: { listener: 'onStepEnd' | 'onRunEnd' | 'onUndoFailed'; context: any }) => unknown;
+}
+
+/**
+ * Builds hooks for logging, metrics and alerts, to pass to `configureEffect`. They cannot change a run: what a listener
+ * throws goes to `onError`, where a throw from an `onStep` hook would reject the run and leave its undos unrun.
+ */
+export declare function observer(listeners: ObserverListeners): EffectConfiguration;
+
 /**
  * Hooks for one `runEffect` call, inside the installed ones; `inherit: false` leaves those out. `flowName` names the run
  * in traces and spans.

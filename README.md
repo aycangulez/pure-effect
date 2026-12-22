@@ -9,7 +9,7 @@
 - Built-in retry, and parallel execution that cancels the other branches on the first failure
 - Undo earlier steps when a later one fails, with `Undo` and `Final`
 - OpenTelemetry-ready via lifecycle hooks, with a reference integration to copy
-- Zero dependencies, about 17 KB minified and gzipped
+- Zero dependencies, about 18 KB minified and gzipped
 - Works in JavaScript on Node 22 or later, and in TypeScript 5.1 or later (full generics, bundled `.d.ts`)
 
 ## Table of Contents
@@ -459,7 +459,7 @@ Keep the context to plain values such as IDs, flags and settings. Recording copi
 
 The context is also where permissions come from. Check them with `Ask` in a step that runs before the first Command that writes anything, so a refused request stops before anything is half done. A hook can refuse a Command too, but it stops the run wherever that Command happens to be, so save hooks for a rule every flow must keep. Tag a Command with `meta`, such as `{ risk: 'high' }`, and an `onBeforeCommand` hook can refuse it at runtime, turning a rule written in a README into one the code enforces; see [Guardrails](guides/hooks.md#guardrails).
 
-Hooks see the context too, so a log line can carry the request's ID; see [Hooks](guides/hooks.md#hooks).
+Hooks see the context too, so a log line can carry the request's ID; see [Logging, metrics and alerts](guides/hooks.md#logging-metrics-and-alerts).
 
 In TypeScript, [Typed context with `Ask`](guides/typescript.md#typed-context-with-ask) shows how to type the context.
 
@@ -597,16 +597,20 @@ Two rules decide when an undo runs:
 - **A bug sets off nothing.** A run that rejects because of a bug undoes nothing, and neither does a crash. Those are left to a recovery job, which runs the same undo steps. [A recovery job for runs that rejected](guides/failures.md#a-recovery-job-for-runs-that-rejected) has one to copy.
 
 ```js
-import { Undo, configureEffect } from 'pure-effect';
+import { Undo, configureEffect, observer } from 'pure-effect';
 import { answers, assertStep } from 'pure-effect/testing';
 
 // Once, at startup. A failed undo leaves something in place, such as a held seat, and it is not in the run's
 // result, so send it to whatever reaches a person.
-configureEffect({
-    onUndoFailed: async (failure, context) => {
-        await pager.alert(`Undo ${failure.name} failed for booking ${context.bookingId}.`);
-    }
-});
+configureEffect(
+    observer({
+        onUndoFailed: async (failure, context) => {
+            await pager.alert(`Undo ${failure.name} failed for booking ${context.bookingId}.`);
+        },
+        // A pager that is down must not reject the run, so what the alert throws comes here.
+        onError: (error) => console.error('Could not report a failed undo:', error)
+    })
+);
 
 // The airline releases a hold by booking ID, and releasing one it never made changes nothing.
 const releaseSeat = (bookingId) => {

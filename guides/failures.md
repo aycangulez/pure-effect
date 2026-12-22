@@ -429,21 +429,26 @@ An `onExhausted` can also file a task for a manual refund and then return a `Suc
 A failed undo means something was left in place, such as a charge with no booking. So wire the hook once, at startup, to two things: whatever reaches a person, and a record the recovery job reads. A table of failed undos nobody reads tells nobody.
 
 ```js
+import { observer } from 'pure-effect';
+
 // Once, at startup. Every run passes its booking's ID in the context, so the alert says which booking.
-configureEffect({
-    onUndoFailed: async (failure, context) => {
-        // failure is { name, path, error }: the Command that failed in the undo (else the last it ran, else 'undo'),
-        // its path, and how it ended.
-        await recovery.record(context.bookingId, failure);
-        await pager.alert(`Undo ${failure.name} failed for booking ${context.bookingId}.`);
-    }
-});
+configureEffect(
+    observer({
+        onUndoFailed: async (failure, context) => {
+            // failure is { name, path, error }: the Command that failed in the undo (else the last it ran, else
+            // 'undo'), its path, and how it ended.
+            await recovery.record(context.bookingId, failure);
+            await pager.alert(`Undo ${failure.name} failed for booking ${context.bookingId}.`);
+        },
+        onError: (error, { context }) => console.error(`Booking ${context.bookingId}: failed undo not reported`, error)
+    })
+);
 ```
 
 A few more details about the hook:
 
 - It is called as each undo fails, even in a `Retry` attempt that the next attempt recovered from.
-- A throw from it rejects the run, as a bug in any hook does.
+- A throw from it goes to `onError`, because [`observer`](hooks.md#logging-metrics-and-alerts) built the hook. Passed to `configureEffect` on its own, an `onUndoFailed` that throws rejects the run, so a pager that is down would hide how the run ended.
 - The flight recorder keeps every run with a failed undo, and reports it to its own `onUndoFailed`, by default `console.error`; see [Recording in Production](recording.md#recording-in-production).
 - A hook that vetoes Commands can let an undo through; see [Hooks](hooks.md#hooks).
 

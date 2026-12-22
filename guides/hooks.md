@@ -2,7 +2,7 @@
 
 This guide continues the [README](../README.md), and its examples use the Quick Start's `registerUserFlow` and `input`. The exact rules are in [REFERENCE.md](../REFERENCE.md#configureeffectconfigs).
 
-Hooks see every run, and recording, replay and the [telemetry example](#tracing-with-opentelemetry) are built on them. There are five: `onRun` wraps a whole run, `onStep` wraps each Command and each `Parallel`, `onBeforeCommand` runs before each Command and can veto it by throwing, `onUndoFailed` is told about each undo that fails, and `onUndoStart` is told whether each undo started. A hook that only watches must `await` what it wraps and return its result; [`configureEffect`](../REFERENCE.md#configureeffectconfigs) lists each hook's arguments.
+Hooks see every run, and recording, replay and the [telemetry example](#tracing-with-opentelemetry) are built on them. There are five: `onRun` wraps a whole run, `onStep` wraps each Command and each `Parallel`, `onBeforeCommand` runs before each Command and can veto it by throwing, `onUndoFailed` is told about each undo that fails, and `onUndoStart` is told whether each undo started. For logging, metrics and alerts, build them with [`observer`](#logging-metrics-and-alerts), whose errors can't affect a run. A hook you write yourself must `await` what it wraps and return its result, and what it throws counts as a failure of the step or the run; [`configureEffect`](../REFERENCE.md#configureeffectconfigs) lists each hook's arguments.
 
 Use a veto as a [guardrail](#guardrails), not as part of the flow's logic. A veto stops the whole run. The trace has no entry for the vetoed Command, so a replay of that run fails there. Put a decision the flow should handle in a step instead. Check a permission with `Ask` before the first Command writes anything, so a refusal leaves nothing half done. To turn off a supplier, read the switch in a Command and let its `next` fall back or return a `Failure`. The trace then records the switch, and a replay makes the same decision; [Errors no branch returned](../REFERENCE.md#errors-no-branch-returned) shows one.
 
@@ -36,40 +36,6 @@ runEffect(flow(input))
 
 Neither the telemetry example nor the flight recorder has an `onBeforeCommand` hook. One you add runs before `onStep` for each Command. If several layers have one, they run in the order the layers were installed. The flight recorder has an `onUndoFailed` and an `onUndoStart`, and the telemetry example marks the run's span when an undo fails.
 
-**Knowing which request a step belongs to.** Every hook gets the run's context: `onRun` as `run.context`, `onStep` and `onBeforeCommand` as `step.context`, and the undo listeners as an argument. So put the request's ID in the context where you call `runEffect`, and a hook that logs each step reads it from there:
-
-```js
-const stepLog = [];
-
-// Logs each step with its request and duration, and returns what the step returned.
-const removeStepLog = configureEffect({
-    onStep: async (op, step) => {
-        const started = performance.now();
-        try {
-            return await op();
-        } finally {
-            const { name, path } = step;
-            const { requestId } = step.context;
-            // The attempt at the nearest Retry: 0 for a first try, and for a step no Retry wraps.
-            const attempt = step.attempts.at(-1) ?? 0;
-            stepLog.push({ requestId, name, path, attempt, ms: performance.now() - started });
-        }
-    }
-});
-
-await runEffect(registerUserFlow(input), { requestId: 'req_1' });
-assert.deepEqual(
-    stepLog.map((line) => [line.requestId, line.name]),
-    [
-        ['req_1', 'cmdFindUser'],
-        ['req_1', 'cmdSaveUser']
-    ]
-);
-removeStepLog();
-```
-
-A trace records the context, so a log line and the run's trace share the request's ID, and a replay with `hooks: true` hands its hooks the same one. Keep the context to plain values, since recording copies it into every trace. For anything that is not one, such as a logger made for each request, enter an `AsyncLocalStorage` scope around `runEffect`: it reaches every hook the run calls, and the flight recorder uses one to give each run its own recorder.
-
 **Knowing which try a step is, and what it calls.** `onStep` gets two arguments: `op`, which runs the step, and `step`, which describes it. Besides `step.name`, `step.type` (`'Command'` or `'Parallel'`), `step.path` and `step.context`, it holds what the name does not say, so a hook never has to read it out of the path:
 
 - `step.attempts` is the attempt at each `Retry` around the step, outermost first. `0` is a first try, so `step.attempts.at(-1) > 0` means a retry. A step no `Retry` wraps has `[]`, and so does a step in an `onExhausted` fallback.
@@ -79,7 +45,7 @@ A trace records the context, so a log line and the run's trace share the request
 
 `onBeforeCommand(command, step)` gets the same `step`. A hook that calls another hook itself passes `step` on, and an `onRun` that calls another passes `run` on.
 
-**Hearing about a failed undo.** `onUndoFailed(failure, context)` is called once for each undo that ends in a `Failure`, with `{ name, path, error }`, and the run's context. It has no default, so outside the flight recorder nothing reports a failed undo until you add one. A failed undo is not in the run's result, so wire this hook once, at startup, to whatever reaches a person; [Undoing work when a flow fails](failures.md#undoing-work-when-a-flow-fails) shows one. Every layer's `onUndoFailed` is called, earliest first, and a throw from one rejects the run.
+**Hearing about a failed undo.** `onUndoFailed(failure, context)` is called once for each undo that ends in a `Failure`, with `{ name, path, error }`, and the run's context. It has no default, so outside the flight recorder nothing reports a failed undo until you add one. A failed undo is not in the run's result, so wire this hook once, at startup, to whatever reaches a person; [Undoing work when a flow fails](failures.md#undoing-work-when-a-flow-fails) shows one. Every layer's `onUndoFailed` is called, earliest first, and a throw from one rejects the run, unless [`observer`](#logging-metrics-and-alerts) built it.
 
 **Hearing whether an undo started.** `onUndoStart(start, context)` is called each time a boundary decides whether to start an undo, with `{ path, started }`, and the run's context. A cancelled branch starts no undo and hands it on, so one undo can be refused in a branch and started after the `Parallel`. The recorder uses this hook to keep each decision, so a replay starts an undo exactly where the run did. It only observes: nothing awaits it, so it cannot delay a start. Write it synchronously. One that returns a promise rejects the run with a `TypeError`, so hand a slow write to a queue. Every layer's `onUndoStart` is called, earliest first, and a throw from one rejects the run.
 
@@ -90,6 +56,59 @@ In tests, call `configureEffect()` with no arguments in a `beforeEach`, so a tes
 **Per-call hooks.** `runEffect`'s third argument takes hooks for that call only, and the run's `flowName`.
 
 Exact rules: [per-call hooks](../REFERENCE.md#per-call-hooks).
+
+## Logging, metrics and alerts
+
+To watch runs without affecting them, build the hooks with `observer`. It tells `onStepEnd` about each step as it ends, `onRunEnd` about each run, and `onUndoFailed` about each undo that failed. Each gets the run's context, so put the request's ID in the context where you call `runEffect`, and every log line can carry it:
+
+```js
+import { observer } from 'pure-effect';
+
+const logLines = [];
+const log = (line) => logLines.push(line); // stands for your logger
+
+const removeLogging = configureEffect(
+    observer({
+        onStepEnd: (step, { threw, error, durationMs }) => {
+            const { requestId } = step.context;
+            // The attempt at the nearest Retry: 0 for a first try, and for a step no Retry wraps.
+            const attempt = step.attempts.at(-1) ?? 0;
+            log({ requestId, step: step.name, attempt, ms: durationMs, ...(threw && { error: String(error) }) });
+        },
+        onRunEnd: (run, { threw, result, durationMs }) => {
+            const ended = threw ? 'rejected' : result.type;
+            log({ requestId: run.context.requestId, flow: run.flowName, ended, ms: durationMs });
+        },
+        // What a listener throws comes here and never reaches the run.
+        onError: (error) => console.error('Logging failed:', error)
+    })
+);
+
+await runEffect(registerUserFlow(input), { requestId: 'req_1' }, { flowName: 'register' });
+assert.deepEqual(
+    logLines.map((line) => [line.requestId, line.step ?? line.ended]),
+    [
+        ['req_1', 'cmdFindUser'],
+        ['req_1', 'cmdSaveUser'],
+        ['req_1', 'Success']
+    ]
+);
+removeLogging();
+```
+
+**Don't log from a plain `onStep` hook.** `onStep` can replace a step, so what it throws counts. If a log write fails just after a charge went through, the run rejects, and a run that rejects undoes nothing: the card is charged, and there is neither an order nor a refund. With `observer`, the error goes to `onError` and the run carries on.
+
+What to know:
+
+- **`onError` is required,** because nothing else says that a listener failed. Its second argument says which one and gives the run's context, as `{ listener, context }`.
+- **A run that ends in a `Failure` has not thrown.** `onRunEnd` gets it as `result`. `threw` is `true` only for a run that rejected, which is a bug.
+- **A `Parallel` is a step too.** Under `settled: true` its failures don't fail the run, so a log of how runs ended doesn't show them. The `Parallel`'s own `result` lists the branches that failed, as `failed`, and each Command that threw has a line of its own.
+- **Only `onUndoFailed` is waited for,** so an alert goes out before the run returns. Give a slow alert a timeout, since the run waits for it.
+- **Don't change what a listener is given.** `result` is the value the flow gets, not a copy.
+
+A trace records the context, so a log line and the run's trace share the request's ID, and a replay with `hooks: true` hands its hooks the same one. Keep the context to plain values, since recording copies it into every trace. For anything that is not one, such as a logger made for each request, enter an `AsyncLocalStorage` scope around `runEffect`: it reaches every hook the run calls, and the flight recorder uses one to give each run its own recorder.
+
+Exact rules: [`observer`](../REFERENCE.md#observerlisteners).
 
 ## Guardrails
 

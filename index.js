@@ -7,8 +7,8 @@
 //    share, `checkOptions` and `Retry`'s defaults among them; `effectPipe`, with the `chain` that joins its
 //    steps, the stop listeners and `restarts` `chain` keeps for generator flows, and the `flowInputs` it records
 //    for `onRun` and `recordEffect`; and `step` and `effectGen`, which build a flow from a generator function.
-// 3. Configuration: the hook types and their defaults, `configureEffect` and its layers, and `chainHooks`, which
-//    merges them.
+// 3. Configuration: the hook types and their defaults, `configureEffect` and its layers, `observer`, which builds
+//    hooks that only watch, and `chainHooks`, which merges them.
 // 4. Running flows: the helpers `Retry`, `Parallel`, `Undo` and Commands run on, `segmentsOf` among them, which reads
 //    the paths they write for replay to match; `interpret`, which builds a run's
 //    `Runtime`, then `stopAt`, which tells a waiting generator flow its step stopped, `ownRun`, which builds a
@@ -1277,7 +1277,8 @@ const defaultRunWrapper = async (op) => await op();
 const defaultCommandInterceptor = async (command, step) => {};
 
 /**
- * @typedef {(failure: { name: string, path: string, error: unknown }, context?: any) => Promise<void> | void} UndoFailureListener
+ * @typedef {{ name: string, path: string, error: unknown }} UndoFailure
+ * @typedef {(failure: UndoFailure, context?: any) => Promise<void> | void} UndoFailureListener
  */
 
 /**
@@ -1408,6 +1409,98 @@ const configureEffect = (...configs) => {
         applyLayers();
     };
 };
+
+/**
+ * How a step or a run an `observer` watched ended: `result`, or `error` when `threw` is `true`, and how long it took.
+ * @typedef {{ threw: false, result: any, durationMs: number } | { threw: true, error: any, durationMs: number }} WatchedEnd
+ */
+
+/**
+ * @typedef {Object} ObserverListeners
+ * @property {(step: StepInfo, end: WatchedEnd) => unknown} [onStepEnd] - Told of each Command and Parallel as it ends
+ * @property {(run: RunInfo, end: WatchedEnd) => unknown} [onRunEnd] - Told of each run as it ends
+ * @property {(failure: UndoFailure, context: any) => unknown} [onUndoFailed] - Told of each undo that failed, and
+ *           awaited, so an alert is sent before the run returns
+ * @property {(error: unknown, source: { listener: string, context: any }) => unknown} onError - Told what a listener
+ *           threw or rejected with
+ */
+
+/**
+ * Builds hooks for logging, metrics and alerts, for `configureEffect` or one `runEffect` call. They only watch: what
+ * a listener throws goes to `onError`, never to the run, where a throw from an `onStep` hook would reject the run and
+ * leave its undos unrun.
+ *
+ * @param {ObserverListeners} listeners
+ * @returns {EffectConfiguration}
+ */
+const observer = (listeners) => {
+    checkOptions(listeners, 'observer', {
+        onStepEnd: [isFunction, 'a function'],
+        onRunEnd: [isFunction, 'a function'],
+        onUndoFailed: [isFunction, 'a function'],
+        onError: [isFunction, 'a function']
+    });
+    const { onStepEnd, onRunEnd, onUndoFailed, onError } = listeners ?? {};
+    if (onError === undefined) {
+        throw new TypeError(
+            'observer needs onError, a function given what a listener throws, since the run goes on without a sign of it.'
+        );
+    }
+    /** Calls a listener. The promise it returns, if any, never rejects. */
+    const tell = (
+        /** @type {string} */ listener,
+        /** @type {any} */ context,
+        /** @type {() => unknown} */ call,
+        /** @type {(error: unknown) => unknown} */ failed = (error) =>
+            // What `onError` itself throws has nowhere to go.
+            tell(
+                'onError',
+                context,
+                () => onError(error, { listener, context }),
+                () => {}
+            )
+    ) => {
+        try {
+            const returned = call();
+            return returned instanceof Promise ? returned.catch(failed) : undefined;
+        } catch (error) {
+            return failed(error);
+        }
+    };
+    /** Runs what a hook wraps, and says how it ended without waiting for whoever is told. */
+    const watched = async (/** @type {function} */ op, /** @type {(end: WatchedEnd) => void} */ ended) => {
+        const started = performance.now();
+        let result;
+        try {
+            result = await op();
+        } catch (error) {
+            ended({ threw: true, error, durationMs: millisecondsSince(started) });
+            throw error;
+        }
+        ended({ threw: false, result, durationMs: millisecondsSince(started) });
+        return result;
+    };
+    return {
+        onStep:
+            onStepEnd &&
+            ((op, step) => watched(op, (end) => void tell('onStepEnd', step.context, () => onStepEnd(step, end)))),
+        onRun:
+            onRunEnd &&
+            ((op, run) => watched(op, (end) => void tell('onRunEnd', run.context, () => onRunEnd(run, end)))),
+        onUndoFailed:
+            onUndoFailed &&
+            (async (failure, context) => {
+                await tell('onUndoFailed', context, () => onUndoFailed(failure, context));
+            })
+    };
+};
+
+/**
+ * The time since a `performance.now()`, in milliseconds rounded to microseconds.
+ * @param {number} started
+ * @returns {number}
+ */
+const millisecondsSince = (started) => Math.round((performance.now() - started) * 1000) / 1000;
 
 /**
  * Merges configurations into one, the first given outermost. `onStep` and `onRun` nest around `op`, and
@@ -2991,7 +3084,7 @@ const recorder = (options = {}) => {
         const startedAt = isoNow();
         const started = performance.now();
         const keep = (/** @type {boolean} */ threw, /** @type {any} */ outcome) => {
-            const durationMs = Math.round((performance.now() - started) * 1000) / 1000;
+            const durationMs = millisecondsSince(started);
             const entry = traceEntry(settings, { name, type, path, meta, startedAt, durationMs }, threw, outcome);
             if (entries.length < maxEntries) entries.push(entry);
             else dropped++;
@@ -4434,6 +4527,7 @@ export {
     effectPipe,
     runEffect,
     configureEffect,
+    observer,
     recorder,
     recordEffect,
     replayEffect,

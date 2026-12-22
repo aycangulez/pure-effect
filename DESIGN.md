@@ -44,6 +44,7 @@ Everything is in `index.js`, and `index.d.ts` declares it.
 | `effectPipe(...fns)` | n/a | Composes steps into a pipeline through `chain` |
 | `runEffect(effect, context, callConfig?)` | async | Runs a flow; a per-call `callConfig` merges over the installed hooks, or replaces them under `inherit: false` |
 | `configureEffect(...configs)` | n/a | Adds a layer of process-wide hooks (`onStep`, `onRun`, `onBeforeCommand`, `onUndoFailed`, `onUndoStart`) and returns a function that removes it |
+| `observer(listeners)` | n/a | Builds a configuration of hooks that only watch, whose throws go to `onError` and never to the run |
 | `commandName(command)` | `string` | Returns a Command's identity, so a test walking a flow checks a step by the rule a trace uses |
 
 ### Defaults and argument shapes
@@ -338,6 +339,19 @@ The maintainer's choice, made in December 2026, before 1.0. `onStep` was `(name,
 - `onUndoFailed(failure, context)` and `onUndoStart(start, context)` keep their shape: they are listeners, already an object and the context, and nothing wraps them, so a field on the first breaks nothing either. `UndoFailure` also lands in the trace's `undoFailed` and the flight recorder's report, which should not carry the context.
 - A wrapping hook that declares more than two parameters is refused by `checkConfiguration` (`twoArgumentHooks`), with the shape to use. Its third parameter would always be `undefined`, so the check refuses only mistakes, and a hook written for the old shapes fails when it is installed rather than on every Command: an old `onStep` would have called `step` as `op`, a throw that counts as an I/O fault, so `Retry` would have retried every Command and reported an outage. A hook that declares two or fewer, such as `(op, flowName)` for `onRun`, still slips through, and TypeScript catches it.
 - `recorder()` returns only `{ hooks, entries, toTrace }`. It also returned its three hooks one by one, from before `hooks` existed, which invited wiring some and not others, and a recorder wired without `onUndoStart` writes a trace a replay refuses.
+
+### `observer` builds hooks that only watch
+
+The maintainer's choice, made in December 2026, before 1.0. `onStep` does two jobs. It can replace a step, which replay and a circuit breaker need, so what it throws has to count; and it is where people log. In that month's fourth DX round an agent's `onStep` logger threw after a charge, the run rejected with nothing undone, and the customer stayed charged with the order pending, while its 38 tests passed. Its `onUndoFailed`, which wrote to a database, could reject a run the same way, as could the README's own example, which awaited a pager.
+
+- It returns an ordinary configuration, so the interpreter knows nothing of it, and layers merge as they do for any other hook.
+- It is the kind of helper that ships: without it each user copies the rule for a watcher, to await `op`, return its result, rethrow its error and never throw or reject.
+- Ignoring a throw from `onStep` once `op` has succeeded was weighed and refused: a broken logger cannot be told from a hook that meant to stop the step or lost its result, so a bug would be hidden. Undoing a rejected run was not reopened: here the charge had succeeded and nothing was wrong with the order.
+- `onError` is required, since the core logs nothing, and a listener that fails unheard is a log that stopped with nobody told. It gets the listener's name and the context, for the reason in [A report says which run it is about](#a-report-says-which-run-it-is-about). What it throws is dropped, as it is for the flight recorder's `onSinkError`.
+- `onUndoFailed` is awaited, as the hook is, so a process that ends once its run returns has sent the alert. The other two are not, so a slow log cannot hold up a flow.
+- `threw` tells the two endings apart, as in a trace, since a Command can throw `undefined`.
+- It returns no `onBeforeCommand` or `onUndoStart`: the first exists to veto, and the second is for a recorder.
+- `observe`, exported once and removed, wrapped any `onStep` in catches. It had no consumer (see [What is internal stays internal](#what-is-internal-stays-internal)); this one takes listeners instead, so there is no `op` to forget.
 
 ### `onRun` gets the context, and not the flow
 

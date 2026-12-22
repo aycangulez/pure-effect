@@ -27,7 +27,7 @@ import { configureEffect } from 'pure-effect';
  * span. Anything these hooks throw reaches the flow. A throw after `op` succeeded rejects the run
  * without running the Command again, one before `op` is called counts as the Command failing, and
  * one from `onRun` rejects the run. An integration that only watches, such as metrics or logging,
- * should catch its own errors so it cannot change a run's outcome.
+ * should build its hooks with `observer`, so it cannot change a run's outcome.
  */
 
 /**

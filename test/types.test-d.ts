@@ -1577,3 +1577,28 @@ expectType<TraceLog>(unfinishedRuns([] as JournalEvent[])[0].trace);
 expectType<unknown>(unfinishedRuns([])[0].inFlight[0].meta);
 // @ts-expect-error a journal is a function, not a file's path
 enableRecording({ journal: './journal.log' });
+
+// observer's listeners are typed from what they watch, and `threw` tells a result from an error
+import { observer } from '../index.js';
+import type { WatchedEnd } from '../index.js';
+expectType<EffectConfiguration>(
+    observer({
+        onStepEnd: (step, { threw, result, error, durationMs }) => {
+            expectType<StepInfo>(step);
+            expectType<number>(durationMs);
+            expectType<unknown>(threw ? error : result);
+        },
+        onRunEnd: async (run, end) => {
+            expectType<RunInfo>(run);
+            if (!end.threw) expectType<SuccessState<unknown> | FailureState<unknown>>(end.result);
+        },
+        onUndoFailed: undefined,
+        onError: (error, source) => {
+            expectType<unknown>(error);
+            expectType<'onStepEnd' | 'onRunEnd' | 'onUndoFailed'>(source.listener);
+        }
+    })
+);
+expectAssignable<WatchedEnd>({ threw: false, result: 1, durationMs: 2 });
+// @ts-expect-error onError is required, since nothing else says a listener threw
+observer({ onStepEnd: () => {} });
