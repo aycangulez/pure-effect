@@ -3326,6 +3326,154 @@ describe('pure-effect/flight-recorder: journal', function () {
         assert.equal(io, 0);
     });
 
+    describe('replaying a run that never ended', function () {
+        /** Runs a flow that hangs, and returns what its journal rebuilds, as storage would hand it back. */
+        const killed = async (/** @type {any} */ flow, /** @type {RecordingOptions} */ options = {}) => {
+            const { lines } = journalled({ onWarning: () => {}, ...options });
+            void runEffect(flow('o1'), {}, named);
+            await settle();
+            configureEffect();
+            return /** @type {any} */ (JSON.parse(JSON.stringify(unfinishedRuns(lines)[0])));
+        };
+        const narrated = async (/** @type {any} */ flow, /** @type {any} */ trace) => {
+            /** @type {string[]} */
+            const lines = [];
+            const replay = await timeTravel(flow, trace, { log: (line) => void lines.push(line) });
+            return { ...replay, text: lines.join('\n') };
+        };
+        const charge = Command(hang, undefined, { name: 'charge', orderId: 'o1' });
+        const order = effectPipe(
+            () => cmd('hold'),
+            () => charge,
+            () => cmd('save')
+        );
+
+        it('should say the step was in flight, not that a hook may have vetoed it', async function () {
+            const { trace, inFlight } = await killed(order);
+            assert.deepEqual(trace.inFlight, inFlight, 'the trace says so itself, so it still does once stored alone');
+            const { result, unreached } = await replayEffect(order('o1'), trace);
+            const error = /** @type {any} */ (errorOf(result));
+            assert.equal(error.name, 'ReplayError');
+            assert.deepEqual([error.command, error.path], ['charge', '1']);
+            assert.match(error.message, /'charge' at path '1' was in flight when the recorded run stopped/);
+            assert.match(error.message, /may or may not have taken effect/);
+            assert.doesNotMatch(error.message, /onBeforeCommand|onMissing/);
+            assert.deepEqual(unreached, []);
+        });
+
+        it('should narrate what was in flight, and where the recording stops', async function () {
+            const { trace } = await killed(order);
+            const { text } = await narrated(order, trace);
+            assert.match(text, /^The recorded run never ended\. In flight when it stopped: charge {"orderId":"o1"}$/m);
+            assert.match(text, /^└─ charge {"orderId":"o1"} was in flight$/m);
+            assert.match(text, /^The replay stopped where the recording does: 'charge' at path '1' was in flight/m);
+            assert.doesNotMatch(text, /finished with state|^Error:/m);
+        });
+
+        it('should name every Command in flight and not the Parallel around them', async function () {
+            const flow = effectPipe(() => Parallel([cmd('a'), cmd('b', hang), cmd('c', hang)]));
+            const { trace } = await killed(flow);
+            const { text } = await narrated(flow, trace);
+            assert.match(text, /^The recorded run never ended\. In flight when it stopped: b, c$/m);
+            assert.match(text, /branch 1: b was in flight$/m);
+        });
+
+        it('should say a step the run never reached was not started', async function () {
+            const { trace } = await killed(order);
+            // Killed between two steps: the charge had ended, and the save had not started.
+            const between = {
+                ...trace,
+                inFlight: [],
+                trace: [...trace.trace, { command: 'charge', path: '1', result: 1 }]
+            };
+            const { result, text } = await narrated(order, between);
+            assert.match(text, /^The recorded run never ended\. No Command was in flight when it stopped\.$/m);
+            const { message } = /** @type {any} */ (errorOf(result));
+            assert.match(message, /The recorded run stopped before it started 'save' at path '2'/);
+            assert.doesNotMatch(message, /onBeforeCommand|onMissing/);
+            assert.match(text, /^The replay stopped where the recording does: /m);
+        });
+
+        it('should match a step in flight by its path when several share a name', async function () {
+            const send = (/** @type {number} */ to) => Command(hang, undefined, { name: 'send', to });
+            const flow = effectPipe(() => Parallel([send(1), send(2)]));
+            const { trace } = await killed(flow);
+            const { text } = await narrated(flow, trace);
+            assert.match(text, /branch 0: send {"to":1} was in flight$/m);
+            assert.match(text, /branch 1: send {"to":2} was in flight$/m);
+
+            // The charge had not started, though a Command elsewhere, and one of its own name, had.
+            const { trace: other } = await killed(order);
+            const elsewhere = ['audit', 'charge'].map((command, i) => ({ command, path: `9p${i}/0` }));
+            const { text: before } = await narrated(order, { ...other, inFlight: elsewhere });
+            assert.match(before, /where the recording does: The recorded run stopped before it started 'charge'/);
+            assert.doesNotMatch(before, /charge was in flight/);
+        });
+
+        it('should call a flow that asks for another Command there a TimeParadox', async function () {
+            const { trace } = await killed(order);
+            const changed = effectPipe(
+                () => cmd('hold'),
+                () => cmd('pay')
+            );
+            for (const onMissing of /** @type {const} */ (['throw', 'execute'])) {
+                const { result } = await replayEffect(changed('o1'), trace, { onMissing });
+                const error = /** @type {any} */ (errorOf(result));
+                assert.deepEqual([error.name, error.expected, error.actual], ['TimeParadox', 'charge', 'pay']);
+            }
+            const { text } = await narrated(changed, trace);
+            assert.doesNotMatch(text, /was in flight/);
+            assert.match(text, /^Replay finished with state: Failure$/m, 'a changed flow is not the recording ending');
+        });
+
+        it('should still blame maxEntries for a step it left out', async function () {
+            const { trace } = await killed(order, { maxEntries: 1 });
+            const dropped = { ...trace, dropped: 1, inFlight: [] };
+            const { result } = await replayEffect(order('o1'), dropped);
+            assert.match(/** @type {any} */ (errorOf(result)).message, /dropped 1 entries under maxEntries/);
+        });
+
+        it('should say an undo it had not decided was not reached', async function () {
+            const flow = effectPipe(
+                () => Undo(cmd('hold'), () => cmd('release')),
+                () => cmd('check'),
+                () => Failure('refused')
+            );
+            const { trace } = await killed(
+                effectPipe(
+                    () => Undo(cmd('hold'), () => cmd('release')),
+                    () => cmd('check', hang)
+                )
+            );
+            const between = {
+                ...trace,
+                inFlight: [],
+                trace: [...trace.trace, { command: 'check', path: '1', result: 1 }]
+            };
+            const { result, text } = await narrated(flow, between);
+            const { message } = /** @type {any} */ (errorOf(result));
+            assert.match(
+                message,
+                /The recorded run stopped before it decided whether to start the undo at path '0u\/'/
+            );
+            const capped = await replayEffect(flow('o1'), { ...between, dropped: 1 });
+            assert.match(/** @type {any} */ (errorOf(capped.result)).message, /dropped 1 entries under maxEntries/);
+            assert.match(text, /^The replay stopped where the recording does: /m);
+        });
+
+        it('should replay a run killed while its trace was being stored to the end', async function () {
+            const { lines } = journalled({ keep: () => true, sink: () => hang() });
+            const flow = effectPipe(() => cmd('hold'));
+            void runEffect(flow('o1'), {}, named);
+            await settle();
+            configureEffect();
+            const { result, text } = await narrated(flow, unfinishedRuns(lines)[0].trace);
+            assert.deepEqual(result, Success('hold'));
+            assert.match(text, /^The recorded run never ended\. No Command was in flight when it stopped\.$/m);
+            assert.match(text, /^Replay finished with state: Success$/m);
+        });
+    });
+
     it('should name every branch in flight, and the Parallel', async function () {
         const { lines } = journalled();
         const flow = effectPipe((/** @type {number[]} */ list) =>

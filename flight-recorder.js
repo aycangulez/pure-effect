@@ -660,7 +660,8 @@ export function unfinishedRuns(events) {
             close(event.path);
         } else if (event.event === 'undoFailed') (trace.undoFailed ??= []).push(event.failure);
     }
-    return [...runs.values()];
+    // The trace says it too, so one stored on its own still tells a replay that its run never ended.
+    return [...runs.values()].map((run) => ({ ...run, trace: { ...run.trace, inFlight: run.inFlight } }));
 }
 
 const eventNames = ['run', 'start', 'entry', 'dropped', 'undoFailed', 'end'];

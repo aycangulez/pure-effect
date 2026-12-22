@@ -486,6 +486,7 @@ A stale read replays exactly. A race between two requests does not, because a tr
 Replays a trace and narrates it as a tree of the flow, each Command under the `Parallel` branch or `Retry` attempt it ran in, with its recorded `meta` and its recorded duration to a tenth of a millisecond (`<0.1ms` for a faster step). Returns `{ result, unreached }`, as `replayEffect` does for a trace.
 
 - Names any recorded steps that were never reached.
+- For a run that never ended, as [`unfinishedRuns`](#the-journal) rebuilds one, it lists the Commands in flight, marks each one the replay reaches as `was in flight`, and says that the replay stopped where the recording does.
 - Warns when the trace's `version` differs from `options.version`, and when steps are named `'anonymous'`.
 - Refuses a trace whose input could not be recorded, since the flow is rebuilt from it.
 - `options.context` overrides the trace's; `options.log` replaces `console.log`; `options.redact` is passed to `replayEffect`.
@@ -556,7 +557,7 @@ The sink gets a trace once its run has ended, so a run whose process was killed,
 
 `unfinishedRuns(events)` takes the journal's lines, or the events themselves, in the order they were written, and returns a list of `{ run, startedAt, trace, inFlight }`, one for each run with no `'end'`:
 
-- `trace` holds the steps that ended, as a trace for `timeTravel` or `replayEffect`, whose replay stops with a `ReplayError` at a step in flight. It has no `outcome`, since the run had none.
+- `trace` holds the steps that ended, as a trace for `timeTravel` or `replayEffect`, whose replay stops with a `ReplayError` at a step in flight, saying that it was, or at the first step the run had not started. It has no `outcome`, since the run had none, and it holds `inFlight` too, so a trace stored on its own still says that its run never ended.
 - `inFlight` lists each step that started and has no entry, as `{ command, path, startedAt }`, with the Command's `meta` when there is one. It may or may not have taken effect. It is empty for a run stopped between steps, or while its sink was storing its trace.
 - A run still going in a live process looks the same as one that died, so tell them apart by the process that wrote the journal, or by `startedAt`.
 - A line that is not a journal event is skipped, such as one cut short as the process died. A run whose first line is missing is still listed, with no input or context, so `timeTravel` refuses its trace.

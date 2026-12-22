@@ -157,7 +157,16 @@ enableRecording({
 });
 ```
 
-It prints a line such as `checkout, started 2026-12-22T09:00:00.000Z, never ended. In flight: cmdChargeCard {"orderId":"o1"}`. The order's ID is there because the Command was built with it in its `meta`, as in `Command(cmdChargeCard, next, { orderId: order.id })`. Each run's `trace` also replays with `timeTravel`, which shows what every finished step returned and stops at a step in flight.
+It prints a line such as `checkout, started 2026-12-22T09:00:00.000Z, never ended. In flight: cmdChargeCard {"orderId":"o1"}`. The order's ID is there because the Command was built with it in its `meta`, as in `Command(cmdChargeCard, next, { orderId: order.id })`. Each run's `trace` also replays with `timeTravel`, which shows what every finished step returned and where the run was when it died:
+
+```text
+Replaying 'checkout': 1 recorded step
+Initial input: {"orderId":"o1"}
+The recorded run never ended. In flight when it stopped: cmdChargeCard {"orderId":"o1"}
+├─ cmdHoldStock returned in 12.4ms {"held":true}
+└─ cmdChargeCard {"orderId":"o1"} was in flight
+The replay stopped where the recording does: 'cmdChargeCard' at path '1' was in flight when the recorded run stopped, so it may or may not have taken effect, and the trace holds no answer for it. Ask the service it calls.
+```
 
 What to know:
 

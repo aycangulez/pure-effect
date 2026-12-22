@@ -1608,6 +1608,8 @@ export type TraceLog<I = unknown, C = unknown> = {
     unrecorded?: { initialInput?: string; context?: string; outcome?: string };
     /** Each undo that ended in a Failure: its Command's name or `'undo'`, its path, and its error after `redact`. Data only; a replay ignores it. */
     undoFailed?: { name: string; path: string; error?: unknown; unrecorded?: string }[] | undefined;
+    /** Only on a run that never ended, as `unfinishedRuns` rebuilds one: the steps it had started and not finished. */
+    inFlight?: { command: string; path: string; meta?: unknown; startedAt?: string }[] | undefined;
     dropped?: number;
     trace: TraceEntry[];
 };

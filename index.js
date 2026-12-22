@@ -559,7 +559,8 @@ const harnessError = Symbol('pure-effect.harnessError');
 const asHarnessError = (error) => Object.defineProperty(error, harnessError, { value: true });
 
 /**
- * Whether a thrown value carries one of the library's marks: `harnessError`, `replayCut`, or `replayFault`.
+ * Whether a thrown value carries one of the library's marks: `harnessError`, `replayCut`, `replayFault` or
+ * `recordingEnded`.
  * @param {unknown} e
  * @param {symbol} mark
  * @returns {boolean}
@@ -2771,7 +2772,8 @@ const isReplayOutcome = (value) => isObject(value) && ('result' in value || 'err
 
 /**
  * The reference trace format produced by `recorder`. A convenience, not a contract: `replayEffect` takes a Resolver,
- * so any storage shape works. `startedAt` is when the run started, and `outcome` how it ended, unless it was recorded with `recordOutcome: false`, and
+ * so any storage shape works. `inFlight` is there only for a run that never ended, as `unfinishedRuns` rebuilds one, and
+ * lists what had started and not ended. `startedAt` is when the run started, and `outcome` how it ended, unless it was recorded with `recordOutcome: false`, and
  * `unrecorded` says why the trace holds no `initialInput`, `context` or `outcome`.
  * @typedef {{
  *   flowName?: string,
@@ -2782,9 +2784,15 @@ const isReplayOutcome = (value) => isObject(value) && ('result' in value || 'err
  *   outcome?: RecordedOutcome,
  *   unrecorded?: { initialInput?: UnrecordedCause, context?: UnrecordedCause, outcome?: UnrecordedCause },
  *   undoFailed?: RecordedUndoFailure[],
+ *   inFlight?: StepInFlight[],
  *   dropped?: number,
  *   trace: TraceEntry[]
  * }} TraceLog
+ */
+
+/**
+ * A step that had started when its run stopped, which may or may not have taken effect.
+ * @typedef {{ command: string, path: string, meta?: any, startedAt?: string }} StepInFlight
  */
 
 /**
@@ -2804,6 +2812,12 @@ const isReplayOutcome = (value) => isObject(value) && ('result' in value || 'err
  * is a bug in the flow rather than in the trace.
  */
 const replayFault = Symbol('pure-effect.replayFault');
+
+/**
+ * Marks a replay error that says the trace of a run that never ended goes no further. The flow and the trace agree up
+ * to there, so `timeTravel` tells it apart from a replay that went wrong.
+ */
+const recordingEnded = Symbol('pure-effect.recordingEnded');
 
 /**
  * Creates a replay error, which `replayEffect` turns into a Failure at its own boundary.
@@ -3506,7 +3520,9 @@ const fromTrace = (traceLog, options = {}) => {
         if (onEntry) onEntry(entry);
         return recordedOutcome(entry, step);
     };
-    if (entries.length === 0 || !entries.every(hasPath)) return resolveInOrder(entries, answerFrom);
+    // A run stopped during its first step has no entries, and its `inFlight` holds paths.
+    const pathless = entries.length === 0 && !(/** @type {any} */ (traceLog).inFlight);
+    if (pathless || !entries.every(hasPath)) return resolveInOrder(entries, answerFrom);
     throwIfUndoUndecided(entries);
     return resolveByPath(indexByPath(entries), answerFrom);
 };
@@ -3803,9 +3819,24 @@ const resolveInOrder = (entries, answerFrom) => {
  * @param {ReplayStep} step
  * @param {((step: ReplayStep) => string) | undefined} describe - `fromTrace`'s `missing`; a Resolver has none
  * @param {number} droppedEntries - How many entries the trace dropped under `maxEntries`
+ * @param {StepInFlight[] | undefined} inFlight - What a run that never ended was in the middle of
  * @returns {Error}
  */
-const missingStepError = (step, describe, droppedEntries) => {
+const missingStepError = (step, describe, droppedEntries, inFlight) => {
+    if (inFlight?.some((started) => started.path === step.path)) {
+        return recordingEndedError(
+            step,
+            `'${step.name}' at path '${step.path}' was in flight when the recorded run stopped, so it may or may not ` +
+                'have taken effect, and the trace holds no answer for it. Ask the service it calls.'
+        );
+    }
+    if (inFlight && droppedEntries === 0) {
+        return recordingEndedError(
+            step,
+            `The recorded run stopped before it started '${step.name}' at path '${step.path}', so the trace holds ` +
+                'nothing from there on.'
+        );
+    }
     const what = describe ? describe(step) : `The Resolver has no answer for '${step.name}' at path '${step.path}'`;
     const lacking = describe ? 'the trace also lacks' : 'the Resolver has no answer for either';
     const runsLive =
@@ -3825,6 +3856,19 @@ const missingStepError = (step, describe, droppedEntries) => {
         path: step.path
     });
 };
+
+/**
+ * The error for a step or a decision past the end of a trace whose run never ended.
+ * @param {ReplayStep} step
+ * @param {string} message
+ * @returns {Error}
+ */
+const recordingEndedError = (step, message) =>
+    Object.defineProperty(
+        replayError(message, { command: step.name, index: step.index, path: step.path }),
+        recordingEnded,
+        { value: true }
+    );
 
 /** What each cause the recorder writes means, and what fixes it, for a replay error. */
 const unrecordedReasons = new Map([
@@ -3935,7 +3979,8 @@ const replayEffect = async (effect, traceOrResolver, options = {}) => {
     const traceLog = fromResolver || Array.isArray(traceOrResolver) ? undefined : traceOrResolver;
     const context = replayContext(traceLog, givenContext);
     const droppedEntries = droppedEntriesOf(traceLog, onMissing);
-    const hook = replayHook({ resolve, missing, onResolved, onMissing, droppedEntries });
+    const inFlight = traceLog?.inFlight;
+    const hook = replayHook({ resolve, missing, onResolved, onMissing, droppedEntries, inFlight });
     // Raised by `execute` at the first Ask, so a flow that reads no context replays without one.
     const noContext =
         givenContext == null && traceLog?.context === undefined
@@ -4093,11 +4138,12 @@ const droppedEntriesOf = (traceLog, onMissing) => {
  *   missing: ((step: ReplayStep) => string) | undefined,
  *   onResolved: ((step: ReplayStep, outcome: ReplayOutcome | undefined) => void) | undefined,
  *   onMissing: 'throw' | 'execute',
- *   droppedEntries: number
+ *   droppedEntries: number,
+ *   inFlight: StepInFlight[] | undefined
  * }} replay
  * @returns {ReplayHook}
  */
-const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries }) => {
+const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries, inFlight }) => {
     let index = 0;
     /** Keeps the first callback failure for the replay to reject with, and returns a stand-in nothing in the flow absorbs. */
     const stopWith = (/** @type {unknown} */ error) => {
@@ -4145,7 +4191,9 @@ const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries })
             }
         }
         if (outcome === undefined) {
-            if (onMissing !== 'execute') throw missingStepError(step, missing, droppedEntries);
+            const started = inFlight?.find((other) => other.path === path);
+            if (started && started.command !== name) throw timeParadox(step, started.command);
+            if (onMissing !== 'execute') throw missingStepError(step, missing, droppedEntries, inFlight);
             return await op();
         }
         if ('error' in outcome) throw outcome.error;
@@ -4171,7 +4219,7 @@ const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries })
         }
         if (outcome === undefined) {
             if (!live || onMissing === 'execute') return live;
-            throw undecidedError(step, missing, droppedEntries);
+            throw undecidedError(step, missing, droppedEntries, inFlight);
         }
         const decision = 'result' in outcome ? outcome.result : undefined;
         if (decision === 'started' || decision === 'refused') return decision === 'started';
@@ -4192,9 +4240,17 @@ const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries })
  * @param {ReplayStep} step
  * @param {((step: ReplayStep) => string) | undefined} describe - `fromTrace`'s `missing`; a Resolver has none
  * @param {number} droppedEntries - How many entries the trace dropped under `maxEntries`
+ * @param {StepInFlight[] | undefined} inFlight - What a run that never ended was in the middle of
  * @returns {Error}
  */
-const undecidedError = (step, describe, droppedEntries) => {
+const undecidedError = (step, describe, droppedEntries, inFlight) => {
+    if (inFlight && droppedEntries === 0) {
+        return recordingEndedError(
+            step,
+            'The recorded run stopped before it decided whether to start the undo at path ' +
+                `'${undoOfDecision(String(step.path))}', so the trace holds nothing from there on.`
+        );
+    }
     const what = describe ? describe(step) : `The Resolver has no answer for 'Undo' at path '${step.path}'`;
     const why = !describe
         ? "Answer it with { result: 'started' } or { result: 'refused' }, or pass onMissing: 'execute' to decide it " +
@@ -4268,6 +4324,18 @@ const timeTravel = async (flowFn, traceLog, options = {}) => {
     const listed = counts.length > 1 ? `${counts.slice(0, -1).join(', ')} and ${counts.at(-1)}` : counts[0];
     log(`Replaying '${flowName || 'flow'}': ${listed}`);
     log(`Initial input: ${formatForLog(initialInput)}`);
+    const { inFlight } = traceLog;
+    const labelled = (/** @type {string} */ name, /** @type {any} */ meta) =>
+        meta === undefined ? name : `${name} ${formatForLog(meta, 0)}`;
+    if (inFlight) {
+        // The Parallel around a Command in flight has not ended either, and says nothing the Command does not.
+        const commands = inFlight.filter((started) => !isDecisionEntry(started));
+        const names = commands.map((started) => labelled(started.command, started.meta)).join(', ');
+        log(
+            'The recorded run never ended. ' +
+                (names ? `In flight when it stopped: ${names}` : 'No Command was in flight when it stopped.')
+        );
+    }
     /** @type {NarratedStep[]} */
     const narrated = [];
     const recordedAt = recordedEntries(trace);
@@ -4279,12 +4347,15 @@ const timeTravel = async (flowFn, traceLog, options = {}) => {
             context,
             redact,
             onResolved: (step, outcome) => {
-                // A step the trace does not hold is refused or run live by `replayEffect`, not narrated here.
-                if (outcome === undefined) return;
+                if (outcome === undefined) {
+                    // Any other step the trace does not hold is refused by `replayEffect`, not narrated here.
+                    const started = inFlight?.find(({ command, path }) => path === step.path && command === step.name);
+                    if (started) narrated.push({ step, line: `${labelled(step.name, started.meta)} was in flight` });
+                    return;
+                }
                 // Written now, before the flow is handed the answer and can change it.
                 const recorded = recordedAt(step);
-                const label =
-                    recorded?.meta === undefined ? step.name : `${step.name} ${formatForLog(recorded.meta, 0)}`;
+                const label = labelled(step.name, recorded?.meta);
                 const line =
                     'error' in outcome
                         ? `${label} threw${timing(recorded)} ${formatForLog(outcome.error, 0)}`
@@ -4299,8 +4370,14 @@ const timeTravel = async (flowFn, traceLog, options = {}) => {
         for (const line of narrationTree(narrated, decisionAt)) log(line);
     }
     const { result, unreached = [], changed } = replay;
-    log(`Replay finished with state: ${result.type}`);
-    log(result.type === 'Failure' ? `Error: ${formatForLog(result.error)}` : `Result: ${formatForLog(result.value)}`);
+    if (result.type === 'Failure' && hasMark(result.error, recordingEnded)) {
+        log(`The replay stopped where the recording does: ${result.error.message}`);
+    } else {
+        log(`Replay finished with state: ${result.type}`);
+        log(
+            result.type === 'Failure' ? `Error: ${formatForLog(result.error)}` : `Result: ${formatForLog(result.value)}`
+        );
+    }
     const warning = unreachedWarning(result, unreached);
     if (warning !== undefined) log(warning);
     if (changed === undefined) return { result, unreached };
