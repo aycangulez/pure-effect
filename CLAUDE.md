@@ -126,7 +126,7 @@ Pure Effect is a zero-dependency effect system for "Functional Core, Imperative 
 ### Reference integrations
 
 - `examples/opentelemetry-example.js` ships as reference code, `flight-recorder.js` as `pure-effect/flight-recorder`; edit either only with `npm test`. Each exports a function returning a configuration and one installing it; nothing happens on import. The example imports `'pure-effect'`, so a copy runs as is; the flight recorder imports `'./index.js'`. `npm run generate` writes each `.d.ts` from JSDoc; never edit one by hand. Observing a run never decides it.
-- `testing.js` ships as `pure-effect/testing`, imports `'./index.js'`, and is for tests only. `answers` keeps the outcome wrappers, copies its table, and decides an undo's start as a live run would (`step.live`) unless its table names `'Undo'`; `assertStep` refuses a `Failure` that holds a stopped replay; `assertReproduced` fails a trace with no outcome; `branches` is read in `index.js`, which owns the path format.
+- `testing.js` ships as `pure-effect/testing`, imports `'./index.js'`, and is for tests only. `answers` keeps the outcome wrappers, copies its table, and decides an undo's start as a live run would (`step.live`) unless its table names `'Undo'`; `assertStep` refuses a `Failure` that holds a stopped replay; `assertReproduced` fails a trace with no outcome; `everyRun` never passes with a run unchecked (more than `maxRuns`, a name never asked for and a flow that does not repeat all fail); `branches` is read in `index.js`, which owns the path format.
 - Telemetry spans carry names, timings and status, never values, and nothing ahead of a run may throw. The flight recorder keeps one recorder per run in an `AsyncLocalStorage` scope; an error from `keep` or the sink goes to `onSinkError`; a field the recorder cannot copy is marked, not reported, since `toTrace` never throws; each warning fires once per flow.
 
 ## Proposing changes
@@ -146,6 +146,7 @@ Each was weighed and decided: do not propose it again as an improvement or rank 
 - No finalizer inside a flow: cleanup is a try/finally around `runEffect`.
 - `Undo` reversed "No undo node": the run is its boundary, a rejected run undoes nothing, and failures go to a hook, not the result. An undo's start is reported through the `onUndoStart` listener, never as an `onStep` step.
 - No helpers for a join (`pair(f)`), undoing a branch (`undoAll`: wrap the branch in `Undo`, whose undo reads its step's result from its first argument), a flow written as one function (`flow(fn)`, replaced by `effectGen`), or a loop (a `for` loop with `yield*` in a generator flow, `Parallel(list.map(f), { limit: 1 })` in a pipeline). A helper ships only when users would otherwise copy a library rule, as `commandName` does; the conveniences `recordEffect` and `timeTravel` stay.
+- No contract API: a check on a value is a step, and a rule about a whole run is checked with `everyRun`.
 - Nested pipelines for dependent values are a TypeScript cost only. `effectPipe` stops at 20 steps; nesting is the workaround.
 - A `TimeParadox` after a flow changes shape is the design; its incident test is re-recorded. Steps match by path, with no option to choose.
 - A trace records results, never Command arguments, and keeps data, not objects, in one form, JSON.

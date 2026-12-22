@@ -32,6 +32,7 @@ The rules for writing a correct flow, and where the README and the guides cover 
 - Run steps at the same time, with a limit: [Running Effects in Parallel](README.md#running-effects-in-parallel)
 - Undo earlier steps when a later one fails: [Undoing work when a flow fails](guides/failures.md#undoing-work-when-a-flow-fails)
 - Undo what succeeded when a branch fails: [Undoing what succeeded when a branch fails](guides/failures.md#undoing-what-succeeded-when-a-branch-fails)
+- Check a rule over every way a flow can fail: [Checking every way a flow can fail](guides/failures.md#checking-every-way-a-flow-can-fail)
 - Loop over a list: [Writing Loops](README.md#writing-loops)
 - End a flow early with a result that isn't an error: [Ending a flow early without an error](README.md#ending-a-flow-early-without-an-error)
 - Record every run in production: [Recording in Production](guides/recording.md#recording-in-production)

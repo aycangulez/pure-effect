@@ -1,13 +1,13 @@
 // @ts-check
 
-import { commandName } from './index.js';
+import { commandName, replayEffect } from './index.js';
 
-/** @import { Replay, ReplayOutcome, ReplayStep, Resolver } from "./index.js" */
+/** @import { Effect, Replay, ReplayOutcome, ReplayStep, Resolver } from "./index.js" */
 
 /**
  * Helpers for testing flows with any test runner: `assertStep` and `assertCommand` walk a flow one step at a time,
- * `answers` builds the Resolver that runs a whole flow under `replayEffect` with no I/O, and `assertReproduced`
- * checks that a replay of a recorded run did what the run did.
+ * `answers` builds the Resolver that runs a whole flow under `replayEffect` with no I/O, `everyRun` checks a rule
+ * over every way a flow can go, and `assertReproduced` checks that a replay of a recorded run did what the run did.
  */
 
 /**
@@ -225,4 +225,199 @@ export function answers(table) {
     const asked = () => steps.map((step) => ({ ...step }));
     const names = () => steps.map((step) => step.name);
     return Object.assign(resolve, { unused, asked, names });
+}
+
+/**
+ * One run `everyRun` made: how it ended, and every Command it asked for with the outcome each was given, in order,
+ * undo steps included. Inside a Parallel that order is the order steps finished in.
+ * @template T, E
+ * @typedef {{ result: Replay<T, E>['result'], asked: { name: string, path: string, outcome: ReplayOutcome }[] }} EveryRun
+ */
+
+/**
+ * A context checked against the one the flow reads, and never inferred from, as `index.d.ts` declares its own.
+ * @template T
+ * @typedef {[T][T extends any ? 0 : never]} CheckedContext
+ */
+
+/**
+ * What `everyRun` takes: each Command's outcomes, and the rule every run must keep.
+ * @template T, E, Ctx
+ * @typedef {Object} EveryRunOptions
+ * @property {Readonly<Record<string, readonly ReplayOutcome[]>>} outcomes - Each Command's possible outcomes, by name.
+ *           A list means any of these, where a list given to `answers` means these in turn.
+ * @property {(run: EveryRun<T, E>) => void | Promise<void>} check - Throws when a run breaks the rule.
+ * @property {Ctx | undefined} [context] - Context for `Ask`.
+ * @property {number | undefined} [maxRuns] - Fails a flow that has more runs than this. 10000 by default.
+ */
+
+/**
+ * An error by its name and message, or whatever else was thrown.
+ * @param {unknown} error
+ * @returns {string}
+ */
+const named = (error) => (error instanceof Error ? `${error.name}: ${error.message}` : shown(error));
+
+/** The longest result a run's description shows whole. */
+const SHOWN_LENGTH = 60;
+
+/**
+ * The options as `everyRun` uses them, or a `TypeError` naming the one that is wrong.
+ * @param {any} options
+ * @returns {{ entries: Map<string, ReplayOutcome[]>, check: (run: EveryRun<any, any>) => unknown, context: any, maxRuns: number }}
+ */
+const everyRunOptions = (options) => {
+    /** @param {string} message */
+    const refuse = (message) => new TypeError(`everyRun: ${message}`);
+    if (options === null || typeof options !== 'object') {
+        throw new TypeError(`everyRun takes a flow and its options, { outcomes, check }, got ${shown(options)}.`);
+    }
+    const { outcomes, check, context, maxRuns = 10000, ...others } = options;
+    for (const key of Object.keys(others)) {
+        throw refuse(`it does not take '${key}'. Its options are outcomes, check, context and maxRuns.`);
+    }
+    if (outcomes === null || typeof outcomes !== 'object' || Array.isArray(outcomes)) {
+        throw refuse(`outcomes must be an object keyed by Command name, got ${shown(outcomes)}.`);
+    }
+    /** @type {Map<string, ReplayOutcome[]>} */
+    const entries = new Map();
+    for (const [name, list] of Object.entries(outcomes)) {
+        if (!Array.isArray(list) || list.length === 0 || !list.every(isOutcome)) {
+            throw refuse(`'${name}' must be a non-empty list of { result } and { error }, got ${shown(list)}.`);
+        }
+        entries.set(name, [...list]);
+    }
+    if (typeof check !== 'function') throw refuse(`check must be a function, got ${shown(check)}.`);
+    if (!Number.isInteger(maxRuns) || maxRuns < 1) {
+        throw refuse(`maxRuns must be a whole number of at least 1, got ${shown(maxRuns)}.`);
+    }
+    return { entries, check, context, maxRuns };
+};
+
+/**
+ * Replays a flow once for every combination of the outcomes its Commands can have, with no I/O, and calls `check`
+ * with each run. Runs come in order of how many outcomes differ from the first one listed, so the first to break the
+ * rule is a simple one. Throws an `AssertionError` naming the steps of a run whose check threw, that rejected, or that
+ * needed an answer or a context it was not given; for a flow with more than `maxRuns` runs; and for a Command in
+ * `outcomes` no run asked for. It tries the outcomes listed, not the orders a Parallel's branches can finish in.
+ * @template T, E, Ctx
+ * @param {Effect<T, E, Ctx>} effect
+ * @param {EveryRunOptions<T, E, CheckedContext<Ctx>> & (unknown extends Ctx ? {} : { context: CheckedContext<Ctx> })} options
+ * @returns {Promise<{ runs: number }>} How many runs were checked
+ */
+export async function everyRun(effect, options) {
+    const { entries, check, context, maxRuns } = everyRunOptions(options);
+    /** @typedef {EveryRun<T, E>['asked']} Asked */
+    /**
+     * The runs to make. Each gives its first Commands the outcomes at `picks`, and every later one its first outcome.
+     * `before` is what the run it branched from asked for, which this one must ask for too.
+     * @type {{ picks: number[], before: Asked }[]}
+     */
+    const queue = [{ picks: [], before: [] }];
+    /** @type {Set<string>} */
+    const askedNames = new Set();
+
+    for (let run = 0; run < queue.length; run++) {
+        const { picks, before } = queue[run];
+        /** @type {Asked} */
+        const asked = [];
+        /** @type {number[]} */
+        const picked = [];
+        /** A fault of the test rather than the flow, thrown as it is. @type {Error | undefined} */
+        let fault;
+
+        /** @type {Resolver} */
+        const resolve = (step) => {
+            if (step.type === 'UndoStart') return { result: step.live };
+            if (step.type !== 'Command') return undefined;
+            const { name } = step;
+            const path = String(step.path);
+            const at = asked.length;
+            const earlier = at < picks.length ? before[at] : undefined;
+            if (earlier && (earlier.name !== name || earlier.path !== path)) {
+                fault = assertionError(
+                    `everyRun: given the same answers, the flow asked for ${earlier.name} at path '${earlier.path}' in ` +
+                        `one run and ${name} at path '${path}' in another. Have it decide only from its input, its ` +
+                        'context and its answers, not from a clock, a random value or a variable it changes.',
+                    `${name} at ${path}`,
+                    `${earlier.name} at ${earlier.path}`
+                );
+                throw fault;
+            }
+            const list = entries.get(name);
+            if (!list) return undefined;
+            askedNames.add(name);
+            if (at >= picks.length) {
+                for (let other = 1; other < list.length; other++) {
+                    queue.push({ picks: [...picked, other], before: asked });
+                }
+                // Checked here, not once the run ends, since a loop its first outcome never ends would not end it.
+                if (queue.length > maxRuns) {
+                    fault = assertionError(
+                        `everyRun: the flow has more than ${maxRuns} runs. List fewer outcomes, test a smaller part of ` +
+                            'it, or give a loop or a Parallel fewer items; or raise maxRuns.',
+                        queue.length,
+                        maxRuns
+                    );
+                    throw fault;
+                }
+            }
+            const pick = picks[at] ?? 0;
+            picked.push(pick);
+            asked.push({ name, path, outcome: list[pick] });
+            return list[pick];
+        };
+
+        /** The run's steps, saying what each did where that is not the only thing it could do. */
+        const steps = () => {
+            const described = asked.map(({ name, outcome }) => {
+                if ('error' in outcome) return `${name} threw ${named(outcome.error)}`;
+                if (entries.get(name)?.length === 1) return name;
+                const result = shown(outcome.result);
+                const short = result.length > SHOWN_LENGTH ? `${result.slice(0, SHOWN_LENGTH)}...` : result;
+                return `${name} returned ${short}`;
+            });
+            return `In run ${run + 1}: ${described.join(' > ') || 'no Command was asked for'}.`;
+        };
+        /**
+         * The failure of this run, holding what was thrown as its cause.
+         * @param {string} message
+         * @param {any} cause
+         */
+        const failed = (message, cause) =>
+            Object.assign(assertionError(message, cause?.actual, cause?.expected), { cause });
+
+        let result;
+        try {
+            ({ result } = await replayEffect(/** @type {Effect<T, E, any>} */ (effect), resolve, { context }));
+        } catch (error) {
+            throw fault ?? failed(`A run rejected: ${named(error)}\n${steps()}`, error);
+        }
+        const { error } = /** @type {any} */ (result);
+        if (isStoppedReplay(error)) throw failed(`A run stopped: ${named(error)}\n${steps()}`, error);
+
+        let returned;
+        try {
+            returned = await check({ result, asked: asked.map((step) => ({ ...step })) });
+        } catch (error) {
+            const message = error instanceof Error ? error.message : shown(error);
+            throw failed(`${message}\n${steps()} It ended in ${describeStep(result)}.`, error);
+        }
+        if (typeof returned === 'boolean') {
+            throw new TypeError(
+                `everyRun: check returned ${returned}, which is ignored. Have it throw when the rule is broken, as ` +
+                    'assert.ok(...) does.'
+            );
+        }
+    }
+
+    const unasked = [...entries.keys()].filter((name) => !askedNames.has(name));
+    if (unasked.length > 0) {
+        throw assertionError(
+            `everyRun: no run asked for ${unasked.join(', ')}. Fix the name, or take it out of outcomes.`,
+            unasked,
+            []
+        );
+    }
+    return { runs: queue.length };
 }

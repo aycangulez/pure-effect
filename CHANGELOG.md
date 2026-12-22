@@ -2,6 +2,12 @@
 
 All notable changes to Pure Effect are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and from 1.0.0 the project follows [Semantic Versioning](https://semver.org/). Before 1.0.0 a minor version could change behaviour; each such change is marked below.
 
+## [Unreleased]
+
+### Added
+
+- `everyRun(flow, { outcomes, check })` in `pure-effect/testing` replays a flow for every combination of the outcomes its Commands can have, and fails on the first run that breaks the rule in `check`.
+
 ## [0.26.0] - 2026-12-20
 
 ### Added

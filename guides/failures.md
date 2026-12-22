@@ -451,6 +451,73 @@ A few more details about the hook:
 
 Exact rules: [`Undo`](../REFERENCE.md#undoeffect-undo).
 
+### Checking every way a flow can fail
+
+A flow with undos can fail in many ways: the charge times out, the save fails, the refund fails after that. `everyRun`, from `pure-effect/testing`, tries them all. You list what each Command could answer and write one rule, and it replays the flow for every combination, with no I/O and no waiting. Here it checks a flow that charges a card and then saves the booking, with an [`Undo`](#undoing-work-when-a-flow-fails) that refunds the charge:
+
+```js
+import { everyRun } from 'pure-effect/testing';
+
+const refundCard = (booking) => {
+    const cmdRefundCard = () => payments.refund(booking.id);
+    return Command(cmdRefundCard);
+};
+const chargeCard = (booking) => {
+    const cmdChargeCard = () => payments.charge(booking.id, booking.total);
+    return Command(cmdChargeCard, () => Success(booking));
+};
+const chargeOrRefund = (booking) => Undo(chargeCard(booking), () => refundCard(booking));
+const saveBooking = (booking) => {
+    const cmdSaveBooking = () => bookings.save(booking);
+    return Command(cmdSaveBooking, () => Success(booking));
+};
+const payAndSave = effectPipe(chargeOrRefund, saveBooking);
+
+const ok = { result: {} };
+const timeout = { error: Object.assign(new Error('Timed out.'), { code: 'ETIMEDOUT' }) };
+const refused = { error: Object.assign(new Error('Card declined.'), { code: 'card_declined' }) };
+
+// List what each Command could answer, the usual answer first. The refund can fail too.
+const outcomes = {
+    cmdChargeCard: [ok, timeout, refused],
+    cmdSaveBooking: [ok, timeout],
+    cmdRefundCard: [ok, timeout]
+};
+
+// The rule: a run that failed refunds a card that may have been charged. A timeout may have charged it.
+const refundsWhatItCharged = ({ result, asked }) => {
+    const mayHaveCharged = asked.some((step) => step.name === 'cmdChargeCard' && step.outcome !== refused);
+    const refunded = asked.some((step) => step.name === 'cmdRefundCard');
+    if (result.type === 'Failure' && mayHaveCharged) assert.ok(refunded, 'charged, not refunded');
+};
+
+const booking = { id: 'bk_1', total: 500 };
+const { runs } = await everyRun(payAndSave(booking), { outcomes, check: refundsWhatItCharged });
+assert.equal(runs, 7);
+```
+
+`check` gets how the run ended as `result`, and every Command it asked for as `asked`, in order, undo steps included. It throws when the rule is broken, and the error then names the steps that broke it. **Break the flow on purpose once, to see the rule fail.** A rule that is too weak passes everything. Here the charge has lost its `Undo`:
+
+```js
+const { cmdRefundCard, ...withoutRefund } = outcomes; // no run asks for a refund now
+await assert.rejects(
+    everyRun(effectPipe(chargeCard, saveBooking)(booking), {
+        outcomes: withoutRefund,
+        check: refundsWhatItCharged
+    }),
+    /charged, not refunded\nIn run 2: cmdChargeCard threw Error: Timed out\./
+);
+```
+
+Use it for a flow where failing halfway costs something. It takes the place of the tests that each set up one failure and check the same cleanup. Keep a test or two with `answers` that show what the flow does, and test a flow with nothing to undo that way too. It has limits:
+
+- **It tries only the answers you list.** It may also try a mix a real service never gives, such as a charge that times out and is then declined when tried again. Decide whether yours can, and if not, have `check` return early for that mix.
+- **It does not see what a Command sends,** since a replay never runs a Command's function. A charge for the wrong amount passes; see [Testing what a Command sends](../README.md#testing-what-a-command-sends).
+- **It tries one finishing order for a `Parallel`,** so it can miss a bug that needs one branch to finish before another.
+- **The number of runs multiplies.** Each step under a `Retry`, and each item in a loop or a `Parallel`, adds a factor. A flow with more than 10,000 runs fails the test rather than pass with some of them unchecked. Then list fewer answers, or test a smaller part.
+
+Exact rules: [`pure-effect/testing`](../REFERENCE.md#pure-effecttesting).
+
 ### A recovery job for runs that rejected
 
 A run that rejects undoes nothing more: a bug in a step or in an undo stops the rollback where it is, as a crash does. So an application with undos needs a recovery job. The template below has every part one needs; copy it whole and rename:

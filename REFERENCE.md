@@ -541,7 +541,7 @@ A reference back to an object the value is inside of, as between an HTTP client'
 
 ### `pure-effect/testing`
 
-Helpers for tests, with any test runner: `import { answers, assertCommand, assertReproduced, assertStep } from 'pure-effect/testing'`. See [Testing a whole flow](README.md#testing-a-whole-flow).
+Helpers for tests, with any test runner: `import { answers, assertCommand, assertReproduced, assertStep, everyRun } from 'pure-effect/testing'`. See [Testing a whole flow](README.md#testing-a-whole-flow).
 
 - `assertStep(step, type)`: returns `step` when its `type` is `type`, typed as that kind of step. Otherwise throws an `AssertionError` with `expected` and `actual`, which test runners show as a diff. A `Failure` in its place is named with its error. Asked for a `Failure`, it also throws for one holding a `ReplayError` or a `TimeParadox`, since that is a replay that stopped, not the flow's own failure.
 - `assertCommand(step, name)`: returns `step` when it is a Command whose `commandName` is `name`, typed as a Command. Otherwise throws an `AssertionError`.
@@ -553,6 +553,13 @@ Helpers for tests, with any test runner: `import { answers, assertCommand, asser
 - `names()`, on the same Resolver, returns the names of the Commands `asked()` lists, in the same order, as a fresh array each call: `answer.names()` in place of `answer.asked().map((asked) => asked.name)`.
 - `unused()`, on the Resolver `answers` returns, lists each answer the replay never asked for: `'cmdX: never asked for'` for an entry never reached, and `'cmdX: 1 of 2 answers left'` for a list not used up. It returns `[]` when every answer was used.
 - `assertReproduced(replay)`: returns `replay.result` when a replay of a trace reproduced the run: it stopped at no `TimeParadox` or `ReplayError`, `unreached` is empty, and `changed` is `null`. Otherwise throws an `AssertionError` naming the first of those that failed, with the recorded and replayed values as `expected` and `actual` for an outcome that changed. A trace recorded with `recordOutcome: false` fails it, and what a replay from a resolver returns throws a `TypeError`. See [Checking that a replay ends the same way](guides/time-travel.md#checking-that-a-replay-ends-the-same-way).
+- `everyRun(flow, options)`: replays `flow` once for every combination of the outcomes its Commands can have, with no I/O, hands each run to `check`, and returns `{ runs }`, the number of runs. See [Checking every way a flow can fail](guides/failures.md#checking-every-way-a-flow-can-fail). Its options:
+    - `outcomes`: maps each Command name to a non-empty list of `{ result }` and `{ error }`. The list means any of these, where a list given to `answers` means these in turn. A Command asked for several times, as under a `Retry`, takes any of them each time.
+    - `check({ result, asked })`: called for each run, and awaited. It throws when the rule is broken. `result` is the run's `Success` or `Failure`, and `asked` lists `{ name, path, outcome }` for every Command, undo steps included, where `outcome` is the very object listed in `outcomes`. Inside a `Parallel` the order is the order steps finished in. A `check` that returns `true` or `false` is refused with a `TypeError`, since what it returns is ignored.
+    - `context`: the context for `Ask`, required when the flow reads one.
+    - `maxRuns`: the most runs a flow may have, 10,000 by default.
+- `everyRun` tries runs in order of how many outcomes differ from the first listed, and stops at the first that breaks the rule. It throws an `AssertionError` that names the run's steps, with what was thrown as its `cause`, when `check` threw, when the run rejected, and when it stopped at a `ReplayError`, as for a Command `outcomes` does not name. It throws one too for a flow with more than `maxRuns` runs, for a Command in `outcomes` that no run asked for, and for a flow that asks for a different Command when given the same answers.
+- `everyRun` starts each undo as a live run would, and tries one finishing order for a `Parallel`'s branches. Every run gets the same flow and the same outcome objects, so a step that changes its input or an answer in place changes them for the later runs.
 - A step handed to any `Resolver` carries `branches`: the branch taken at each `Parallel` on its path, outermost first. Branch `i` is the `i`th effect given to that `Parallel`. A step outside any `Parallel`, as in a generator flow's `for` loop, has none.
 
 ## TypeScript

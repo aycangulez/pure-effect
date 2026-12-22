@@ -866,7 +866,7 @@ A run with no `flowName` gets a warning too, once, kept or not, since the name d
 
 ### The testing helpers
 
-`pure-effect/testing` holds `assertStep`, `assertCommand`, `answers` and `assertReproduced`, for tests only. It imports `'./index.js'`, as the flight recorder does, and its declarations are generated from its JSDoc.
+`pure-effect/testing` holds `assertStep`, `assertCommand`, `answers`, `everyRun` and `assertReproduced`, for tests only. It imports `'./index.js'`, as the flight recorder does, and its declarations are generated from its JSDoc.
 
 Why it exists. In the November 2026 DX experiments, four agents each built a project with the library from the package alone. All four wrote their own Resolvers, answering by Command name and handing out lists with `shift()`. Both TypeScript agents copied the README's `assertStep` and `assertCommand` into a helpers file. Three told `Parallel` branches apart with a regex over `step.path` or a label built into `meta.name`. Each copied a rule or a format the library owns, which is the bar for a helper (see [A helper ships only when users would otherwise copy a library rule](#a-helper-ships-only-when-users-would-otherwise-copy-a-library-rule)). With the helpers shipped, a second round of four agents wrote no Resolver from scratch, copied no helper and parsed no path.
 
@@ -882,6 +882,19 @@ Why it exists. In the November 2026 DX experiments, four agents each built a pro
 - **`assertReproduced` checks the four things a replay of a trace can get wrong at once:** a `TimeParadox` or `ReplayError` in its result, an `unreached` step, an outcome that changed, and no outcome to compare. Every incident test the outcome experiments wrote repeated those checks by hand, and forgetting one passes silently, as `changed ?? null` did (see [A trace can record how the run ended](#a-trace-can-record-how-the-run-ended)). It tells a fault by `name`, as the README tells a test to, since the marks are internal.
 
 `branches` is on every step a Resolver gets, not only in `answers`, since the path's format belongs to the core. `branchesOf` reads it, beside `stepInfo`, which hands the same list to `onStep`, and `runParallel`, which writes the `p` segments, names it and `nodesAlong`.
+
+#### `everyRun` checks a rule over every run
+
+It came from asking what this library should have in place of runtime contracts (see [No contract API](#no-contract-api)). The rule worth checking is about a whole run, such as "a failed run refunds what it charged", which no single step can assert, and a flow that runs with no I/O can be run every way it can go. A December 2026 prototype over the failures guide's booking flow caught four planted bugs, and found that `chargeWithRetry` skips the refund when a charge that timed out is declined on the retry, so the guide now states the gateway rule that example relies on.
+
+- **It ships because users would otherwise copy library rules:** how to answer an undo's start, which the prototype got wrong at first, how to tell a stopped replay from the flow's own failure, and how to find every run without missing one.
+- **`outcomes`, not a table as `answers` takes.** A list there means in turn, and here it means any of these, so it sits under a key of its own.
+- **Fewest departures first.** Each run branches from an earlier one by changing one outcome, and the queue is first in, first out, so the first run to break the rule is one of the simplest that do.
+- **Nothing passes unchecked.** More runs than `maxRuns` fails rather than checking a part. The count is checked as each Command is asked for, since a loop whose first outcome never ends it would otherwise never end the run. A name no run asked for fails, since a misspelt one would leave its outcomes untried. A `check` that returns a boolean is refused, since `({ result }) => result.type === 'Success'` would pass every flow.
+- **A flow must do the same thing again.** A run is found by the outcomes that lead to it, so one that asks for a different Command after the same answers would leave runs untried, and it is refused.
+- **`check` gets a copy of `asked`,** since later runs are compared with the original.
+- **One finishing order for a `Parallel`.** Refusing a `Parallel` would lose useful checks, and trying every order multiplies the runs again, so the limit is documented instead. Random inputs are left to a property-testing library, which can call `everyRun`, and no rule ships ready-made.
+- **The cap of 10,000** came from measuring: a flow of eight steps with two retries each has 9,841 runs, which took 1.6 seconds on a laptop.
 
 ## Settled decisions
 
@@ -1157,6 +1170,10 @@ Saving lines is not enough: `pair`, `Loop`, `flow(fn)`, `tap` and `observe` each
 `commandName` passed, since a test checking which Command a step is had to restate the identity rule, and a copy drifts from the one traces use.
 
 `assertStep` and `assertCommand`, the README's TypeScript walking helpers, stay a snippet readers copy. Shipped, it would have to throw its own error rather than use `node:assert`, since the library is not Node-only, and it would make the library part of how tests are written.
+
+### No contract API
+
+No precondition, postcondition or invariant option, weighed in December 2026. A check on a value is a step: a returned `Failure` for a case the flow expects, a plain `assert` for one that means a bug, which rejects the run. An option would be a second way to write that step, and users would have to learn which kind of failure it is. An invariant guards an object that changes over time, and a flow has none. Checks that can be turned off in production would let a replay do something the recorded run did not. A rule about a whole run is checked in a test, with [`everyRun`](#everyrun-checks-a-rule-over-every-run).
 
 ### The conveniences stay
 

@@ -43,6 +43,7 @@ const TASKS = /** @type {[string, string[]][]} */ ([
     ['Run steps at the same time, with a limit', ['Running Effects in Parallel']],
     ['Undo earlier steps when a later one fails', ['Undoing work when a flow fails']],
     ['Undo what succeeded when a branch fails', ['Undoing what succeeded when a branch fails']],
+    ['Check a rule over every way a flow can fail', ['Checking every way a flow can fail']],
     ['Loop over a list', ['Writing Loops']],
     ["End a flow early with a result that isn't an error", ['Ending a flow early without an error']],
     ['Record every run in production', ['Recording in Production']],

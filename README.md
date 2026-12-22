@@ -369,6 +369,8 @@ const answerByZone = answers({
 
 `answers` returns an ordinary `Resolver`, so a test can also write one by hand: a function that gets each step, with its `name`, `path` and `branches`, and returns `{ result }`, `{ error }`, or `undefined`. Two names besides your Commands may come up. A `Parallel` asks about its own decision under the name `'Parallel'`; a table leaves that name out, so the branches run as written. A flow that undoes work asks whether each undo starts under the name `'Undo'`. A table leaves that out too, and the replay then decides as a live run would: it starts the undo, except in a branch already cancelled. Name `'Undo'` only to test one outcome on purpose, such as an undo a cancelled branch refused; see [`pure-effect/testing`](REFERENCE.md#pure-effecttesting).
 
+For a flow that undoes work, `everyRun` checks one rule over every combination of answers; see [Checking every way a flow can fail](guides/failures.md#checking-every-way-a-flow-can-fail).
+
 ### Testing what a Command sends
 
 A walk or a replay never runs a Command's function, so no test of the flow sees what it sends. If `cmdFindUser` said `db.findUser(input.name)` instead of `input.email`, every test above would still pass.
