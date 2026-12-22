@@ -476,10 +476,11 @@ Replays a trace and narrates it as a tree of the flow, each Command under the `P
 
 ### `pure-effect/flight-recorder`
 
-The flight recorder, a second entry point, records every run of an application with one recorder per run: `import { enableRecording, recordingHooks } from 'pure-effect/flight-recorder'`. For one run in a test or a script, use `recordEffect`. It needs `AsyncLocalStorage` from `node:async_hooks`, so it runs in Node, Deno, Bun, and Cloudflare Workers with `nodejs_compat`, not in a browser.
+The flight recorder, a second entry point, records every run of an application with one recorder per run: `import { enableRecording, recordingHooks, unfinishedRuns } from 'pure-effect/flight-recorder'`. For one run in a test or a script, use `recordEffect`. It needs `AsyncLocalStorage` from `node:async_hooks`, so it runs in Node, Deno, Bun, and Cloudflare Workers with `nodejs_compat`, not in a browser.
 
 - `recordingHooks(options?)`: returns the configuration that records each run, to pass to `configureEffect` beside your other hooks.
 - `enableRecording(options?)`: installs that configuration, and returns a function that removes it.
+- `unfinishedRuns(events)`: rebuilds the runs that never ended from what `journal` wrote. See [The journal](#the-journal).
 
 Options, each optional:
 
@@ -491,7 +492,8 @@ Options, each optional:
 - `stack`: records stack traces for thrown errors.
 - `recordOutcome` (default `true`): stores how each run ended in its trace, as `recordEffect`'s does, so a replay can say whether it ends the same way; `false` leaves it out.
 - `version`: a commit or build id attached to each trace, so `timeTravel` warns when it replays a trace against another build.
-- `onSinkError`: receives an error thrown by `keep` or `sink`. Defaults to `console.error`.
+- `journal(event)`: receives each step of every run as it starts and as it ends, to append to a file, so a process that is killed leaves behind what its runs were doing. Off by default. See [The journal](#the-journal).
+- `onSinkError`: receives an error thrown by `keep` or `sink`, and the first one `journal` throws in a run. Defaults to `console.error`.
 - `onUndoFailed(failures, flowName)`: receives a run's failed undos, as `{ name, path, error }`, once for each run that had any, whether its trace is kept or not. Defaults to `console.error`, which prints the errors as the trace keeps them, after `redact`, rather than the live ones this hook receives. A throw from it goes to `onSinkError`.
 - `onWarning`: receives a warning, once per flow, about a kept trace that will not replay as recorded, and once about a run with no `flowName`. Defaults to `console.warn`.
 
@@ -517,6 +519,32 @@ What the flight recorder does with each run:
 The flight recorder takes the input from `onRun`, which is handed it only for a flow `effectPipe` or `effectGen` built, so build the outermost flow with one of them. A flow that starts with a bare `Command`, `Ask`, `Retry`, or `Parallel` records no input, and `timeTravel` would rebuild it from `undefined`. A one-step pipeline is enough, as in `runEffect(effectPipe(loadProfile)(userId))`. It warns through `onWarning`, which defaults to `console.warn`, the first time it keeps a trace of such a flow, and `timeTravel` warns when it replays one. A flow that takes no input, such as a nightly job, gets the same warning from the flight recorder, which is handed only the input and cannot tell the two apart; there it can be ignored. `timeTravel` can tell them apart, and does not warn about one.
 
 The flight recorder takes the context from `onRun` too, as the run starts, so a run that stops before its first Command, such as one a permission check refuses, still records it.
+
+### The journal
+
+The sink gets a trace once its run has ended, so a run whose process was killed, or that hangs, never reaches it. `journal` is handed the same steps while the run goes on. [Seeing what a crashed run was doing](guides/recording.md#seeing-what-a-crashed-run-was-doing) shows it writing to files.
+
+- Every event has `event`, its kind; `run`, an ID the flight recorder gives the run; and `at`, the time as an ISO string. The kinds are:
+    - `'run'`: a run started. `trace` holds its `flowName`, `version`, `initialInput` and `context`.
+    - `'start'`: a step is about to start, a Command or a `Parallel`, with its `command` and `path`.
+    - `'entry'`: a step ended, or a decision to undo was made. `entry` is what the trace holds for it.
+    - `'dropped'`: the step at `path` ended, and `maxEntries` kept it out of the trace.
+    - `'undoFailed'`: an undo failed. `failure` is what the trace holds for it.
+    - `'end'`: the run ended, whatever it ended in, and its sink, if its trace was kept, has finished.
+- Every value in an event has been through `redact`, and is in the form JSON holds.
+- It is called for every run, including those `keep` or `sample` then discards.
+- It must be synchronous, since a write still pending when the process dies is lost. One that returns a Promise gets a warning through `onWarning`, once per flow.
+- A throw from it changes nothing about the run. The first in each run goes to `onSinkError`, and the later events are still handed to it.
+- A Command an `onBeforeCommand` hook vetoes has no `'start'`, as it has no entry.
+
+`unfinishedRuns(events)` takes the journal's lines, or the events themselves, in the order they were written, and returns a list of `{ run, startedAt, trace, inFlight }`, one for each run with no `'end'`:
+
+- `trace` holds the steps that ended, as a trace for `timeTravel` or `replayEffect`, whose replay stops with a `ReplayError` at a step in flight. It has no `outcome`, since the run had none.
+- `inFlight` lists each step that started and has no entry, as `{ command, path, startedAt }`. It may or may not have taken effect. It is empty for a run stopped between steps, or while its sink was storing its trace.
+- A run still going in a live process looks the same as one that died, so tell them apart by the process that wrote the journal, or by `startedAt`.
+- A line that is not a journal event is skipped, such as one cut short as the process died. A run whose first line is missing is still listed, with no input or context, so `timeTravel` refuses its trace.
+- One string in place of the lines throws a `TypeError`.
+- Don't pass its trace to a replay with `onMissing: 'execute'` to finish the run. The replay would run the step in flight again, and would hand the steps after it values `redact` has masked.
 
 ### What a trace keeps
 
