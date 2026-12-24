@@ -7,8 +7,8 @@
 //    share, `checkOptions` and `Retry`'s defaults among them; `effectPipe`, with the `chain` that joins its
 //    steps, the stop listeners and `restarts` `chain` keeps for generator flows, and the `flowInputs` it records
 //    for `onRun` and `recordEffect`; and `step` and `effectGen`, which build a flow from a generator function.
-// 3. Configuration: the hook types and their defaults, `configureEffect` and its layers, and `chainHooks`, which
-//    merges them.
+// 3. Configuration: the hook types and their defaults, `configureEffect` and its layers, `observer`, which builds
+//    hooks that only watch, and `chainHooks`, which merges them.
 // 4. Running flows: the helpers `Retry`, `Parallel`, `Undo` and Commands run on, `segmentsOf` among them, which reads
 //    the paths they write for replay to match; `interpret`, which builds a run's
 //    `Runtime`, then `stopAt`, which tells a waiting generator flow its step stopped, `ownRun`, which builds a
@@ -88,8 +88,8 @@
  */
 
 /**
- * `settled` hands branch outcomes to `next` instead of failing on the first one, except a failure `stopIf` stops the
- * batch on; `limit` caps how many branches run at once.
+ * `settled` hands branch outcomes to `next` instead of failing on the first one; `stopIf` says which failure cancels the
+ * branches still to finish; `limit` caps how many branches run at once.
  * @typedef {{ limit?: number, settled?: boolean, stopIf?: (error: any, index: number) => boolean }} ParallelOptions
  */
 
@@ -316,7 +316,8 @@ const Final = (effect, ...extra) => {
  * the `AbortSignal` it receives.
  *
  * `settled: true` runs every branch to completion and hands `next` each outcome as a `Success` or `Failure`. Beside it,
- * `stopIf(error, index)` names the failures that stop the batch anyway, as one that is not settled stops.
+ * `stopIf(error, index)` names the failures that cancel the other branches. `next` still gets every outcome, a cancelled
+ * branch's as a `Failure` named `ParallelCancelled`.
  * `limit: n` keeps at most `n` branches in flight. Results and paths follow array order either way.
  *
  * The second argument is `next` or the options, whichever it looks like. `undefined` or `null` there is a skipped
@@ -559,7 +560,8 @@ const harnessError = Symbol('pure-effect.harnessError');
 const asHarnessError = (error) => Object.defineProperty(error, harnessError, { value: true });
 
 /**
- * Whether a thrown value carries one of the library's marks: `harnessError`, `replayCut`, or `replayFault`.
+ * Whether a thrown value carries one of the library's marks: `harnessError`, `replayCut`, `replayFault` or
+ * `recordingEnded`.
  * @param {unknown} e
  * @param {symbol} mark
  * @returns {boolean}
@@ -1239,8 +1241,8 @@ const effectGen = (body) => {
 
 /**
  * What a step hook is told about its step: its name and type, its path in the Effect tree, the attempt at each Retry
- * and the branch at each Parallel on that path, outermost first, a Command's `meta`, the run's context, and
- * `undo: true` for a step run as part of an undo.
+ * and the branch at each Parallel on that path, outermost first, a Command's `meta`, the run's context and `flowName`,
+ * and `undo: true` for a step run as part of an undo.
  * @typedef {{
  *   name: string,
  *   type: 'Command' | 'Parallel',
@@ -1249,6 +1251,7 @@ const effectGen = (body) => {
  *   branches: number[],
  *   meta: any,
  *   context: any,
+ *   flowName: string,
  *   undo?: true
  * }} StepInfo
  */
@@ -1277,7 +1280,8 @@ const defaultRunWrapper = async (op) => await op();
 const defaultCommandInterceptor = async (command, step) => {};
 
 /**
- * @typedef {(failure: { name: string, path: string, error: unknown }, context?: any) => Promise<void> | void} UndoFailureListener
+ * @typedef {{ name: string, path: string, error: unknown }} UndoFailure
+ * @typedef {(failure: UndoFailure, context?: any) => Promise<void> | void} UndoFailureListener
  */
 
 /**
@@ -1410,6 +1414,104 @@ const configureEffect = (...configs) => {
 };
 
 /**
+ * How a step or a run an `observer` watched ended: `result`, or `error` when `threw` is `true`, and how long it took.
+ * @typedef {{ threw: false, result: any, durationMs: number } | { threw: true, error: any, durationMs: number }} WatchedEnd
+ */
+
+/**
+ * @typedef {Object} ObserverListeners
+ * @property {(step: StepInfo) => unknown} [onStepStart] - Told of each Command and Parallel just before it runs
+ * @property {(step: StepInfo, end: WatchedEnd) => unknown} [onStepEnd] - Told of each Command and Parallel as it ends
+ * @property {(run: RunInfo, end: WatchedEnd) => unknown} [onRunEnd] - Told of each run as it ends
+ * @property {(failure: UndoFailure, context: any) => unknown} [onUndoFailed] - Told of each undo that failed, and
+ *           awaited, so an alert is sent before the run returns
+ * @property {(error: unknown, source: { listener: string, context: any }) => unknown} onError - Told what a listener
+ *           threw or rejected with
+ */
+
+/**
+ * Builds hooks for logging, metrics and alerts, for `configureEffect` or one `runEffect` call. They only watch: what
+ * a listener throws goes to `onError`, never to the run, where a throw from an `onStep` hook would reject the run and
+ * leave its undos unrun.
+ *
+ * @param {ObserverListeners} listeners
+ * @returns {EffectConfiguration}
+ */
+const observer = (listeners) => {
+    checkOptions(listeners, 'observer', {
+        onStepStart: [isFunction, 'a function'],
+        onStepEnd: [isFunction, 'a function'],
+        onRunEnd: [isFunction, 'a function'],
+        onUndoFailed: [isFunction, 'a function'],
+        onError: [isFunction, 'a function']
+    });
+    const { onStepStart, onStepEnd, onRunEnd, onUndoFailed, onError } = listeners ?? {};
+    if (onError === undefined) {
+        throw new TypeError(
+            'observer needs onError, a function given what a listener throws, since the run goes on without a sign of it.'
+        );
+    }
+    /** Calls a listener. The promise it returns, if any, never rejects. */
+    const tell = (
+        /** @type {string} */ listener,
+        /** @type {any} */ context,
+        /** @type {() => unknown} */ call,
+        /** @type {(error: unknown) => unknown} */ failed = (error) =>
+            // What `onError` itself throws has nowhere to go.
+            tell(
+                'onError',
+                context,
+                () => onError(error, { listener, context }),
+                () => {}
+            )
+    ) => {
+        try {
+            const returned = call();
+            return returned instanceof Promise ? returned.catch(failed) : undefined;
+        } catch (error) {
+            return failed(error);
+        }
+    };
+    /** Runs what a hook wraps, and says how it ended without waiting for whoever is told. */
+    const watched = async (/** @type {function} */ op, /** @type {(end: WatchedEnd) => void} */ ended) => {
+        const started = performance.now();
+        let result;
+        try {
+            result = await op();
+        } catch (error) {
+            ended({ threw: true, error, durationMs: millisecondsSince(started) });
+            throw error;
+        }
+        ended({ threw: false, result, durationMs: millisecondsSince(started) });
+        return result;
+    };
+    return {
+        onStep:
+            (onStepStart || onStepEnd) &&
+            ((op, step) => {
+                if (onStepStart) void tell('onStepStart', step.context, () => onStepStart(step));
+                if (!onStepEnd) return op();
+                return watched(op, (end) => void tell('onStepEnd', step.context, () => onStepEnd(step, end)));
+            }),
+        onRun:
+            onRunEnd &&
+            ((op, run) => watched(op, (end) => void tell('onRunEnd', run.context, () => onRunEnd(run, end)))),
+        onUndoFailed:
+            onUndoFailed &&
+            (async (failure, context) => {
+                await tell('onUndoFailed', context, () => onUndoFailed(failure, context));
+            })
+    };
+};
+
+/**
+ * The time since a `performance.now()`, in milliseconds rounded to microseconds.
+ * @param {number} started
+ * @returns {number}
+ */
+const millisecondsSince = (started) => Math.round((performance.now() - started) * 1000) / 1000;
+
+/**
  * Merges configurations into one, the first given outermost. `onStep` and `onRun` nest around `op`, and
  * `onBeforeCommand` interceptors run in order, the first to throw vetoing the Command, `onUndoFailed` listeners
  * run in order, each awaited, and `onUndoStart` listeners run in order, none awaited. A hook no configuration
@@ -1483,10 +1585,13 @@ const cancelledBranch = () =>
  * means an enclosing Parallel did. Timing decides it, so it is recorded as the Parallel's own step for a replay to hand
  * back, and the count and `settled` let a replay see a branch added or removed and the option changed. `threw` says a
  * branch threw, which marked the scope, so a replay stops no generator flow there, as production did not once the
- * throw came. `failed` lists, in array order, the branches of a settled Parallel that collected a Failure, so a hook
- * or the flight recorder sees a batch whose items failed; it is absent when none did, and a replay does not check it.
- * @typedef {{ cancelled: false, branches: number, settled?: boolean, failed?: number[] }
- *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true }
+ * throw came. `failed` lists, in array order, the branches of a settled Parallel whose Failure `next` gets, so a hook
+ * or the flight recorder sees a batch whose items failed; it is absent when none did, and a replay does not check it. `cut`, on a batch `stopIf` stopped, holds the
+ * path of each step the stop kept from starting, since `next` gets those branches' outcomes, and one that would have run
+ * no Command leaves a trace nothing to tell a replay it was cancelled. `asked` lists the branches `stopIf` was asked
+ * about, in the order it was, so a replay asks in that order and one that keeps a count reaches the same answer.
+ * @typedef {{ cancelled: false, branches: number, settled?: boolean, failed?: number[], asked?: number[] }
+ *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true, failed?: number[], asked?: number[], cut?: string[] }
  * } ParallelDecision
  */
 
@@ -1522,13 +1627,17 @@ const branchCount = (count) => (count === 1 ? '1 branch' : `${count} branches`);
  */
 const asDecision = (value, branches) => {
     if (!isObject(value)) return undefined;
-    if (value.cancelled === false) return { cancelled: false, branches };
+    const { asked, branch } = value;
+    const asksKnown = Array.isArray(asked) && asked.every((i) => isBranchIndex(i, branches));
+    if (value.cancelled === false) return { cancelled: false, branches, ...(asksKnown && { asked }) };
     if (value.cancelled !== true) return undefined;
-    const { branch } = value;
     if (branch !== null && !isBranchIndex(branch, branches)) return undefined;
     /** @type {ParallelDecision} */
     const decision = { cancelled: true, branch, branches };
     if (value.threw === true) decision.threw = true;
+    if (Array.isArray(value.cut)) decision.cut = value.cut;
+    // The branch that stopped the batch is the last one asked about, so a list that ends elsewhere is not one.
+    if (asksKnown && asked[asked.length - 1] === branch) decision.asked = asked;
     return decision;
 };
 
@@ -1693,16 +1802,16 @@ const insideUndo = (path) => segmentsOf(path).some((segment) => segment.kind ===
 /**
  * What a step hook is told about the step at `path`: its name and type, the path, the attempt at each Retry along it,
  * outermost first and 0 for a first try, from the `r` segments `runRetry` opens, the branches, the Command's `meta`,
- * the run's context, so a hook can tell which request a step belongs to, and `undo: true` inside an undo (the key is
- * absent otherwise).
+ * the run's context and `flowName`, so a hook can tell which request and flow a step belongs to, and `undo: true` inside
+ * an undo (the key is absent otherwise).
+ * @param {Runtime} runtime
  * @param {string} name
  * @param {'Command' | 'Parallel'} type
  * @param {string} path
- * @param {any} context
  * @param {any} [meta]
  * @returns {StepInfo}
  */
-const stepInfo = (name, type, path, context, meta) => {
+const stepInfo = ({ context, flowName }, name, type, path, meta) => {
     const info = {
         name,
         type,
@@ -1710,7 +1819,8 @@ const stepInfo = (name, type, path, context, meta) => {
         attempts: numbersAlong(path, 'Attempt'),
         branches: branchesOf(path),
         meta,
-        context
+        context,
+        flowName
     };
     return insideUndo(path) ? { ...info, undo: true } : info;
 };
@@ -1773,9 +1883,11 @@ const callAfter = (fn, ms) => {
  * hooks a step calls, resolved from the installed wiring and the call's own configuration. `noContext` and `unnamed` are
  * set only by `replayEffect`: they build the fault an `Ask` raises in a replay with no context, and the one a Command
  * with no name raises in any replay. `undoDecision`, set only by `replayEffect` too, answers each decision to start an
- * undo from the record.
+ * undo from the record. `cuts` holds the path of each step a cancellation kept from starting, which `isCut` fills in a
+ * live run, and `runBranches` in a replay, from the decision of a batch `stopIf` stopped.
  * @typedef {{
  *   context: any,
+ *   flowName: string,
  *   fastRetry: boolean,
  *   noContext: (() => Error) | undefined,
  *   unnamed: ((path: string) => Error) | undefined,
@@ -1784,7 +1896,8 @@ const callAfter = (fn, ms) => {
  *   onUndoFailed: UndoFailureListener | undefined,
  *   onUndoStart: UndoStartListener | undefined,
  *   undoDecision: UndoDecision | undefined,
- *   undoSteps: Map<string, UndoSteps>
+ *   undoSteps: Map<string, UndoSteps>,
+ *   cuts: Set<string>
  * }} Runtime
  */
 
@@ -1831,6 +1944,7 @@ const interpret = async (
     /** @type {Runtime} */
     const runtime = {
         context,
+        flowName,
         fastRetry,
         noContext,
         unnamed,
@@ -1839,7 +1953,8 @@ const interpret = async (
         onUndoFailed: resolved.onUndoFailed,
         onUndoStart: resolved.onUndoStart,
         undoDecision,
-        undoSteps: new Map()
+        undoSteps: new Map(),
+        cuts: new Set()
     };
     const onRun = resolved.onRun || defaultRunWrapper;
     const calls = trackCalls(async () => {
@@ -1877,6 +1992,19 @@ const stopAt = (node, result, signal) => {
     if (signal && thrownScopes.has(signal)) return result;
     stopListeners.get(node)?.forEach((listener) => listener(node));
     return result;
+};
+
+/**
+ * Whether a cancellation keeps the step at `path` from starting. A live run asks the signal and notes the path; in a
+ * replay nothing cancels, so the paths a recorded decision named answer.
+ * @param {Runtime} runtime
+ * @param {AbortSignal | undefined} signal
+ * @param {string} path
+ * @returns {boolean}
+ */
+const isCut = (runtime, signal, path) => {
+    if (signal?.aborted) runtime.cuts.add(path);
+    return runtime.cuts.has(path);
 };
 
 /**
@@ -2034,7 +2162,7 @@ const execute = async (runtime, eff, signal, path = '', undos = []) => {
     let from;
     while (isPending(eff)) {
         // A Command already in flight cannot be stopped, but the next one never starts.
-        if (signal?.aborted) return stopSkipped(eff, cancelledBranch(), signal);
+        if (isCut(runtime, signal, `${path}${step}`)) return stopSkipped(eff, cancelledBranch(), signal);
         const own = ownRun(eff);
         if (own !== eff) {
             eff = own;
@@ -2179,7 +2307,7 @@ const runRetry = async (runtime, retry, signal, stepPath, undos) => {
             await delayFor(runtime.fastRetry ? 0 : retryWait(opts, lastError, attempt), signal);
         }
         // After the wait, so a branch cancelled mid-backoff makes no further attempt.
-        if (signal?.aborted) return cancelledBranch();
+        if (isCut(runtime, signal, `${stepPath}r${attempt}/`)) return cancelledBranch();
         // The attempt's number in the path is what `stepInfo` hands a step hook.
         /** @type {UndoEntry[]} */
         const own = [];
@@ -2197,12 +2325,13 @@ const runRetry = async (runtime, retry, signal, stepPath, undos) => {
         await rollback(runtime, own, signal, undos, `${stepPath}r${attempt}/`);
         made = attempt;
         // A cancelled branch makes no further attempt, so `retryIf` is not asked about one.
-        if (attempt < retries && !signal?.aborted && !retriesAfter(retryIf, lastError, attempt + 1)) break;
+        if (attempt === retries || isCut(runtime, signal, `${stepPath}r${attempt + 1}/`)) continue;
+        if (!retriesAfter(retryIf, lastError, attempt + 1)) break;
     }
     const exhausted = { retryExhausted: true, lastError, retries: made };
     // A fault too, so an enclosing Retry retries this one.
     if (typeof onExhausted !== 'function') return IoFault(exhausted);
-    if (signal?.aborted) return cancelledBranch();
+    if (isCut(runtime, signal, `${stepPath}rf/`)) return cancelledBranch();
     // A failing fallback propagates as it is, not wrapped as another exhaustion.
     return execute(
         runtime,
@@ -2243,7 +2372,7 @@ const runParallel = async (runtime, parallel, signal, stepPath, undos) => {
         return branchRun.decision;
     };
     try {
-        await runtime.onStep(op, stepInfo('Parallel', 'Parallel', branchPath, runtime.context));
+        await runtime.onStep(op, stepInfo(runtime, 'Parallel', 'Parallel', branchPath));
     } catch (e) {
         // A cut from `fromTrace`: production had already stopped the branch this Parallel is in, so it skipped this
         // Parallel, and `stopSkipped` tells the flows built in its branches, as production's cancellation did.
@@ -2261,17 +2390,15 @@ const runParallel = async (runtime, parallel, signal, stepPath, undos) => {
         );
     }
     const { results, decision, thrown } = branchRun;
-    // A settled Parallel its `stopIf` stopped ends as one that is not settled does, its undos handed on with the failure.
-    const stopped = settled && decision.cancelled && decision.branch !== null;
     // Before the rethrow, which then rejects the run, so nothing handed on runs.
     for (const [i, own] of branchUndos.entries()) {
-        if (settled && !stopped && !thrown && results[i].type !== 'Success') {
+        if (settled && !thrown && results[i].type !== 'Success') {
             await rollback(runtime, own, signal, undos, `${branchPath}${i}/`);
         } else undos.push(...own);
     }
     // Rethrown only now, after the step has returned its decision, so the decision is recorded.
     if (thrown) throw thrown.error;
-    if (settled && !stopped) return Success(results.map(asOutcome));
+    if (settled) return Success(results.map(asOutcome));
     const failure =
         decision.cancelled && decision.branch !== null
             ? results[decision.branch]
@@ -2333,6 +2460,16 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
     }
     const forced = asDecision(recorded, effects.length);
     const reproducing = forced !== undefined && forced.cancelled;
+    if (reproducing) forced.cut?.forEach((path) => runtime.cuts.add(path));
+    // The branches `stopIf` has been asked about, in order.
+    /** @type {number[]} */
+    const asked = [];
+    const stopsOn = (/** @type {any} */ result, /** @type {number} */ i) => {
+        asked.push(i);
+        return stopsBatch(stopIf, result.error, i);
+    };
+    // A replay that knows the order the run asked in asks once every branch has settled, since its own differs.
+    const asksLater = forced?.asked !== undefined;
     // Live, a throw cancels the others, and so does a failure, under `settled` only one `stopIf` stops on and that a
     // cancellation did not cause. Reproducing, nothing does, since the recording already says where each branch stops.
     const { results, thrown, trigger, cancelled } = await settleBranches(
@@ -2344,8 +2481,7 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
         reproducing
             ? () => false
             : (threw, result, i, aborted) =>
-                  threw ||
-                  (result.type !== 'Success' && (!settled || (!aborted && stopsBatch(stopIf, result.error, i)))),
+                  threw || (result.type !== 'Success' && (!settled || (!asksLater && !aborted && stopsOn(result, i)))),
         reproducing ? forced : undefined,
         branchUndos
     );
@@ -2362,7 +2498,19 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
         // A settled Parallel cancelled by its own branch with no throw was stopped by `stopIf`, which must still stop.
         const { branch } = forced;
         const recordedStop = settled && !thrown && !forced.threw && branch !== null;
-        if (recordedStop && !stopsBatch(stopIf, /** @type {any} */ (results[branch]).error, branch)) {
+        // A trace that does not say what the run asked is checked on the branch that stopped it alone.
+        const stoppedBy = recordedStop
+            ? (forced.asked ?? [branch]).find((i) => results[i].type !== 'Success' && stopsOn(results[i], i))
+            : undefined;
+        if (recordedStop && stoppedBy !== undefined && stoppedBy !== branch) {
+            throw timeParadoxAt(
+                `path '${branchPath}'`,
+                `the recorded run was stopped by branch ${branch}, and this Parallel's stopIf now stops on branch ` +
+                    `${stoppedBy}'s failure, which came first.`,
+                { path: branchPath, expected: branch, actual: stoppedBy }
+            );
+        }
+        if (recordedStop && stoppedBy === undefined) {
             throw timeParadoxAt(
                 `path '${branchPath}'`,
                 `the recorded run was stopped by branch ${branch}, whose failure this Parallel's stopIf no longer ` +
@@ -2372,12 +2520,19 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
         }
         return { results, decision: forced, thrown };
     }
-    // And a replay that stops a settled Parallel whose recording collected every failure.
-    if (forced !== undefined && settled && !thrown && trigger >= 0) {
+    // And a replay that stops a settled Parallel whose recording collected every failure. A failure the run did not
+    // have is asked about last. A throw or an enclosing Parallel cancelled the batch otherwise, and nothing is asked.
+    const recordedAsks = cancelled ? undefined : forced?.asked;
+    const newlyStopped = recordedAsks
+        ? ([...new Set([...recordedAsks, ...results.keys()])].find(
+              (i) => results[i].type !== 'Success' && stopsOn(results[i], i)
+          ) ?? -1)
+        : trigger;
+    if (forced !== undefined && settled && !thrown && newlyStopped >= 0) {
         throw timeParadoxAt(
             `path '${branchPath}'`,
-            `the recorded run collected every failure, and this Parallel's stopIf now stops on branch ${trigger}'s.`,
-            { path: branchPath, expected: null, actual: trigger }
+            `the recorded run collected every failure, and this Parallel's stopIf now stops on branch ${newlyStopped}'s.`,
+            { path: branchPath, expected: null, actual: newlyStopped }
         );
     }
     const branches = effects.length;
@@ -2391,10 +2546,13 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
               : { cancelled: false, branches, settled: isSettled };
     // A throw from any branch marked the scope, whichever branch cancelled the others first.
     if (thrown !== undefined && decision.cancelled) decision.threw = true;
-    // Only a settled Parallel ends uncancelled with a branch that failed, since any other failure cancels.
-    if (!decision.cancelled) {
+    // Where `next` gets the outcomes: a settled Parallel no throw and no enclosing Parallel cancelled.
+    const collects = isSettled && !thrown && (!decision.cancelled || decision.branch !== null);
+    if (collects) {
         const failed = results.flatMap((result, i) => (result.type === 'Success' ? [] : [i]));
         if (failed.length > 0) decision.failed = failed;
+        if (stopIf && asked.length > 0) decision.asked = asked;
+        if (decision.cancelled) decision.cut = [...runtime.cuts].filter((path) => path.startsWith(branchPath));
     }
     return { results, decision, thrown };
 };
@@ -2540,7 +2698,7 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
     const takesSignal = signal !== undefined && cmd.length > 0;
     const calls = trackCalls(() => (takesSignal ? cmd(signal) : cmd()));
     noteUndoStep(runtime, cmdPath, cmdName, 'started');
-    const step = stepInfo(cmdName, 'Command', cmdPath, runtime.context, command.meta);
+    const step = stepInfo(runtime, cmdName, 'Command', cmdPath, command.meta);
     try {
         await runtime.onBeforeCommand(command, step);
     } catch (e) {
@@ -2549,7 +2707,7 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
         return Failure(e);
     }
     // Again, since an interceptor can wait (a rate limiter, say) while a sibling fails.
-    if (signal?.aborted) return cancelledBranch();
+    if (isCut(runtime, signal, cmdPath)) return cancelledBranch();
     try {
         const returned = await runtime.onStep(calls.op, step);
         // A hook that returned without awaiting `op` is judged as though it had awaited it.
@@ -2661,10 +2819,13 @@ const isReplayOutcome = (value) => isObject(value) && ('result' in value || 'err
  * A recorded step: a Command's result or error, or a Parallel's decision, recorded as `command` 'Parallel' at the
  * Parallel's own path. An undo's start decision is recorded as `command` 'Undo' at the decision's path, with `result`
  * 'started' or 'refused' and no timing. `threw` marks a throw, since JSON drops an `error` key whose value is `undefined`.
- * `unrecorded` says why the entry holds no value. `durationMs` is rounded to microseconds.
+ * `unrecorded` says why the entry holds no value. `startedAt` is an ISO time, `meta` the Command's own without its
+ * `name`, and `durationMs` is rounded to microseconds; a replay reads none of the three.
  * @typedef {{
  *   command: string,
  *   path?: string,
+ *   startedAt?: string,
+ *   meta?: any,
  *   result?: any,
  *   threw?: true,
  *   error?: any,
@@ -2675,19 +2836,27 @@ const isReplayOutcome = (value) => isObject(value) && ('result' in value || 'err
 
 /**
  * The reference trace format produced by `recorder`. A convenience, not a contract: `replayEffect` takes a Resolver,
- * so any storage shape works. `outcome` is how the run ended, unless it was recorded with `recordOutcome: false`, and
+ * so any storage shape works. `inFlight` is there only for a run that never ended, as `unfinishedRuns` rebuilds one, and
+ * lists what had started and not ended. `startedAt` is when the run started, and `outcome` how it ended, unless it was recorded with `recordOutcome: false`, and
  * `unrecorded` says why the trace holds no `initialInput`, `context` or `outcome`.
  * @typedef {{
  *   flowName?: string,
  *   version?: string,
+ *   startedAt?: string,
  *   initialInput?: any,
  *   context?: any,
  *   outcome?: RecordedOutcome,
  *   unrecorded?: { initialInput?: UnrecordedCause, context?: UnrecordedCause, outcome?: UnrecordedCause },
  *   undoFailed?: RecordedUndoFailure[],
+ *   inFlight?: StepInFlight[],
  *   dropped?: number,
  *   trace: TraceEntry[]
  * }} TraceLog
+ */
+
+/**
+ * A step that had started when its run stopped, which may or may not have taken effect.
+ * @typedef {{ command: string, path: string, meta?: any, startedAt?: string }} StepInFlight
  */
 
 /**
@@ -2707,6 +2876,12 @@ const isReplayOutcome = (value) => isObject(value) && ('result' in value || 'err
  * is a bug in the flow rather than in the trace.
  */
 const replayFault = Symbol('pure-effect.replayFault');
+
+/**
+ * Marks a replay error that says the trace of a run that never ended goes no further. The flow and the trace agree up
+ * to there, so `timeTravel` tells it apart from a replay that went wrong.
+ */
+const recordingEnded = Symbol('pure-effect.recordingEnded');
 
 /**
  * Creates a replay error, which `replayEffect` turns into a Failure at its own boundary.
@@ -2827,8 +3002,8 @@ const revived = (value) => {
 /**
  * @typedef {Object} RecorderOptions
  * @property {(value: any, name: string, kind: string) => any} [redact] - Scrubs every value a trace holds. `kind` is
- *           `'result'`, `'error'`, `'initialInput'` or `'context'`, and `name` is the Command's name for the first
- *           two and the kind for the others. It is handed a copy; a value it throws on is left out and marked.
+ *           `'result'`, `'error'`, `'meta'`, `'initialInput'` or `'context'`, and `name` is the Command's name for the
+ *           first three and the kind for the others. It is handed a copy; a value it throws on is left out and marked.
  * @property {number} [maxEntries] - Caps trace length; further steps are counted in `dropped`, not stored.
  * @property {boolean} [stack] - Records stack traces for thrown errors.
  */
@@ -2882,38 +3057,53 @@ const recordPart = (cause, compute) => {
  * Copies a value through JSON, the one form a trace has, on its way into a trace and on its way out in a replay, so a
  * replay from memory hands the flow what one from storage does. An Error anywhere in the value is carried as
  * `serializeError` carries a thrown one, and `revived` turns it back. Throws on a value JSON cannot encode, such as a
- * BigInt; `undefined` and a function come back as `undefined`.
+ * BigInt; `undefined` and a function come back as `undefined`. Under `finite` it also throws on a NaN or an Infinity,
+ * which JSON would turn into `null`.
  *
  * @param {any} value
+ * @param {boolean} [finite]
  * @returns {any}
  */
-const snapshot = (value) => {
+const snapshot = (value, finite = false) => {
     let json;
     try {
         // Tried first, since it is several times quicker. It gives the same text for a value with no loop, the only
-        // kind it accepts, unless the value holds an Error, whose fields JSON leaves out.
+        // kind it accepts, unless the value holds an Error, whose fields JSON leaves out, or a number it refuses.
         json = JSON.stringify(value);
-        if (json !== undefined && holdsError(value)) json = stringifyForTrace(value);
+        if (json !== undefined && needsReplacer(value, finite)) json = stringifyForTrace(value, finite);
     } catch {
-        json = stringifyForTrace(value);
+        json = stringifyForTrace(value, finite);
     }
     return json === undefined ? undefined : JSON.parse(json);
 };
 
 /**
- * Whether a value JSON has just encoded holds an Error, along the keys `JSON.stringify` reads. Called only after it
- * succeeded, so the value has no loop along them, and it stops at an object with its own `toJSON`.
+ * Whether a value is a number JSON has no form for: NaN or an Infinity.
  * @param {any} value
  * @returns {boolean}
  */
-const holdsError = (value) => {
+const isNotFinite = (value) => typeof value === 'number' && !Number.isFinite(value);
+
+/**
+ * Whether a value JSON has just encoded holds what only `stringifyForTrace` handles: an Error or, under `finite`, a
+ * NaN or an Infinity. It looks along the keys `JSON.stringify` reads. Called only after that succeeded, so the value
+ * has no loop along them, and it stops at an object with its own `toJSON`.
+ * @param {any} value
+ * @param {boolean} finite
+ * @returns {boolean}
+ */
+const needsReplacer = (value, finite) => {
+    if (finite && isNotFinite(value)) return true;
     const pending = isObject(value) ? [value] : [];
     while (pending.length > 0) {
         const item = pending.pop();
         if (item instanceof Error) return true;
         // Indexed loops, and one read of each key: the walk runs on every result a trace stores.
         const children = Array.isArray(item) ? item : typeof item.toJSON === 'function' ? [] : Object.values(item);
-        for (let i = 0; i < children.length; i++) if (isObject(children[i])) pending.push(children[i]);
+        for (let i = 0; i < children.length; i++) {
+            if (isObject(children[i])) pending.push(children[i]);
+            else if (finite && isNotFinite(children[i])) return true;
+        }
     }
     return false;
 };
@@ -2921,15 +3111,18 @@ const holdsError = (value) => {
 /**
  * `JSON.stringify` that carries each Error as `serializeError` does, without its stack, and cuts a reference back to
  * an enclosing object, so a request and a response that point at each other can still be recorded. An object shared
- * without a loop is kept. Throws on what JSON cannot encode for another reason, as `JSON.stringify` does.
+ * without a loop is kept. Throws on what JSON cannot encode for another reason, as `JSON.stringify` does, and under
+ * `finite` on a NaN or an Infinity.
  * @param {any} value
+ * @param {boolean} finite
  * @returns {string | undefined}
  */
-const stringifyForTrace = (value) => {
+const stringifyForTrace = (value, finite) => {
     // Each object being encoded, with what it was encoded as: an Error's serialized copy is what holds its fields.
     /** @type {{ original: object, copy: object }[]} */
     const ancestors = [];
     return JSON.stringify(value, function (key, item) {
+        if (finite && isNotFinite(item)) throw new TypeError(`JSON has no form for ${item}.`);
         if (!isObject(item)) return item;
         // `this` is the object holding `item`, so popping back to it leaves only `item`'s ancestors.
         while (ancestors.length > 0 && ancestors[ancestors.length - 1].copy !== this) ancestors.pop();
@@ -2954,9 +3147,11 @@ const noRedact = (value) => value;
  * @param {any} copy - A value `snapshot` returned
  * @param {string} name
  * @param {string} kind
+ * @param {boolean} [finite] - As `snapshot` takes it
  * @returns {any}
  */
-const redactCopy = (redact, copy, name, kind) => (redact === noRedact ? copy : snapshot(redact(copy, name, kind)));
+const redactCopy = (redact, copy, name, kind, finite) =>
+    redact === noRedact ? copy : snapshot(redact(copy, name, kind), finite);
 
 /**
  * Builds the hooks that record a run, `onStep` for every Command's result or error and every Parallel's decision and
@@ -2975,17 +3170,20 @@ const recorder = (options = {}) => {
     /** @type {TraceEntry[]} */
     const entries = [];
     let dropped = 0;
+    // Each run has its own recorder, so its start is the run's.
+    const runStartedAt = isoNow();
 
     /**
      * Records each step it wraps and changes nothing about it: `op` runs, its result is returned, and its error
      * propagates.
      * @type {StepRunner}
      */
-    const onStep = async (op, { name, type, path }) => {
+    const onStep = async (op, { name, type, path, meta }) => {
+        const startedAt = isoNow();
         const started = performance.now();
         const keep = (/** @type {boolean} */ threw, /** @type {any} */ outcome) => {
-            const durationMs = Math.round((performance.now() - started) * 1000) / 1000;
-            const entry = traceEntry(settings, { name, type, path, durationMs }, threw, outcome);
+            const durationMs = millisecondsSince(started);
+            const entry = traceEntry(settings, { name, type, path, meta, startedAt, durationMs }, threw, outcome);
             if (entries.length < maxEntries) entries.push(entry);
             else dropped++;
         };
@@ -3022,12 +3220,12 @@ const recorder = (options = {}) => {
      */
     const onUndoStart = ({ path, started }) => {
         if (entries.length < maxEntries)
-            entries.push({ command: 'Undo', path, result: started ? 'started' : 'refused' });
+            entries.push({ command: 'Undo', path, startedAt: isoNow(), result: started ? 'started' : 'refused' });
         else dropped++;
     };
 
     /** @param {TraceMeta} [meta] */
-    const toTrace = (meta = {}) => packTrace(settings, meta, entries, dropped, undoFailed);
+    const toTrace = (meta = {}) => packTrace(settings, meta, runStartedAt, entries, dropped, undoFailed);
     return { hooks: { onStep, onUndoFailed, onUndoStart }, entries, toTrace };
 };
 
@@ -3037,23 +3235,30 @@ const recorder = (options = {}) => {
  * @typedef {{ redact: (value: any, name: string, kind: string) => any, stack: boolean }} RecorderSettings
  */
 
+/** The time now as an ISO string, which sorts as text and lines up with a log's. */
+const isoNow = () => new Date().toISOString();
+
 /**
  * The trace entry for one step: its result or error, copied and redacted, or why it holds neither. A Parallel's
- * decision holds no user data and must survive intact for a replay, so it is not redacted.
+ * decision holds no user data and must survive intact for a replay, so it is not redacted. A result holding a NaN or
+ * an Infinity is not recorded, since a replay would hand the flow `null` in its place.
  * @param {RecorderSettings} settings
- * @param {{ name: string, type: string, path: string | undefined, durationMs: number }} step
+ * @param {{ name: string, type: string, path: string | undefined, meta?: any, startedAt: string, durationMs: number }} step
  * @param {boolean} threw
  * @param {any} outcome - What the step returned, or what it threw
  * @returns {TraceEntry}
  */
-const traceEntry = (settings, { name, type, path, durationMs }, threw, outcome) => {
+const traceEntry = (settings, { name, type, path, meta, startedAt, durationMs }, threw, outcome) => {
     const recorded = threw
         ? recordError(settings, outcome, name)
         : type === 'Parallel'
           ? recordPart('copy', () => snapshot(outcome))
-          : copyAndRedact(settings, outcome, name, 'result');
+          : copyAndRedact(settings, outcome, name, 'result', true);
     /** @type {TraceEntry} */
-    const entry = threw ? { command: name, path, threw: true } : { command: name, path };
+    const entry = { command: name, path, startedAt };
+    const recordedMeta = recordMeta(settings, meta, name);
+    if (recordedMeta !== undefined) entry.meta = recordedMeta;
+    if (threw) entry.threw = true;
     if ('unrecorded' in recorded) return { ...entry, unrecorded: recorded.unrecorded, durationMs };
     return threw ? { ...entry, error: recorded.value, durationMs } : { ...entry, result: recorded.value, durationMs };
 };
@@ -3064,13 +3269,35 @@ const traceEntry = (settings, { name, type, path, durationMs }, threw, outcome) 
  * @param {any} value
  * @param {string} name
  * @param {string} kind
+ * @param {boolean} [finite] - As `snapshot` takes it
  * @returns {Recorded}
  */
-const copyAndRedact = (settings, value, name, kind) => {
-    const copied = recordPart('copy', () => snapshot(value));
+const copyAndRedact = (settings, value, name, kind, finite) => {
+    const copied = recordPart('copy', () => snapshot(value, finite));
     if ('unrecorded' in copied) return copied;
-    const redacted = recordPart('redact', () => redactCopy(settings.redact, copied.value, name, kind));
+    const redacted = recordPart('redact', () => redactCopy(settings.redact, copied.value, name, kind, finite));
     return droppedByRedact(copied.value, redacted) ? { unrecorded: 'redact' } : redacted;
+};
+
+/**
+ * A Command's `meta` as its entry holds it, copied and redacted, without the `name` the entry holds as `command`, or
+ * `undefined` for one with nothing else in it. One it cannot record is left out unmarked, since `unrecorded` stops a
+ * replay and a replay does not read `meta`.
+ * @param {RecorderSettings} settings
+ * @param {any} meta - Unchecked, so it may be anything
+ * @param {string} name
+ * @returns {any}
+ */
+const recordMeta = (settings, meta, name) => {
+    if (!isObject(meta)) return undefined;
+    const copied = recordPart('copy', () => {
+        const { name: _, ...rest } = meta;
+        const copy = snapshot(rest);
+        return Object.keys(copy).length > 0 ? copy : undefined;
+    });
+    if ('unrecorded' in copied || copied.value === undefined) return undefined;
+    const redacted = recordPart('redact', () => redactCopy(settings.redact, copied.value, name, 'meta'));
+    return 'value' in redacted ? redacted.value : undefined;
 };
 
 /**
@@ -3145,12 +3372,13 @@ const recordOutcome = (settings, outcome) => {
  * left alone, so a redact that spreads its argument cannot invent an empty object.
  * @param {RecorderSettings} settings
  * @param {TraceMeta} meta
+ * @param {string} startedAt
  * @param {TraceEntry[]} entries
  * @param {number} dropped
  * @param {RecordedUndoFailure[]} undoFailed - The recorder's failed undos, left out of the trace when there are none
  * @returns {TraceLog}
  */
-const packTrace = (settings, meta, entries, dropped, undoFailed) => {
+const packTrace = (settings, meta, startedAt, entries, dropped, undoFailed) => {
     const field = (/** @type {any} */ value, /** @type {string} */ kind) =>
         value === undefined ? { value } : copyAndRedact(settings, value, kind, kind);
     const initialInput = field(meta.initialInput, 'initialInput');
@@ -3164,6 +3392,7 @@ const packTrace = (settings, meta, entries, dropped, undoFailed) => {
     return {
         flowName: meta.flowName,
         version: meta.version,
+        startedAt,
         initialInput: 'value' in initialInput ? initialInput.value : undefined,
         context: 'value' in context ? context.value : undefined,
         ...(outcome !== undefined && 'value' in outcome ? { outcome: outcome.value } : {}),
@@ -3377,7 +3606,9 @@ const fromTrace = (traceLog, options = {}) => {
         if (onEntry) onEntry(entry);
         return recordedOutcome(entry, step);
     };
-    if (entries.length === 0 || !entries.every(hasPath)) return resolveInOrder(entries, answerFrom);
+    // A run stopped during its first step has no entries, and its `inFlight` holds paths.
+    const pathless = entries.length === 0 && !(/** @type {any} */ (traceLog).inFlight);
+    if (pathless || !entries.every(hasPath)) return resolveInOrder(entries, answerFrom);
     throwIfUndoUndecided(entries);
     return resolveByPath(indexByPath(entries), answerFrom);
 };
@@ -3633,6 +3864,8 @@ const stoppedInProduction = (recorded, stepPath) => {
         // The branch of the cancelled Parallel the step lies in, and the steps inside it.
         const i = segments.findIndex((segment) => segment.kind === 'Branch' && `${segment.node}p` === e.path);
         if (i === -1 || segments.slice(i + 1, -1).some((segment) => segment.kind === 'Undo')) return false;
+        // A decision that names its cuts has stopped every branch it cut, so a step reached past them ran in production.
+        if (e.result.cut !== undefined) return false;
         return e.result.branch === null || segments[i].n !== e.result.branch;
     });
 };
@@ -3674,9 +3907,24 @@ const resolveInOrder = (entries, answerFrom) => {
  * @param {ReplayStep} step
  * @param {((step: ReplayStep) => string) | undefined} describe - `fromTrace`'s `missing`; a Resolver has none
  * @param {number} droppedEntries - How many entries the trace dropped under `maxEntries`
+ * @param {StepInFlight[] | undefined} inFlight - What a run that never ended was in the middle of
  * @returns {Error}
  */
-const missingStepError = (step, describe, droppedEntries) => {
+const missingStepError = (step, describe, droppedEntries, inFlight) => {
+    if (inFlight?.some((started) => started.path === step.path)) {
+        return recordingEndedError(
+            step,
+            `'${step.name}' at path '${step.path}' was in flight when the recorded run stopped, so it may or may not ` +
+                'have taken effect, and the trace holds no answer for it. Ask the service it calls.'
+        );
+    }
+    if (inFlight && droppedEntries === 0) {
+        return recordingEndedError(
+            step,
+            `The recorded run stopped before it started '${step.name}' at path '${step.path}', so the trace holds ` +
+                'nothing from there on.'
+        );
+    }
     const what = describe ? describe(step) : `The Resolver has no answer for '${step.name}' at path '${step.path}'`;
     const lacking = describe ? 'the trace also lacks' : 'the Resolver has no answer for either';
     const runsLive =
@@ -3697,6 +3945,19 @@ const missingStepError = (step, describe, droppedEntries) => {
     });
 };
 
+/**
+ * The error for a step or a decision past the end of a trace whose run never ended.
+ * @param {ReplayStep} step
+ * @param {string} message
+ * @returns {Error}
+ */
+const recordingEndedError = (step, message) =>
+    Object.defineProperty(
+        replayError(message, { command: step.name, index: step.index, path: step.path }),
+        recordingEnded,
+        { value: true }
+    );
+
 /** What each cause the recorder writes means, and what fixes it, for a replay error. */
 const unrecordedReasons = new Map([
     [
@@ -3706,7 +3967,13 @@ const unrecordedReasons = new Map([
             'make redact handle every value it is given, null included, and return a value for each'
         ]
     ],
-    ['copy', ['it could not be copied, as when it holds a BigInt or a getter that throws', 'keep it to plain data']]
+    [
+        'copy',
+        [
+            'it could not be copied, as when it holds NaN, Infinity, a BigInt or a getter that throws',
+            'keep it to plain data'
+        ]
+    ]
 ]);
 
 /**
@@ -3806,7 +4073,8 @@ const replayEffect = async (effect, traceOrResolver, options = {}) => {
     const traceLog = fromResolver || Array.isArray(traceOrResolver) ? undefined : traceOrResolver;
     const context = replayContext(traceLog, givenContext);
     const droppedEntries = droppedEntriesOf(traceLog, onMissing);
-    const hook = replayHook({ resolve, missing, onResolved, onMissing, droppedEntries });
+    const inFlight = traceLog?.inFlight;
+    const hook = replayHook({ resolve, missing, onResolved, onMissing, droppedEntries, inFlight });
     // Raised by `execute` at the first Ask, so a flow that reads no context replays without one.
     const noContext =
         givenContext == null && traceLog?.context === undefined
@@ -3964,11 +4232,12 @@ const droppedEntriesOf = (traceLog, onMissing) => {
  *   missing: ((step: ReplayStep) => string) | undefined,
  *   onResolved: ((step: ReplayStep, outcome: ReplayOutcome | undefined) => void) | undefined,
  *   onMissing: 'throw' | 'execute',
- *   droppedEntries: number
+ *   droppedEntries: number,
+ *   inFlight: StepInFlight[] | undefined
  * }} replay
  * @returns {ReplayHook}
  */
-const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries }) => {
+const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries, inFlight }) => {
     let index = 0;
     /** Keeps the first callback failure for the replay to reject with, and returns a stand-in nothing in the flow absorbs. */
     const stopWith = (/** @type {unknown} */ error) => {
@@ -4016,7 +4285,9 @@ const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries })
             }
         }
         if (outcome === undefined) {
-            if (onMissing !== 'execute') throw missingStepError(step, missing, droppedEntries);
+            const started = inFlight?.find((other) => other.path === path);
+            if (started && started.command !== name) throw timeParadox(step, started.command);
+            if (onMissing !== 'execute') throw missingStepError(step, missing, droppedEntries, inFlight);
             return await op();
         }
         if ('error' in outcome) throw outcome.error;
@@ -4042,7 +4313,7 @@ const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries })
         }
         if (outcome === undefined) {
             if (!live || onMissing === 'execute') return live;
-            throw undecidedError(step, missing, droppedEntries);
+            throw undecidedError(step, missing, droppedEntries, inFlight);
         }
         const decision = 'result' in outcome ? outcome.result : undefined;
         if (decision === 'started' || decision === 'refused') return decision === 'started';
@@ -4063,9 +4334,17 @@ const replayHook = ({ resolve, missing, onResolved, onMissing, droppedEntries })
  * @param {ReplayStep} step
  * @param {((step: ReplayStep) => string) | undefined} describe - `fromTrace`'s `missing`; a Resolver has none
  * @param {number} droppedEntries - How many entries the trace dropped under `maxEntries`
+ * @param {StepInFlight[] | undefined} inFlight - What a run that never ended was in the middle of
  * @returns {Error}
  */
-const undecidedError = (step, describe, droppedEntries) => {
+const undecidedError = (step, describe, droppedEntries, inFlight) => {
+    if (inFlight && droppedEntries === 0) {
+        return recordingEndedError(
+            step,
+            'The recorded run stopped before it decided whether to start the undo at path ' +
+                `'${undoOfDecision(String(step.path))}', so the trace holds nothing from there on.`
+        );
+    }
     const what = describe ? describe(step) : `The Resolver has no answer for 'Undo' at path '${step.path}'`;
     const why = !describe
         ? "Answer it with { result: 'started' } or { result: 'refused' }, or pass onMissing: 'execute' to decide it " +
@@ -4139,9 +4418,21 @@ const timeTravel = async (flowFn, traceLog, options = {}) => {
     const listed = counts.length > 1 ? `${counts.slice(0, -1).join(', ')} and ${counts.at(-1)}` : counts[0];
     log(`Replaying '${flowName || 'flow'}': ${listed}`);
     log(`Initial input: ${formatForLog(initialInput)}`);
+    const { inFlight } = traceLog;
+    const labelled = (/** @type {string} */ name, /** @type {any} */ meta) =>
+        meta === undefined ? name : `${name} ${formatForLog(meta, 0)}`;
+    if (inFlight) {
+        // The Parallel around a Command in flight has not ended either, and says nothing the Command does not.
+        const commands = inFlight.filter((started) => !isDecisionEntry(started));
+        const names = commands.map((started) => labelled(started.command, started.meta)).join(', ');
+        log(
+            'The recorded run never ended. ' +
+                (names ? `In flight when it stopped: ${names}` : 'No Command was in flight when it stopped.')
+        );
+    }
     /** @type {NarratedStep[]} */
     const narrated = [];
-    const timing = stepTimings(trace);
+    const recordedAt = recordedEntries(trace);
     let replay;
     try {
         if (buildFault) throw buildFault.error;
@@ -4150,13 +4441,19 @@ const timeTravel = async (flowFn, traceLog, options = {}) => {
             context,
             redact,
             onResolved: (step, outcome) => {
-                // A step the trace does not hold is refused or run live by `replayEffect`, not narrated here.
-                if (outcome === undefined) return;
+                if (outcome === undefined) {
+                    // Any other step the trace does not hold is refused by `replayEffect`, not narrated here.
+                    const started = inFlight?.find(({ command, path }) => path === step.path && command === step.name);
+                    if (started) narrated.push({ step, line: `${labelled(step.name, started.meta)} was in flight` });
+                    return;
+                }
                 // Written now, before the flow is handed the answer and can change it.
+                const recorded = recordedAt(step);
+                const label = labelled(step.name, recorded?.meta);
                 const line =
                     'error' in outcome
-                        ? `${step.name} threw${timing(step)} ${formatForLog(outcome.error, 0)}`
-                        : `${step.name} returned${timing(step)} ${formatForLog(outcome.result, 0)}`;
+                        ? `${label} threw${timing(recorded)} ${formatForLog(outcome.error, 0)}`
+                        : `${label} returned${timing(recorded)} ${formatForLog(outcome.result, 0)}`;
                 narrated.push({ step, line });
             }
         });
@@ -4167,8 +4464,14 @@ const timeTravel = async (flowFn, traceLog, options = {}) => {
         for (const line of narrationTree(narrated, decisionAt)) log(line);
     }
     const { result, unreached = [], changed } = replay;
-    log(`Replay finished with state: ${result.type}`);
-    log(result.type === 'Failure' ? `Error: ${formatForLog(result.error)}` : `Result: ${formatForLog(result.value)}`);
+    if (result.type === 'Failure' && hasMark(result.error, recordingEnded)) {
+        log(`The replay stopped where the recording does: ${result.error.message}`);
+    } else {
+        log(`Replay finished with state: ${result.type}`);
+        log(
+            result.type === 'Failure' ? `Error: ${formatForLog(result.error)}` : `Result: ${formatForLog(result.value)}`
+        );
+    }
     const warning = unreachedWarning(result, unreached);
     if (warning !== undefined) log(warning);
     if (changed === undefined) return { result, unreached };
@@ -4327,19 +4630,25 @@ const traceWarnings = (traceLog, trace, version, inputKept) => {
 };
 
 /**
- * Looks up how long each recorded step took, for narration: by path, or by position for a trace without paths. It is
- * printed to a tenth of a millisecond, since timer jitter swamps the microseconds the trace keeps.
+ * Looks up the entry each step was answered from, for narration: by path, or by position for a trace without paths.
  * @param {TraceEntry[]} trace
- * @returns {(step: ReplayStep) => string}
+ * @returns {(step: ReplayStep) => TraceEntry | undefined}
  */
-const stepTimings = (trace) => {
+const recordedEntries = (trace) => {
     const byPath = new Map(trace.filter(hasPath).map((e) => [e.path, e]));
-    return (step) => {
-        const recorded = byPath.get(step.path) ?? trace[step.index];
-        if (typeof recorded?.durationMs !== 'number') return '';
-        const shown = recorded.durationMs.toFixed(1);
-        return ` in ${shown === '0.0' ? '<0.1' : shown}ms`;
-    };
+    return (step) => byPath.get(step.path) ?? trace[step.index];
+};
+
+/**
+ * How long a recorded step took, for narration, to a tenth of a millisecond, since timer jitter swamps the
+ * microseconds the trace keeps.
+ * @param {TraceEntry | undefined} recorded
+ * @returns {string}
+ */
+const timing = (recorded) => {
+    if (typeof recorded?.durationMs !== 'number') return '';
+    const shown = recorded.durationMs.toFixed(1);
+    return ` in ${shown === '0.0' ? '<0.1' : shown}ms`;
 };
 
 /**
@@ -4389,6 +4698,7 @@ export {
     effectPipe,
     runEffect,
     configureEffect,
+    observer,
     recorder,
     recordEffect,
     replayEffect,

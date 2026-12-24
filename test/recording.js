@@ -1,6 +1,10 @@
 // @ts-check
 
 import { strict as assert } from 'assert';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
     Success,
     Failure,
@@ -18,7 +22,7 @@ import {
     timeTravel
 } from '../index.js';
 import { valueOf, errorOf, makeFlow, jsTypeErrors, importInProject, consumerFilesTypeErrors } from './helpers.js';
-import { enableRecording, recordingHooks } from '../flight-recorder.js';
+import { enableRecording, recordingHooks, unfinishedRuns } from '../flight-recorder.js';
 import ts from 'typescript';
 
 describe('Recording', function () {
@@ -382,7 +386,7 @@ describe('Recording', function () {
         assert.equal(result.type, 'Success', "a redaction bug is not the flow's problem");
         assert.equal(valueOf(result), 'ok');
         // Nothing is stored for the value, and the entry says why.
-        const [{ durationMs, ...entry }] = rec.entries;
+        const [{ durationMs, startedAt, ...entry }] = rec.entries;
         assert.deepEqual(entry, { command: 'cmdWork', path: '0', unrecorded: 'redact' });
     });
 
@@ -484,7 +488,7 @@ describe('Recording', function () {
         const { result, trace } = await recordEffect(signup('a@b.c'), { redact });
         assert.deepEqual(result, Success('created'));
         assert.equal(lookups, 1);
-        const [{ durationMs, ...entry }] = trace.trace;
+        const [{ durationMs, startedAt, ...entry }] = trace.trace;
         assert.deepEqual(entry, { command: 'cmdFindUser', path: '0', unrecorded: 'redact' });
 
         for (const stored of [trace, JSON.parse(JSON.stringify(trace))]) {
@@ -532,7 +536,7 @@ describe('Recording', function () {
         };
         const { result, trace } = await recordEffect(flow('a@b.c'), { redact });
         assert.deepEqual(result, Success(7));
-        const [{ durationMs, ...entry }] = trace.trace;
+        const [{ durationMs, startedAt, ...entry }] = trace.trace;
         assert.deepEqual(entry, { command: 'cmdFindUser', path: '0', unrecorded: 'redact' });
         const { result: replayed } = await replayEffect(flow('a@b.c'), trace);
         const error = /** @type {any} */ (errorOf(replayed));
@@ -560,7 +564,7 @@ describe('Recording', function () {
             return value;
         };
         const { trace } = await recordEffect(flow(), { redact });
-        const [{ durationMs, ...entry }] = trace.trace;
+        const [{ durationMs, startedAt, ...entry }] = trace.trace;
         assert.deepEqual(entry, { command: 'cmdCharge', path: '0', threw: true, unrecorded: 'redact' });
         assert.ok(!JSON.stringify(trace).includes('4111'));
         const { result } = await replayEffect(flow(), trace);
@@ -605,7 +609,7 @@ describe('Recording', function () {
         assert.equal(result.type, 'Failure', 'the run keeps its own outcome');
         assert.equal(charges, 2);
         assert.deepEqual(
-            trace.trace.map(({ durationMs, ...entry }) => entry),
+            trace.trace.map(({ durationMs, startedAt, ...entry }) => entry),
             [
                 { command: 'cmdCharge', path: '0r0/0', threw: true, unrecorded: 'copy' },
                 { command: 'cmdCharge', path: '0r1/0', threw: true, unrecorded: 'copy' }
@@ -614,7 +618,7 @@ describe('Recording', function () {
         const { result: replayed } = await replayEffect(flow(), trace, { onMissing: 'execute' });
         assert.match(
             /** @type {any} */ (errorOf(replayed)).message,
-            /no outcome for 'cmdCharge' at path '0r0\/0': it could not be copied, as when it holds a BigInt or a getter that throws/
+            /no outcome for 'cmdCharge' at path '0r0\/0': it could not be copied, as when it holds NaN, Infinity, a BigInt or a getter that throws/
         );
         assert.equal(charges, 2, 'the replay charged nothing');
 
@@ -633,8 +637,64 @@ describe('Recording', function () {
             })
         );
         assert.equal(loaded.type, 'Success');
-        const [{ durationMs, ...entry }] = loadedTrace.trace;
+        const [{ durationMs, startedAt, ...entry }] = loadedTrace.trace;
         assert.deepEqual(entry, { command: 'cmdLoad', path: '0', unrecorded: 'copy' });
+    });
+
+    it('should leave out a result holding NaN or Infinity, which JSON turns into null', async function () {
+        const loop = /** @type {any} */ ({ score: NaN });
+        loop.self = loop;
+        for (const value of [NaN, Infinity, -Infinity, { rows: [{ score: Infinity }] }, loop]) {
+            let calls = 0;
+            const flow = () =>
+                Command(
+                    function cmdScore() {
+                        calls++;
+                        return value;
+                    },
+                    (score) => Success(score > 10 ? 'big' : 'small')
+                );
+            const { trace } = await recordEffect(flow());
+            assert.equal(trace.trace[0].unrecorded, 'copy');
+            assert.ok(!('result' in trace.trace[0]));
+            const { result } = await replayEffect(flow(), JSON.parse(JSON.stringify(trace)), { onMissing: 'execute' });
+            assert.match(
+                /** @type {any} */ (errorOf(result)).message,
+                /could not be copied, as when it holds NaN, Infinity/
+            );
+            assert.equal(calls, 1, 'the replay ran nothing');
+        }
+    });
+
+    it('should record a null, and NaN or Infinity anywhere but in a result', async function () {
+        const { trace } = await recordEffect(
+            effectPipe(
+                () => Command(() => ({ note: null, rows: [null, 0] }), { name: 'cmdLoad', limit: Infinity }),
+                () =>
+                    Command(
+                        () => {
+                            throw Object.assign(new Error('timed out'), { config: { maxBodyLength: Infinity } });
+                        },
+                        { name: 'cmdSend' }
+                    )
+            )({ limit: Infinity }),
+            { context: { timeout: Infinity } }
+        );
+        const [load, send] = trace.trace;
+        assert.deepEqual(load.result, { note: null, rows: [null, 0] });
+        assert.deepEqual(load.meta, { limit: null });
+        assert.equal(/** @type {any} */ (send.error).message, 'timed out');
+        assert.deepEqual(trace.initialInput, { limit: null });
+        assert.deepEqual(trace.context, { timeout: null });
+        assert.equal(trace.unrecorded, undefined);
+    });
+
+    it('should mark a result redact turns into NaN, since a replay would get null', async function () {
+        const { trace } = await recordEffect(
+            Command(() => 5, { name: 'cmdScore' }),
+            { redact: (value, name, kind) => (kind === 'result' && name === 'cmdScore' ? NaN : value) }
+        );
+        assert.equal(trace.trace[0].unrecorded, 'redact');
     });
 
     it('should never let recording a thrown value replace it or lose its entry', async function () {
@@ -1388,7 +1448,7 @@ describe('Recorded values are snapshots', function () {
         // With no redact a value is copied once, and a caller's redact has its return copied again. Both leave the
         // form JSON stores, for a value with a loop and for one without.
         /** @type {any} */
-        const order = { id: 7, placedAt: new Date(0), seen: new Map([[1, 2]]), ratio: NaN, lines: [undefined, 1] };
+        const order = { id: 7, placedAt: new Date(0), seen: new Map([[1, 2]]), lines: [undefined, 1] };
         order.self = order;
         const flow = (/** @type {any} */ input) =>
             effectPipe(
@@ -1403,7 +1463,11 @@ describe('Recorded values are snapshots', function () {
             )(input);
         const entriesOf = async (/** @type {any} */ options) => {
             const { trace } = await recordEffect(flow({ cart: 'c1' }), options);
-            return { ...trace, trace: trace.trace.map(({ durationMs, ...entry }) => entry) };
+            return {
+                ...trace,
+                startedAt: undefined,
+                trace: trace.trace.map(({ durationMs, startedAt, ...entry }) => entry)
+            };
         };
         const plain = await entriesOf({});
         const returned = await entriesOf({ redact: (/** @type {any} */ value) => value });
@@ -1412,7 +1476,6 @@ describe('Recorded values are snapshots', function () {
             id: 7,
             placedAt: '1970-01-01T00:00:00.000Z',
             seen: {},
-            ratio: null,
             lines: [null, 1]
         });
         assert.notEqual(plain.trace[0].result, order, 'the trace holds a copy, not the value the flow got');
@@ -1792,7 +1855,7 @@ describe('pure-effect/flight-recorder', function () {
         this.timeout(20000);
         const source = [
             "import { recordingHooks, enableRecording, type RecordingOptions } from 'pure-effect/flight-recorder';",
-            "type Kind = 'result' | 'error' | 'initialInput' | 'context';",
+            "type Kind = 'result' | 'error' | 'meta' | 'initialInput' | 'context';",
             "const redact = (value: unknown, name: string, kind: Kind) => (kind === 'initialInput' ? null : value);",
             'const options: RecordingOptions = { redact };',
             'recordingHooks(options);',
@@ -2081,12 +2144,13 @@ describe('pure-effect/flight-recorder', function () {
         };
         const remove = enableRecording({
             sink: circular,
-            onSinkError: (/** @type {any} */ error, /** @type {any} */ flowName) =>
-                void reported.push([error.message, flowName])
+            onSinkError: (/** @type {any} */ error, /** @type {any} */ run) => void reported.push([error.message, run])
         });
-        const result = await runEffect(failing({ id: 1 }), undefined, { flowName: 'checkout' });
+        const result = await runEffect(failing({ id: 1 }), { requestId: 'r1' }, { flowName: 'checkout' });
         assert.equal(/** @type {any} */ (result).error.message, 'write failed', 'the run keeps its own outcome');
-        assert.deepEqual(reported, [['Converting circular structure to JSON', 'checkout']]);
+        assert.deepEqual(reported, [
+            ['Converting circular structure to JSON', { flowName: 'checkout', context: { requestId: 'r1' } }]
+        ]);
         remove();
 
         // Reporting is the caller's code too, so a reporter that throws changes nothing either.
@@ -2209,6 +2273,20 @@ describe('pure-effect/flight-recorder', function () {
         assert.deepEqual(await runEffect(read, {}, { onStep }), Success('value'));
     });
 
+    it('should count a run whose settled batch stopped as failed, though next carried on', async function () {
+        /** @type {string[]} */
+        const kinds = [];
+        enableRecording({ sink: (_trace, { kind }) => void kinds.push(kind) });
+        const refuses = Command(
+            () => 1,
+            () => Failure('down'),
+            { name: 'cmdRefuses' }
+        );
+        const batch = Parallel([refuses, Success(1)], () => Success('report'), { settled: true, stopIf: () => true });
+        assert.deepEqual(await runEffect(batch, {}, { flowName: 'sweep' }), Success('report'));
+        assert.deepEqual(kinds, ['failed']);
+    });
+
     it('should count a run whose settled batch collected a Failure as failed, and tell keep so', async function () {
         // A settled Parallel's failures reach next as outcomes, so the run succeeds and no Command threw. Its decision
         // lists the branches that failed, so the flight recorder counts the run as failed.
@@ -2273,7 +2351,10 @@ describe('pure-effect/flight-recorder', function () {
         await runEffect(effectPipe(read)({ id: 1 }), undefined, { flowName: 'piped' });
         assert.equal(warnings.length, 1);
         assert.equal(warnings[0][1], 'bare');
-        assert.match(warnings[0][0], /If the flow takes an input, build its outermost flow with effectPipe/);
+        assert.match(
+            warnings[0][0],
+            /If the flow takes an input, build its outermost flow with effectPipe or effectGen/
+        );
     });
 
     it('should warn once per flow when it keeps a trace maxEntries cut short', async function () {
@@ -2800,6 +2881,40 @@ describe('pure-effect/flight-recorder', function () {
         }
     });
 
+    it('should refuse an option it does not read or cannot use as the hooks are built', function () {
+        // A misspelt redact was ignored, so every trace stored its values unmasked and nothing said so.
+        const refused = (/** @type {any} */ options, /** @type {RegExp} */ message) => {
+            assert.throws(() => recordingHooks(options), { name: 'TypeError', message });
+            assert.throws(() => enableRecording(options), { name: 'TypeError', message });
+        };
+        refused(
+            { redcat: () => '***' },
+            /^recordingHooks has no option named 'redcat'; its options are sink, redact, maxEntries, stack, recordOutcome, version, sample, keep, journal, onSinkError, onUndoFailed and onWarning\.$/
+        );
+        refused(() => {}, /^recordingHooks' options must be an object, got a function\.$/);
+        refused([], /^recordingHooks' options must be an object, got an array\.$/);
+        for (const name of ['sink', 'redact', 'keep', 'journal', 'onSinkError', 'onUndoFailed', 'onWarning']) {
+            refused({ [name]: 'x' }, new RegExp(`^recordingHooks' ${name} must be a function, got "x"\\.$`));
+            refused({ [name]: null }, new RegExp(`^recordingHooks' ${name} must be a function, got null\\.$`));
+        }
+        for (const maxEntries of [0, 1.5, NaN, '500', null]) {
+            refused({ maxEntries }, /^recordingHooks' maxEntries must be a positive integer or Infinity, got /);
+        }
+        for (const name of ['stack', 'recordOutcome']) {
+            refused({ [name]: 'no' }, new RegExp(`^recordingHooks' ${name} must be true or false, got "no"\\.$`));
+        }
+    });
+
+    it('should take null for no options, and undefined for an option left out', function () {
+        const names = ['sink', 'redact', 'maxEntries', 'stack', 'recordOutcome', 'version', 'sample', 'keep'];
+        const unset = Object.fromEntries(
+            [...names, 'journal', 'onSinkError', 'onUndoFailed', 'onWarning'].map((name) => [name, undefined])
+        );
+        for (const options of /** @type {any[]} */ ([undefined, null, {}, unset, { maxEntries: Infinity }])) {
+            assert.doesNotThrow(() => recordingHooks(options));
+        }
+    });
+
     it('should refuse a sample it cannot use as the hooks are built, naming the key', function () {
         const refused = (/** @type {any} */ options, /** @type {RegExp} */ message) =>
             assert.throws(() => recordingHooks(options), { name: 'TypeError', message });
@@ -2963,9 +3078,9 @@ describe('pure-effect/flight-recorder', function () {
             const off = enableRecording({
                 keep: () => false,
                 onWarning: () => {},
-                onUndoFailed: (failures, flowName) => void reports.push([flowName, failures])
+                onUndoFailed: (failures, run) => void reports.push([run, failures])
             });
-            await runEffect(undoFailsThenSucceeds(), undefined, { flowName: 'attempt' });
+            await runEffect(undoFailsThenSucceeds(), { requestId: 'r1' }, { flowName: 'attempt' });
             await runEffect(
                 Command(async () => 1, { name: 'plain' }),
                 undefined,
@@ -2973,7 +3088,7 @@ describe('pure-effect/flight-recorder', function () {
             );
             off();
             assert.equal(reports.length, 1, 'a run with no failed undo reports nothing');
-            assert.equal(reports[0][0], 'attempt');
+            assert.deepEqual(reports[0][0], { flowName: 'attempt', context: { requestId: 'r1' } });
             assert.deepEqual(
                 reports[0][1].map((/** @type {any} */ f) => [f.name, f.path, f.error.message]),
                 [['ua', '0r0/0u/', 'ua']]
@@ -2990,13 +3105,13 @@ describe('pure-effect/flight-recorder', function () {
                 onUndoFailed: () => {
                     throw new Error('report broke');
                 },
-                onSinkError: (error, flowName) => void errors.push([flowName, /** @type {Error} */ (error).message]),
+                onSinkError: (error, run) => void errors.push([run, /** @type {Error} */ (error).message]),
                 sink: (t) => void written.push(t)
             });
-            const result = await runEffect(undoFailsThenSucceeds(), undefined, { flowName: 'attempt' });
+            const result = await runEffect(undoFailsThenSucceeds(), { requestId: 'r1' }, { flowName: 'attempt' });
             off();
             assert.equal(result.type, 'Success');
-            assert.deepEqual(errors, [['attempt', 'report broke']]);
+            assert.deepEqual(errors, [[{ flowName: 'attempt', context: { requestId: 'r1' } }, 'report broke']]);
             assert.equal(written.length, 1, 'the trace was still stored');
         });
 
@@ -3178,7 +3293,9 @@ describe('pure-effect/flight-recorder: undo decisions', function () {
         );
         const outcome = await runEffect(flow(null));
         assert.deepEqual(
-            written[0].trace.filter((/** @type {any} */ e) => e.command === 'Undo'),
+            written[0].trace
+                .filter((/** @type {any} */ e) => e.command === 'Undo')
+                .map((/** @type {any} */ { startedAt, ...entry }) => entry),
             [{ command: 'Undo', path: '0s0', result: 'started' }]
         );
         io = 0;
@@ -3206,5 +3323,719 @@ describe('pure-effect/flight-recorder: undo decisions', function () {
         );
         assert.deepEqual(await runEffect(flow(null)), Failure('b refused'));
         assert.deepEqual(ran, ['a', 'ua'], 'the undo started as it would with no listener');
+    });
+});
+
+describe('pure-effect/flight-recorder: journal', function () {
+    /** @import { JournalEvent, RecordingOptions } from '../flight-recorder.js' */
+    beforeEach(() => configureEffect());
+    afterEach(() => configureEffect());
+
+    const cmd = (/** @type {string} */ name, /** @type {() => any} */ fn = () => name) =>
+        Command(async () => fn(), undefined, { name });
+    const hang = () => new Promise(() => {});
+    const boom = () => {
+        throw new Error('down');
+    };
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+    const named = { flowName: 'order' };
+
+    /**
+     * Installs a flight recorder that journals to a list of lines, as an application writes them to a file.
+     * @param {RecordingOptions} [options]
+     */
+    const journalled = (options = {}) => {
+        /** @type {string[]} */
+        const lines = [];
+        enableRecording({ journal: (event) => void lines.push(JSON.stringify(event)), ...options });
+        const events = () => lines.map((line) => /** @type {JournalEvent} */ (JSON.parse(line)));
+        return { lines, events };
+    };
+    const inFlight = (/** @type {{ inFlight: { command: string, path: string }[] }} */ run) =>
+        run.inFlight.map(({ command, path }) => `${command}@${path}`);
+    const commands = (/** @type {{ trace: { trace: { command: string }[] } }} */ run) =>
+        run.trace.trace.map((entry) => entry.command);
+
+    it('should write each step before it starts and as soon as it ends', async function () {
+        /** @type {unknown[]} */
+        const reported = [];
+        const { events } = journalled({ onSinkError: (error) => void reported.push(error) });
+        /** @type {string[]} */
+        let seenByCharge = [];
+        const flow = effectPipe(
+            () => cmd('hold'),
+            () => cmd('charge', () => void (seenByCharge = events().map((e) => e.event)))
+        );
+        await runEffect(flow({ id: 1 }), {}, named);
+        assert.deepEqual(seenByCharge, ['run', 'start', 'entry', 'start'], 'hold was written before charge ran');
+        assert.deepEqual(
+            events().map((e) => e.event),
+            ['run', 'start', 'entry', 'start', 'entry', 'end']
+        );
+        assert.equal(new Set(events().map((e) => e.run)).size, 1);
+        for (const { at } of events()) assert.equal(new Date(at).toISOString(), at);
+        assert.deepEqual(unfinishedRuns(events()), []);
+        assert.deepEqual(reported, [], 'a journal that works reports nothing');
+    });
+
+    it('should write the entries the stored trace holds, through redact', async function () {
+        /** @type {any[]} */
+        const kept = [];
+        const { lines, events } = journalled({
+            keep: () => true,
+            sink: (trace) => void kept.push(trace),
+            redact: (value) => (value?.card ? { ...value, card: '***' } : value)
+        });
+        const flow = effectPipe(
+            () => cmd('hold', () => ({ card: 'card-4111' })),
+            () => cmd('charge', boom)
+        );
+        await runEffect(flow({ card: 'card-4111' }), { card: 'card-4111' }, named);
+        const entries = events().flatMap((e) => (e.event === 'entry' ? [e.entry] : []));
+        assert.equal(entries.length, 2);
+        assert.deepEqual(entries, kept[0].trace);
+        assert.ok(!lines.join().includes('card-4111'), 'nothing redact masks reaches the journal');
+    });
+
+    it('should rebuild a trace that replays up to the step in flight', async function () {
+        const { lines, events } = journalled({ version: 'v1' });
+        let io = 0;
+        const flow = effectPipe(
+            () => cmd('hold', () => (io++, 'seat')),
+            () =>
+                Retry(
+                    cmd('rates', () => (io++ === 1 ? boom() : 2)),
+                    { delay: 0 }
+                ),
+            () => cmd('charge', hang)
+        );
+        void runEffect(flow({ id: 7 }), { tenant: 't' }, named);
+        await settle();
+        const [run, ...others] = unfinishedRuns(lines);
+        assert.deepEqual(others, []);
+        assert.deepEqual(unfinishedRuns(events()), [run], 'the events read the same as their lines');
+        assert.deepEqual(commands(run), ['hold', 'rates', 'rates']);
+        assert.deepEqual(inFlight(run), ['charge@2']);
+        assert.equal(run.trace.flowName, 'order');
+        assert.equal(run.trace.version, 'v1');
+        assert.deepEqual(run.trace.initialInput, { id: 7 });
+        assert.deepEqual(run.trace.context, { tenant: 't' });
+        assert.ok(run.startedAt <= run.inFlight[0].startedAt);
+        assert.equal(new Date(run.startedAt).toISOString(), run.startedAt);
+
+        io = 0;
+        const { result, unreached } = await replayEffect(flow(run.trace.initialInput), run.trace);
+        const error = /** @type {any} */ (errorOf(result));
+        assert.equal(error.name, 'ReplayError');
+        assert.equal(error.path, '2', 'the replay stops at the step in flight');
+        assert.deepEqual(unreached, []);
+        assert.equal(io, 0);
+    });
+
+    describe('replaying a run that never ended', function () {
+        /** Runs a flow that hangs, and returns what its journal rebuilds, as storage would hand it back. */
+        const killed = async (/** @type {any} */ flow, /** @type {RecordingOptions} */ options = {}) => {
+            const { lines } = journalled({ onWarning: () => {}, ...options });
+            void runEffect(flow('o1'), {}, named);
+            await settle();
+            configureEffect();
+            return /** @type {any} */ (JSON.parse(JSON.stringify(unfinishedRuns(lines)[0])));
+        };
+        const narrated = async (/** @type {any} */ flow, /** @type {any} */ trace) => {
+            /** @type {string[]} */
+            const lines = [];
+            const replay = await timeTravel(flow, trace, { log: (line) => void lines.push(line) });
+            return { ...replay, text: lines.join('\n') };
+        };
+        const charge = Command(hang, undefined, { name: 'charge', orderId: 'o1' });
+        const order = effectPipe(
+            () => cmd('hold'),
+            () => charge,
+            () => cmd('save')
+        );
+
+        it('should say the step was in flight, not that a hook may have vetoed it', async function () {
+            const { trace, inFlight } = await killed(order);
+            assert.deepEqual(trace.inFlight, inFlight, 'the trace says so itself, so it still does once stored alone');
+            const { result, unreached } = await replayEffect(order('o1'), trace);
+            const error = /** @type {any} */ (errorOf(result));
+            assert.equal(error.name, 'ReplayError');
+            assert.deepEqual([error.command, error.path], ['charge', '1']);
+            assert.match(error.message, /'charge' at path '1' was in flight when the recorded run stopped/);
+            assert.match(error.message, /may or may not have taken effect/);
+            assert.doesNotMatch(error.message, /onBeforeCommand|onMissing/);
+            assert.deepEqual(unreached, []);
+        });
+
+        it('should narrate what was in flight, and where the recording stops', async function () {
+            const { trace } = await killed(order);
+            const { text } = await narrated(order, trace);
+            assert.match(text, /^The recorded run never ended\. In flight when it stopped: charge {"orderId":"o1"}$/m);
+            assert.match(text, /^└─ charge {"orderId":"o1"} was in flight$/m);
+            assert.match(text, /^The replay stopped where the recording does: 'charge' at path '1' was in flight/m);
+            assert.doesNotMatch(text, /finished with state|^Error:/m);
+        });
+
+        it('should name every Command in flight and not the Parallel around them', async function () {
+            const flow = effectPipe(() => Parallel([cmd('a'), cmd('b', hang), cmd('c', hang)]));
+            const { trace } = await killed(flow);
+            const { text } = await narrated(flow, trace);
+            assert.match(text, /^The recorded run never ended\. In flight when it stopped: b, c$/m);
+            assert.match(text, /branch 1: b was in flight$/m);
+        });
+
+        it('should say a step the run never reached was not started', async function () {
+            const { trace } = await killed(order);
+            // Killed between two steps: the charge had ended, and the save had not started.
+            const between = {
+                ...trace,
+                inFlight: [],
+                trace: [...trace.trace, { command: 'charge', path: '1', result: 1 }]
+            };
+            const { result, text } = await narrated(order, between);
+            assert.match(text, /^The recorded run never ended\. No Command was in flight when it stopped\.$/m);
+            const { message } = /** @type {any} */ (errorOf(result));
+            assert.match(message, /The recorded run stopped before it started 'save' at path '2'/);
+            assert.doesNotMatch(message, /onBeforeCommand|onMissing/);
+            assert.match(text, /^The replay stopped where the recording does: /m);
+        });
+
+        it('should match a step in flight by its path when several share a name', async function () {
+            const send = (/** @type {number} */ to) => Command(hang, undefined, { name: 'send', to });
+            const flow = effectPipe(() => Parallel([send(1), send(2)]));
+            const { trace } = await killed(flow);
+            const { text } = await narrated(flow, trace);
+            assert.match(text, /branch 0: send {"to":1} was in flight$/m);
+            assert.match(text, /branch 1: send {"to":2} was in flight$/m);
+
+            // The charge had not started, though a Command elsewhere, and one of its own name, had.
+            const { trace: other } = await killed(order);
+            const elsewhere = ['audit', 'charge'].map((command, i) => ({ command, path: `9p${i}/0` }));
+            const { text: before } = await narrated(order, { ...other, inFlight: elsewhere });
+            assert.match(before, /where the recording does: The recorded run stopped before it started 'charge'/);
+            assert.doesNotMatch(before, /charge was in flight/);
+        });
+
+        it('should call a flow that asks for another Command there a TimeParadox', async function () {
+            const { trace } = await killed(order);
+            const changed = effectPipe(
+                () => cmd('hold'),
+                () => cmd('pay')
+            );
+            for (const onMissing of /** @type {const} */ (['throw', 'execute'])) {
+                const { result } = await replayEffect(changed('o1'), trace, { onMissing });
+                const error = /** @type {any} */ (errorOf(result));
+                assert.deepEqual([error.name, error.expected, error.actual], ['TimeParadox', 'charge', 'pay']);
+            }
+            const { text } = await narrated(changed, trace);
+            assert.doesNotMatch(text, /was in flight/);
+            assert.match(text, /^Replay finished with state: Failure$/m, 'a changed flow is not the recording ending');
+        });
+
+        it('should still blame maxEntries for a step it left out', async function () {
+            const { trace } = await killed(order, { maxEntries: 1 });
+            const dropped = { ...trace, dropped: 1, inFlight: [] };
+            const { result } = await replayEffect(order('o1'), dropped);
+            assert.match(/** @type {any} */ (errorOf(result)).message, /dropped 1 entries under maxEntries/);
+        });
+
+        it('should say an undo it had not decided was not reached', async function () {
+            const flow = effectPipe(
+                () => Undo(cmd('hold'), () => cmd('release')),
+                () => cmd('check'),
+                () => Failure('refused')
+            );
+            const { trace } = await killed(
+                effectPipe(
+                    () => Undo(cmd('hold'), () => cmd('release')),
+                    () => cmd('check', hang)
+                )
+            );
+            const between = {
+                ...trace,
+                inFlight: [],
+                trace: [...trace.trace, { command: 'check', path: '1', result: 1 }]
+            };
+            const { result, text } = await narrated(flow, between);
+            const { message } = /** @type {any} */ (errorOf(result));
+            assert.match(
+                message,
+                /The recorded run stopped before it decided whether to start the undo at path '0u\/'/
+            );
+            const capped = await replayEffect(flow('o1'), { ...between, dropped: 1 });
+            assert.match(/** @type {any} */ (errorOf(capped.result)).message, /dropped 1 entries under maxEntries/);
+            assert.match(text, /^The replay stopped where the recording does: /m);
+        });
+
+        it('should replay a run killed while its trace was being stored to the end', async function () {
+            const { lines } = journalled({ keep: () => true, sink: () => hang() });
+            const flow = effectPipe(() => cmd('hold'));
+            void runEffect(flow('o1'), {}, named);
+            await settle();
+            configureEffect();
+            const { result, text } = await narrated(flow, unfinishedRuns(lines)[0].trace);
+            assert.deepEqual(result, Success('hold'));
+            assert.match(text, /^The recorded run never ended\. No Command was in flight when it stopped\.$/m);
+            assert.match(text, /^Replay finished with state: Success$/m);
+        });
+    });
+
+    it('should name every branch in flight, and the Parallel', async function () {
+        const { lines } = journalled();
+        const flow = effectPipe((/** @type {number[]} */ list) =>
+            Parallel(
+                list.map((i) => cmd(`send${i}`, i > 1 ? hang : undefined)),
+                (outcomes) => Success(outcomes.length),
+                { settled: true }
+            )
+        );
+        void runEffect(flow([0, 1, 2, 3]), {}, named);
+        await settle();
+        const [run] = unfinishedRuns(lines);
+        assert.deepEqual(commands(run).sort(), ['send0', 'send1']);
+        assert.deepEqual(inFlight(run), ['Parallel@0p', 'send2@0p2/0', 'send3@0p3/0']);
+    });
+
+    it('should close a Parallel that ended', async function () {
+        const { lines } = journalled();
+        const flow = effectPipe(
+            () => Parallel([cmd('a'), cmd('b')]),
+            () => cmd('charge', hang)
+        );
+        void runEffect(flow(1), {}, named);
+        await settle();
+        assert.deepEqual(inFlight(unfinishedRuns(lines)[0]), ['charge@1']);
+    });
+
+    it('should keep the decision to undo and the undos that failed', async function () {
+        const { lines } = journalled({
+            onUndoFailed: () => {},
+            redact: (v) => (v?.message ? { ...v, message: 'x' } : v)
+        });
+        const flow = effectPipe(
+            () => Undo(cmd('hold'), () => cmd('release', hang)),
+            () => Undo(cmd('charge'), () => cmd('refund', boom)),
+            () => cmd('save', boom)
+        );
+        void runEffect(flow(1), {}, named);
+        await settle();
+        const [run] = unfinishedRuns(lines);
+        assert.deepEqual(commands(run), ['hold', 'charge', 'save', 'Undo', 'refund', 'Undo']);
+        assert.deepEqual(inFlight(run), ['release@0u/0']);
+        assert.equal(run.trace.undoFailed?.length, 1);
+        assert.equal(run.trace.undoFailed?.[0].name, 'refund');
+        assert.equal(/** @type {any} */ (run.trace.undoFailed?.[0].error).message, 'x', 'through redact');
+        const { result } = await replayEffect(flow(1), run.trace);
+        assert.equal(/** @type {any} */ (errorOf(result)).path, '0u/0');
+    });
+
+    it('should count a step past maxEntries as dropped, not in flight', async function () {
+        const { lines } = journalled({ maxEntries: 1, onUndoFailed: () => {} });
+        const flow = effectPipe(
+            () => Undo(cmd('hold'), () => cmd('release', hang)),
+            () => cmd('save', boom)
+        );
+        void runEffect(flow(1), {}, named);
+        await settle();
+        const [run] = unfinishedRuns(lines);
+        assert.deepEqual(commands(run), ['hold']);
+        assert.equal(run.trace.dropped, 2, 'the save and the decision to undo');
+        assert.deepEqual(inFlight(run), ['release@0u/0']);
+    });
+
+    it('should keep concurrent runs apart, and end each whatever it ended in', async function () {
+        const { lines, events } = journalled({ onSinkError: () => {} });
+        const flow = effectPipe(
+            (/** @type {string} */ how) =>
+                cmd(`a-${how}`, how === 'throws' ? boom : how === 'hangs' ? hang : undefined),
+            (/** @type {string} */ value) => {
+                if (value === 'a-rejects') throw new TypeError('bug');
+                return Success(value);
+            }
+        );
+        void runEffect(flow('hangs'), {}, named);
+        await Promise.allSettled(['ok', 'throws', 'rejects'].map((how) => runEffect(flow(how), {}, named)));
+        assert.equal(events().filter((e) => e.event === 'end').length, 3);
+        const runs = unfinishedRuns(lines);
+        assert.deepEqual(runs.map(inFlight), [['a-hangs@0']]);
+        assert.equal(runs[0].trace.initialInput, 'hangs');
+    });
+
+    it('should end a run only once its trace has reached the sink', async function () {
+        /** @type {(value?: any) => void} */
+        let stored = () => {};
+        const { events } = journalled({
+            keep: () => true,
+            sink: () => new Promise((resolve) => void (stored = resolve))
+        });
+        const run = runEffect(effectPipe(() => cmd('a'))(1), {}, named);
+        await settle();
+        assert.equal(events().at(-1)?.event, 'entry', 'a process killed here still leaves the run in the journal');
+        stored();
+        await run;
+        assert.equal(events().at(-1)?.event, 'end');
+    });
+
+    it('should leave a run alone when the journal throws, and report it once per run', async function () {
+        /** @type {any[]} */
+        const reported = [];
+        enableRecording({
+            journal: () => {
+                throw new Error('disk full');
+            },
+            onSinkError: (error, run) => void reported.push([/** @type {Error} */ (error).message, run])
+        });
+        const flow = effectPipe(
+            () => cmd('a'),
+            () => cmd('b')
+        );
+        assert.deepEqual(await runEffect(flow(1), {}, named), Success('b'));
+        assert.deepEqual(reported, [['disk full', { flowName: 'order', context: {} }]]);
+        await runEffect(flow(1), {}, named);
+        assert.equal(reported.length, 2);
+    });
+
+    it("should report a run with no flowName as ''", async function () {
+        /** @type {any[]} */
+        const reported = [];
+        enableRecording({
+            journal: boom,
+            onWarning: () => {},
+            onSinkError: (_, run) => void reported.push(run)
+        });
+        await runEffect(effectPipe(() => cmd('a'))(1), { id: 7 });
+        assert.deepEqual(reported, [{ flowName: '', context: { id: 7 } }]);
+    });
+
+    it('should warn about a journal that returns a Promise, and report one that rejects', async function () {
+        /** @type {string[]} */
+        const warnings = [];
+        /** @type {any[]} */
+        const reported = [];
+        enableRecording({
+            journal: async () => boom(),
+            onWarning: (message) => void warnings.push(message),
+            onSinkError: (error) => void reported.push(/** @type {Error} */ (error).message)
+        });
+        assert.deepEqual(await runEffect(effectPipe(() => cmd('a'))(1), {}, named), Success('a'));
+        await settle();
+        assert.equal(warnings.length, 1);
+        assert.match(warnings[0], /journal returned a Promise.*synchronous/);
+        assert.deepEqual(reported, ['down'], 'not an unhandled rejection');
+    });
+
+    describe("a started step's meta", function () {
+        const tagged = (/** @type {any} */ meta) => Command(hang, undefined, meta);
+        const started = async (/** @type {any} */ meta, /** @type {RecordingOptions} */ options = {}) => {
+            const { lines, events } = journalled(options);
+            void runEffect(effectPipe(() => tagged(meta))(1), {}, named);
+            await settle();
+            const start = events().find((event) => event.event === 'start');
+            const [run] = unfinishedRuns(lines);
+            return { start: /** @type {any} */ (start), step: run.inFlight[0] };
+        };
+
+        it('should say what a step in flight was about, without the name the event already holds', async function () {
+            const { start, step } = await started({ name: 'charge', orderId: 'o1' });
+            assert.deepEqual([start.command, start.meta], ['charge', { orderId: 'o1' }]);
+            assert.deepEqual([step.command, step.meta], ['charge', { orderId: 'o1' }]);
+        });
+
+        it("should hand it to redact as a 'meta' named after the Command, and keep a copy", async function () {
+            const meta = { name: 'charge', orderId: 'o1', card: '4242' };
+            /** @type {any[]} */
+            const seen = [];
+            const { start } = await started(meta, {
+                redact: (value, name, kind) => {
+                    if (kind !== 'meta') return value;
+                    seen.push([name, { ...value }]);
+                    value.card = '***';
+                    return value;
+                }
+            });
+            assert.deepEqual(seen, [['charge', { orderId: 'o1', card: '4242' }]]);
+            assert.deepEqual(start.meta, { orderId: 'o1', card: '***' });
+            assert.equal(meta.card, '4242');
+        });
+
+        it('should leave it out where there is nothing to say or it cannot be recorded', async function () {
+            const throwing = (/** @type {any} */ value, /** @type {string} */ _, /** @type {string} */ kind) => {
+                if (kind === 'meta') throw new Error('redact bug');
+                return value;
+            };
+            const dropping = (/** @type {any} */ value, /** @type {string} */ _, /** @type {string} */ kind) =>
+                kind === 'meta' ? undefined : value;
+            const spreading = (/** @type {any} */ value, /** @type {string} */ _, /** @type {string} */ kind) =>
+                kind === 'meta' ? { ...value } : value;
+            for (const [meta, options] of /** @type {[any, RecordingOptions][]} */ ([
+                [undefined, {}],
+                ['a string', {}],
+                [{ name: 'charge' }, {}],
+                [{ name: 'charge' }, { redact: spreading }],
+                [{ name: 'charge', big: 1n }, {}],
+                [{ name: 'charge', orderId: 'o1' }, { redact: throwing }],
+                [{ name: 'charge', orderId: 'o1' }, { redact: dropping }]
+            ])) {
+                configureEffect();
+                /** @type {unknown[]} */
+                const reported = [];
+                const { start, step } = await started(meta, { ...options, onSinkError: (e) => void reported.push(e) });
+                assert.ok(start && !('meta' in start) && !('meta' in step));
+                assert.deepEqual(reported, []);
+            }
+        });
+    });
+
+    it('should refuse a journal that is not a function', function () {
+        assert.throws(
+            () => recordingHooks({ journal: /** @type {any} */ ('./journal.log') }),
+            /^TypeError: recordingHooks' journal must be a function, got "\.\/journal\.log"\.$/
+        );
+        assert.doesNotThrow(() => recordingHooks({ journal: undefined }));
+    });
+
+    it('should skip a line cut short and lines that are not its own', async function () {
+        const { lines } = journalled();
+        void runEffect(effectPipe(() => cmd('charge', hang))(1), {}, named);
+        await settle();
+        const cut = lines[1].slice(0, 20);
+        const other = [
+            '',
+            'null',
+            '7',
+            '"text"',
+            '{"level":"info"}',
+            '{"event":"other","run":"r1"}',
+            '{"event":"start"}'
+        ];
+        const [run, ...others] = unfinishedRuns([...other, ...lines, cut]);
+        assert.deepEqual(others, []);
+        assert.deepEqual(inFlight(run), ['charge@0']);
+        assert.throws(() => unfinishedRuns(/** @type {any} */ (lines.join('\n'))), /TypeError: .*split\('\\n'\)/);
+    });
+
+    it('should still show a run whose first line is missing, and refuse to rebuild its flow', async function () {
+        const { lines } = journalled();
+        const flow = effectPipe(
+            () => cmd('hold'),
+            () => cmd('charge', hang)
+        );
+        void runEffect(flow(1), {}, named);
+        await settle();
+        const [run] = unfinishedRuns(lines.slice(1));
+        assert.deepEqual(commands(run), ['hold']);
+        assert.deepEqual(inFlight(run), ['charge@1']);
+        await assert.rejects(timeTravel(flow, run.trace, { log: () => {} }), /holds no initialInput/);
+    });
+
+    it('should outlive a process killed in the middle of a step', function () {
+        const folder = mkdtempSync(join(tmpdir(), 'journal-'));
+        try {
+            const file = join(folder, 'runs.ndjson');
+            const program = [
+                "import { appendFileSync } from 'node:fs';",
+                "import { Command, effectPipe, runEffect } from './index.js';",
+                "import { enableRecording } from './flight-recorder.js';",
+                `const file = ${JSON.stringify(file)};`,
+                "enableRecording({ journal: (event) => appendFileSync(file, JSON.stringify(event) + '\\n') });",
+                'const cmdHold = async () => ({ seat: 4 });',
+                "const cmdCharge = () => { process.kill(process.pid, 'SIGKILL'); return new Promise(() => {}); };",
+                'const flow = effectPipe(() => Command(cmdHold), () => Command(cmdCharge));',
+                "await runEffect(flow({ id: 1 }), {}, { flowName: 'order' });"
+            ].join('\n');
+            const { signal } = spawnSync(process.execPath, ['--input-type=module', '-e', program]);
+            assert.equal(signal, 'SIGKILL');
+            const [run] = unfinishedRuns(readFileSync(file, 'utf8').split('\n'));
+            assert.deepEqual(run.trace.trace[0].result, { seat: 4 });
+            assert.deepEqual(inFlight(run), ['cmdCharge@1']);
+        } finally {
+            rmSync(folder, { recursive: true });
+        }
+    });
+});
+
+describe('what a trace says about each step', function () {
+    beforeEach(() => configureEffect());
+    afterEach(() => configureEffect());
+
+    const read = (/** @type {any} */ meta, /** @type {() => any} */ fn = () => 1) => {
+        const cmdReadCache = async () => fn();
+        return Command(cmdReadCache, undefined, meta);
+    };
+    const lookUp = effectPipe(
+        (/** @type {string} */ id) => read({ key: `user:${id}` }),
+        () => read({ name: 'readPrice', key: 'price' })
+    );
+    const isoTime = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
+
+    it('should record when the run, each step and each undo decision started', async function () {
+        const pause = (/** @type {number} */ ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const flow = effectPipe(
+            () =>
+                Undo(
+                    read({ name: 'hold' }, () => pause(20)),
+                    () => read({ name: 'release' })
+                ),
+            () => Parallel([read({ name: 'a' })]),
+            () => Failure('refused')
+        );
+        const before = Date.now();
+        const { trace } = await recordEffect(flow(null));
+        const after = Date.now();
+        const byName = Object.fromEntries(trace.trace.map((e) => [e.command, e.startedAt]));
+        assert.deepEqual(Object.keys(byName).sort(), ['Parallel', 'Undo', 'a', 'hold', 'release']);
+        for (const at of [trace.startedAt, ...Object.values(byName)]) {
+            assert.match(String(at), isoTime);
+            assert.ok(Date.parse(String(at)) >= before && Date.parse(String(at)) <= after, `${at} is inside the run`);
+        }
+        const ms = (/** @type {string} */ name) => Date.parse(String(byName[name]));
+        assert.ok(ms('hold') - Date.parse(String(trace.startedAt)) < 15, 'the start of the step, not its end');
+        assert.ok(ms('a') - ms('hold') >= 15, 'the second step started after the first ended');
+    });
+
+    it("should record a Command's meta without the name the entry already holds", async function () {
+        const { trace } = await recordEffect(lookUp('u1'));
+        assert.deepEqual(
+            trace.trace.map((e) => [e.command, e.meta]),
+            [
+                ['cmdReadCache', { key: 'user:u1' }],
+                ['readPrice', { key: 'price' }]
+            ]
+        );
+    });
+
+    it('should leave meta out where there is nothing to say', async function () {
+        const flow = effectPipe(
+            () => read(undefined),
+            () => read({ name: 'named' }),
+            () => read('a string'),
+            () => read(null),
+            () => Parallel([read({})])
+        );
+        const { result, trace } = await recordEffect(flow(null));
+        assert.equal(result.type, 'Success');
+        assert.equal(trace.trace.length, 6);
+        for (const entry of trace.trace) assert.ok(!('meta' in entry), `${entry.command} holds a meta`);
+
+        // A redact that spreads its argument would make an empty object of nothing.
+        /** @type {string[]} */
+        const kinds = [];
+        const spread = await recordEffect(flow(null), {
+            redact: (value, name, kind) => (kinds.push(kind), kind === 'meta' ? { ...value } : value)
+        });
+        assert.ok(kinds.length > 0 && !kinds.includes('meta'), 'redact is not asked about a meta that is not there');
+        for (const entry of spread.trace.trace) assert.ok(!('meta' in entry));
+    });
+
+    it('should record the meta of a Command that threw, or whose result could not be recorded', async function () {
+        const down = () => {
+            throw new Error('down');
+        };
+        const threw = await recordEffect(effectPipe(() => read({ key: 'k' }, down))(null));
+        assert.deepEqual([threw.trace.trace[0].threw, threw.trace.trace[0].meta], [true, { key: 'k' }]);
+        const uncopied = await recordEffect(effectPipe(() => read({ key: 'k' }, () => 1n))(null));
+        assert.deepEqual([uncopied.trace.trace[0].unrecorded, uncopied.trace.trace[0].meta], ['copy', { key: 'k' }]);
+    });
+
+    it("should hand meta to redact as a 'meta' named after the Command, and keep a copy", async function () {
+        const meta = { key: 'k', card: '4242' };
+        /** @type {any[]} */
+        const seen = [];
+        const { trace } = await recordEffect(effectPipe(() => read(meta))(null), {
+            redact: (value, name, kind) => {
+                if (kind !== 'meta') return value;
+                seen.push([name, { ...value }]);
+                value.card = '***';
+                return value;
+            }
+        });
+        assert.deepEqual(seen, [['cmdReadCache', { key: 'k', card: '4242' }]]);
+        assert.deepEqual(trace.trace[0].meta, { key: 'k', card: '***' });
+        assert.equal(meta.card, '4242', 'redact edits a copy');
+    });
+
+    it('should leave out a meta it cannot record, and still replay', async function () {
+        const unreadable = Object.defineProperty({}, 'key', {
+            enumerable: true,
+            get: () => {
+                throw new Error('no');
+            }
+        });
+        const throwing = (/** @type {any} */ value, /** @type {string} */ _, /** @type {string} */ kind) => {
+            if (kind === 'meta') throw new Error('redact bug');
+            return value;
+        };
+        const dropping = (/** @type {any} */ value, /** @type {string} */ _, /** @type {string} */ kind) =>
+            kind === 'meta' ? undefined : value;
+        for (const [meta, options] of /** @type {[any, any][]} */ ([
+            [{ big: 1n }, {}],
+            [{ toJSON: () => undefined }, {}],
+            [unreadable, {}],
+            [{ key: 'k' }, { redact: throwing }],
+            [{ key: 'k' }, { redact: dropping }]
+        ])) {
+            let io = 0;
+            const flow = effectPipe(() => read(meta, () => ++io));
+            const { result, trace } = await recordEffect(flow(null), options);
+            assert.deepEqual(result, Success(1));
+            assert.ok(!('meta' in trace.trace[0]) && !('unrecorded' in trace.trace[0]));
+            const replay = await replayEffect(flow(null), JSON.parse(JSON.stringify(trace)));
+            assert.deepEqual([replay.result, replay.unreached, replay.changed, io], [Success(1), [], null, 1]);
+        }
+    });
+
+    it('should ignore a changed start time and meta in a replay', async function () {
+        const { trace } = await recordEffect(lookUp('u1'));
+        for (const entry of trace.trace) Object.assign(entry, { startedAt: 'never', meta: { key: 'other' } });
+        const { result, changed } = await replayEffect(lookUp('u1'), trace);
+        assert.deepEqual([result, changed], [Success(1), null]);
+    });
+
+    it("should show each Command's recorded meta in timeTravel", async function () {
+        const { trace } = await recordEffect(lookUp('u1'));
+        /** @type {string[]} */
+        const lines = [];
+        const untimed = { ...trace, trace: trace.trace.map(({ durationMs, startedAt, ...entry }) => entry) };
+        await timeTravel(lookUp, untimed, { log: (line) => void lines.push(line) });
+        assert.ok(lines.includes('├─ cmdReadCache {"key":"user:u1"} returned 1'), lines.join('\n'));
+        assert.ok(lines.includes('└─ readPrice {"key":"price"} returned 1'), lines.join('\n'));
+    });
+
+    it('should show the meta of the step it narrates when branches finished out of order', async function () {
+        const after = (/** @type {number} */ ms) => () => new Promise((resolve) => setTimeout(() => resolve(ms), ms));
+        const both = effectPipe(() => Parallel([read({ key: 'slow' }, after(20)), read({ key: 'fast' }, after(1))]));
+        const { trace } = await recordEffect(both(null));
+        assert.deepEqual(trace.trace[0].meta, { key: 'fast' }, 'the second branch finished first');
+        /** @type {string[]} */
+        const lines = [];
+        const log = (/** @type {string} */ line) => void lines.push(line);
+        await timeTravel(both, trace, { log });
+        assert.match(lines.join('\n'), /branch 0: cmdReadCache {"key":"slow"} returned in \S+ 20\n/);
+        assert.match(lines.join('\n'), /branch 1: cmdReadCache {"key":"fast"} returned in \S+ 1\n/);
+
+        // A trace without paths is matched by position.
+        const { trace: ordered } = await recordEffect(lookUp('u1'));
+        lines.length = 0;
+        await timeTravel(lookUp, { ...ordered, trace: ordered.trace.map(({ path, ...entry }) => entry) }, { log });
+        assert.match(lines.join('\n'), /cmdReadCache {"key":"user:u1"} returned/);
+        assert.match(lines.join('\n'), /readPrice {"key":"price"} returned/);
+    });
+
+    it('should keep start times and meta in what the flight recorder stores and journals', async function () {
+        /** @type {any[]} */
+        const written = [];
+        /** @type {string[]} */
+        const lines = [];
+        enableRecording({
+            keep: () => true,
+            sink: (trace) => void written.push(trace),
+            journal: (event) => void lines.push(JSON.stringify(event))
+        });
+        await runEffect(lookUp('u1'), {}, { flowName: 'lookUp' });
+        assert.match(written[0].startedAt, isoTime);
+        assert.deepEqual(written[0].trace[0].meta, { key: 'user:u1' });
+        const [run] = unfinishedRuns(lines.filter((line) => !line.includes('"event":"end"')));
+        assert.equal(run.trace.startedAt, written[0].startedAt);
+        assert.deepEqual(run.trace.trace, written[0].trace);
     });
 });

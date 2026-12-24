@@ -12,6 +12,7 @@ import {
     effectPipe,
     runEffect,
     configureEffect,
+    observer,
     recorder,
     recordEffect,
     replayEffect
@@ -413,7 +414,8 @@ describe('What onStep is told about a step', function () {
                 attempts: [],
                 branches: [],
                 meta: undefined,
-                context: {}
+                context: {},
+                flowName: ''
             },
             'cmdPlain@0p0/0': {
                 name: 'cmdPlain',
@@ -422,7 +424,8 @@ describe('What onStep is told about a step', function () {
                 attempts: [],
                 branches: [0],
                 meta: undefined,
-                context: {}
+                context: {},
+                flowName: ''
             },
             'cmdFlaky@0p1/0r0/0': {
                 name: 'cmdFlaky',
@@ -431,7 +434,8 @@ describe('What onStep is told about a step', function () {
                 attempts: [0],
                 branches: [1],
                 meta: flakyMeta,
-                context: {}
+                context: {},
+                flowName: ''
             },
             'cmdFlaky@0p1/0r1/0': {
                 name: 'cmdFlaky',
@@ -440,7 +444,8 @@ describe('What onStep is told about a step', function () {
                 attempts: [1],
                 branches: [1],
                 meta: flakyMeta,
-                context: {}
+                context: {},
+                flowName: ''
             },
             'cmdFlaky@0p1/0r2/0': {
                 name: 'cmdFlaky',
@@ -449,7 +454,8 @@ describe('What onStep is told about a step', function () {
                 attempts: [2],
                 branches: [1],
                 meta: flakyMeta,
-                context: {}
+                context: {},
+                flowName: ''
             }
         });
     });
@@ -537,7 +543,8 @@ describe('What onStep is told about a step', function () {
             attempts: [0],
             branches: [1],
             meta: { name: 'y' },
-            context: {}
+            context: {},
+            flowName: ''
         });
     });
 
@@ -567,8 +574,35 @@ describe('What onStep is told about a step', function () {
                 attempts: [],
                 branches: [],
                 meta: { tenant: 't1' },
-                context: {}
+                context: {},
+                flowName: ''
             });
+    });
+
+    it("should hand every step, veto check and Parallel the run's flowName, and a replay's the trace's", async function () {
+        const named = (/** @type {string} */ name) => Command(() => Promise.resolve(name), { name });
+        const flow = effectPipe(
+            () => Undo(Parallel([named('hold')]), () => named('release')),
+            () => Failure('refused')
+        );
+        /** @type {string[]} */
+        const seen = [];
+        configureEffect({
+            onStep: async (op, step) => (seen.push(`step ${step.name} ${step.flowName}`), await op()),
+            onBeforeCommand: (command, step) => void seen.push(`before ${step.name} ${step.flowName}`)
+        });
+        const expected = [
+            'step Parallel book',
+            'before hold book',
+            'step hold book',
+            'before release book',
+            'step release book'
+        ];
+        const { trace } = await recordEffect(flow(1), { flowName: 'book' });
+        assert.deepEqual(seen, expected);
+        seen.length = 0;
+        await replayEffect(flow(1), trace, { hooks: true });
+        assert.deepEqual(seen, expected);
     });
 
     it("should hand every step the run's own context, in a branch, a retry and an undo", async function () {
@@ -1225,5 +1259,240 @@ describe('Where a throw comes from', function () {
             'a synchronous throw is still an I/O fault'
         );
         assert.equal(calls, 2);
+    });
+});
+
+describe('observer', function () {
+    beforeEach(() => configureEffect());
+    afterEach(() => configureEffect());
+
+    /**
+     * Charges with an undo, then saves, and lists the Commands that ran.
+     * @param {() => any} [save]
+     */
+    const checkout = (save = () => 'saved') => {
+        /** @type {string[]} */
+        const ran = [];
+        const cmd = (/** @type {string} */ name, /** @type {() => any} */ fn) =>
+            Command(async () => (ran.push(name), fn()), undefined, { name });
+        const flow = effectPipe(
+            () =>
+                Undo(
+                    cmd('charge', () => 'charged'),
+                    () => cmd('refund', () => 'refunded')
+                ),
+            () => cmd('save', save)
+        );
+        return { flow, ran };
+    };
+    const boom = () => {
+        throw new Error('disk full');
+    };
+    const down = () => {
+        throw new Error('db down');
+    };
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+    it('should tell onStepEnd of each step, with its result or error and how long it took', async function () {
+        /** @type {any[]} */
+        const heard = [];
+        configureEffect(observer({ onStepEnd: (step, end) => void heard.push([step, end]), onError: boom }));
+        const pause = () => new Promise((resolve) => setTimeout(() => resolve('a'), 15));
+        const flow = effectPipe(
+            () => Command(pause, undefined, { name: 'slow', key: 'k' }),
+            () => Parallel([Command(down, undefined, { name: 'fails' })], { settled: true })
+        );
+        await runEffect(flow(1), { requestId: 'r1' });
+        assert.deepEqual(
+            heard.map(([step, { durationMs, ...end }]) => [step.name, step.path, end]),
+            [
+                ['slow', '0', { threw: false, result: 'a' }],
+                ['fails', '1p0/0', { threw: true, error: new Error('db down') }],
+                [
+                    'Parallel',
+                    '1p',
+                    { threw: false, result: { cancelled: false, branches: 1, settled: true, failed: [0] } }
+                ]
+            ]
+        );
+        const [[slow, end]] = heard;
+        assert.deepEqual([slow.context, slow.meta.key], [{ requestId: 'r1' }, 'k']);
+        assert.ok(end.durationMs >= 10 && end.durationMs < 1000, `took ${end.durationMs}ms`);
+    });
+
+    it('should tell onStepStart of each step before it runs, though not of one a hook vetoed', async function () {
+        /** @type {string[]} */
+        const log = [];
+        configureEffect(
+            observer({
+                onStepStart: (step) => void log.push(`start ${step.name} ${step.path} ${step.context.requestId}`),
+                onStepEnd: (step) => void log.push(`end ${step.name}`),
+                onError: boom
+            }),
+            {
+                onBeforeCommand: ({ meta }) => {
+                    if (meta?.name === 'b') throw new Error('no');
+                }
+            }
+        );
+        const cmd = (/** @type {string} */ name) => Command(() => void log.push(`run ${name}`), undefined, { name });
+        const flow = Parallel([cmd('a'), cmd('b')], { limit: 1, settled: true });
+        await runEffect(flow, { requestId: 'r1' });
+        assert.deepEqual(log, ['start Parallel 0p r1', 'start a 0p0/0 r1', 'run a', 'end a', 'end Parallel']);
+    });
+
+    it('should run the step, and tell onError, when onStepStart throws or rejects', async function () {
+        for (const onStepStart of [boom, async () => boom()]) {
+            /** @type {any[]} */
+            const heard = [];
+            configureEffect();
+            configureEffect(observer({ onStepStart, onError: (error, source) => void heard.push([error, source]) }));
+            const { flow, ran } = checkout();
+            assert.deepEqual(await runEffect(flow(1), { requestId: 'r1' }), Success('saved'));
+            await settle();
+            assert.deepEqual(ran, ['charge', 'save']);
+            const source = { listener: 'onStepStart', context: { requestId: 'r1' } };
+            assert.deepEqual(heard, [
+                [new Error('disk full'), source],
+                [new Error('disk full'), source]
+            ]);
+        }
+    });
+
+    it('should tell onRunEnd how each run ended, one that rejected included', async function () {
+        /** @type {any[]} */
+        const heard = [];
+        configureEffect(observer({ onRunEnd: (run, end) => void heard.push([run, end]), onError: boom }));
+        const { flow } = checkout(down);
+        const failed = await runEffect(flow(7), { requestId: 'r1' }, { flowName: 'checkout' });
+        const bug = effectPipe(() => Command(() => 1, boom));
+        await assert.rejects(runEffect(bug(8)), /disk full/);
+        assert.deepEqual(
+            heard.map(([run, { durationMs, ...end }]) => [run, end, typeof durationMs]),
+            [
+                [
+                    { flowName: 'checkout', initialInput: 7, context: { requestId: 'r1' } },
+                    { threw: false, result: failed },
+                    'number'
+                ],
+                [
+                    { flowName: '', initialInput: 8, context: {} },
+                    { threw: true, error: new Error('disk full') },
+                    'number'
+                ]
+            ]
+        );
+    });
+
+    it('should leave a run as it would be without it when every listener throws', async function () {
+        for (const save of [undefined, down]) {
+            const bare = checkout(save);
+            const expected = await runEffect(bare.flow(1));
+            for (const listener of [boom, async () => boom()]) {
+                /** @type {any[]} */
+                const errors = [];
+                const watched = checkout(save);
+                const remove = configureEffect(
+                    observer({
+                        onStepEnd: listener,
+                        onRunEnd: listener,
+                        onUndoFailed: listener,
+                        onError: (error, { listener, context }) =>
+                            void errors.push([/** @type {Error} */ (error).message, listener, context])
+                    })
+                );
+                assert.deepEqual(await runEffect(watched.flow(1), { requestId: 'r1' }), expected);
+                await settle();
+                remove();
+                assert.deepEqual(watched.ran, bare.ran);
+                assert.deepEqual(errors, [
+                    ...watched.ran.map(() => ['disk full', 'onStepEnd', { requestId: 'r1' }]),
+                    ['disk full', 'onRunEnd', { requestId: 'r1' }]
+                ]);
+            }
+        }
+    });
+
+    it('should keep a Command from running again under Retry when its listener throws', async function () {
+        configureEffect(observer({ onStepEnd: boom, onError: () => {} }));
+        let calls = 0;
+        const flow = effectPipe(() =>
+            Retry(
+                Command(() => ++calls, undefined, { name: 'once' }),
+                { delay: 0 }
+            )
+        );
+        assert.deepEqual(await runEffect(flow(1)), Success(1));
+        assert.equal(calls, 1);
+    });
+
+    it('should wait for onUndoFailed, and report what it throws instead of rejecting the run', async function () {
+        const flow = effectPipe(
+            () =>
+                Undo(
+                    Command(() => 1, undefined, { name: 'charge' }),
+                    () => Command(down, undefined, { name: 'refund' })
+                ),
+            () => Failure('refused')
+        );
+        /** @type {any[]} */
+        const heard = [];
+        const remove = configureEffect(
+            observer({
+                onUndoFailed: async (failure, context) => {
+                    await settle();
+                    heard.push([failure.name, context]);
+                },
+                onError: boom
+            })
+        );
+        assert.deepEqual(await runEffect(flow(1), { id: 1 }), Failure('refused'));
+        assert.deepEqual(heard, [['refund', { id: 1 }]], 'an alert is sent before the run returns');
+        remove();
+
+        for (const listener of [boom, async () => boom()]) {
+            /** @type {any[]} */
+            const errors = [];
+            const off = configureEffect(
+                observer({ onUndoFailed: listener, onError: (_, source) => void errors.push(source) })
+            );
+            assert.deepEqual(await runEffect(flow(1), { id: 1 }), Failure('refused'));
+            assert.deepEqual(errors, [{ listener: 'onUndoFailed', context: { id: 1 } }]);
+            off();
+        }
+    });
+
+    it('should not wait for onStepEnd or onRunEnd', async function () {
+        const never = () => /** @type {Promise<void>} */ (new Promise(() => {}));
+        configureEffect(observer({ onStepEnd: never, onRunEnd: never, onError: boom }));
+        assert.deepEqual(await runEffect(checkout().flow(1)), Success('saved'));
+    });
+
+    it('should leave a run alone when onError throws or rejects too', async function () {
+        for (const onError of [boom, async () => boom()]) {
+            const remove = configureEffect(observer({ onStepEnd: boom, onRunEnd: boom, onError }));
+            assert.deepEqual(await runEffect(checkout().flow(1)), Success('saved'));
+            await settle();
+            remove();
+        }
+    });
+
+    it('should install only the hooks its listeners need', function () {
+        const installed = (/** @type {any} */ hooks) => Object.keys(hooks).filter((key) => hooks[key] !== undefined);
+        const onError = () => {};
+        assert.deepEqual(installed(observer({ onError })), []);
+        assert.deepEqual(installed(observer({ onStepEnd: () => {}, onError })), ['onStep']);
+        assert.deepEqual(installed(observer({ onRunEnd: () => {}, onError })), ['onRun']);
+        assert.deepEqual(installed(observer({ onUndoFailed: () => {}, onError })), ['onUndoFailed']);
+    });
+
+    it('should refuse to be built without onError, or with a listener it does not have', function () {
+        const build = /** @type {any} */ (observer);
+        for (const listeners of [undefined, null, {}, { onStepEnd: () => {} }]) {
+            assert.throws(() => build(listeners), /^TypeError: observer needs onError, /);
+        }
+        assert.throws(() => build({ onStep: () => {}, onError: () => {} }), /observer has no option named 'onStep'/);
+        assert.throws(() => build({ onStepEnd: 1, onError: () => {} }), /observer 'onStepEnd' must be a function/);
+        assert.throws(() => build({ onError: 'log' }), /observer 'onError' must be a function/);
     });
 });

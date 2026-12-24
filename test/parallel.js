@@ -2,16 +2,18 @@
 
 import { strict as assert } from 'assert';
 import {
-    Success,
-    Failure,
+    Ask,
     Command,
-    Retry,
-    Parallel,
-    effectPipe,
-    runEffect,
     configureEffect,
+    effectPipe,
+    Failure,
+    Parallel,
     recordEffect,
-    replayEffect
+    replayEffect,
+    Retry,
+    runEffect,
+    Success,
+    Undo
 } from '../index.js';
 import { consumerTypeErrors, errorOf } from './helpers.js';
 
@@ -627,7 +629,7 @@ describe('Parallel decision failed', function () {
         assert.deepEqual(decisions, [{ cancelled: false, branches: 4, settled: true, failed: [0, 2] }]);
     });
 
-    it('should leave failed out when no branch failed, and from a cancelled Parallel', async function () {
+    it('should leave failed out when no branch failed, and from a Parallel that is not settled', async function () {
         const settled = await decisionsOf(Parallel([ok('a'), ok('b')], { settled: true }));
         assert.deepEqual(settled.decisions, [{ cancelled: false, branches: 2, settled: true }]);
         const failFast = await decisionsOf(Parallel([ok('a'), fails('b')]));
@@ -635,8 +637,11 @@ describe('Parallel decision failed', function () {
         const stopped = await decisionsOf(
             Parallel([fails('a'), fails('b')], { settled: true, stopIf: (/** @type {any} */ e) => e === 'b' })
         );
-        assert.equal(stopped.decisions[0].cancelled, true);
-        assert.equal('failed' in stopped.decisions[0], false);
+        assert.deepEqual(
+            stopped.decisions,
+            [{ cancelled: true, branch: 1, branches: 2, settled: true, failed: [0, 1], asked: [0, 1], cut: [] }],
+            'and list them for a batch stopIf stopped, since next gets them'
+        );
     });
 
     it('should replay a trace whose failed no longer matches, since a replay does not check it', async function () {
@@ -692,19 +697,61 @@ describe('Parallel stopIf', function () {
         );
     const fatal = (/** @type {any} */ error) => error?.code === 'auth_expired';
 
-    it('should stop a settled batch on a failure stopIf accepts, as a batch that is not settled stops', async function () {
+    /** Each outcome's value, or its error's code, name or message, whichever says most. */
+    const brief = (/** @type {any[]} */ outcomes) =>
+        outcomes.map(({ type, value, error }) => {
+            if (type === 'Success') return value;
+            return error.code ?? (error.name === 'Error' ? error.message : (error.name ?? error));
+        });
+
+    it('should cancel the others on a failure stopIf accepts, and hand next every outcome', async function () {
         /** @type {string[]} */
         const log = [];
-        let nextCalled = false;
         const flow = Parallel(
-            [failsWith({ code: 'not_found' }), failsWith({ code: 'auth_expired' }, 5), slow('c', 200, log)],
-            () => ((nextCalled = true), Success('summary')),
-            { settled: true, stopIf: fatal }
+            [
+                Success('a'),
+                failsWith({ code: 'not_found' }),
+                failsWith({ code: 'auth_expired' }, 5),
+                slow('d', 200, log),
+                slow('e', 0, log)
+            ],
+            (outcomes) => Success(brief(outcomes)),
+            { limit: 2, settled: true, stopIf: fatal }
         );
-        const result = await runEffect(flow);
-        assert.deepEqual(result, Failure({ code: 'auth_expired' }));
-        assert.equal(nextCalled, false, 'a stopped batch skips next');
-        assert.deepEqual(log, [], 'the branch still running was cancelled');
+        assert.deepEqual(
+            await runEffect(flow),
+            Success(['a', 'not_found', 'auth_expired', 'aborted', 'ParallelCancelled']),
+            'what finished is kept, a call cut short is what it threw, and a branch never started was cancelled'
+        );
+        assert.deepEqual(log, [], 'the running branch was cancelled, and the waiting one never started');
+    });
+
+    it('should keep the value of a branch whose last Command was running when the batch stopped', async function () {
+        const ignoresSignal = Command(() => new Promise((resolve) => setTimeout(() => resolve('b'), 10)), undefined, {
+            name: 'cmdSaves'
+        });
+        const twoSteps = effectPipe(
+            () => ignoresSignal,
+            () => Command(() => 'second', undefined, { name: 'cmdSecond' })
+        );
+        const { result } = await recordEffect(
+            Parallel(
+                [failsWith({ code: 'auth_expired' }), ignoresSignal, twoSteps(null)],
+                (outcomes) => Success(brief(outcomes)),
+                { settled: true, stopIf: fatal }
+            )
+        );
+        assert.deepEqual(result, Success(['auth_expired', 'b', 'ParallelCancelled']));
+    });
+
+    it('should let next end the flow on a stopped batch, and later steps run when it does not', async function () {
+        const batch = (/** @type {(outcomes: any[]) => any} */ next) =>
+            effectPipe(
+                () => Parallel([failsWith({ code: 'auth_expired' })], next, { settled: true, stopIf: fatal }),
+                (value) => Success(`then ${value}`)
+            )(null);
+        assert.deepEqual(await runEffect(batch(([only]) => only)), Failure({ code: 'auth_expired' }));
+        assert.deepEqual(await runEffect(batch(() => Success('report'))), Success('then report'));
     });
 
     it('should collect a failure stopIf refuses, asking it with the error and the branch index', async function () {
@@ -733,9 +780,9 @@ describe('Parallel stopIf', function () {
             ],
             { settled: true, stopIf: (/** @type {any} */ error) => (asked.push(error), error.status === 401) }
         );
-        const result = await runEffect(flow);
-        assert.equal(result.type, 'Failure');
-        assert.equal(/** @type {any} */ (result).error.message, 'Unauthorized');
+        const [outcome] = /** @type {any} */ (await runEffect(flow)).value;
+        assert.equal(outcome.type, 'Failure');
+        assert.equal(outcome.error.message, 'Unauthorized');
         assert.equal(asked.length, 1);
         assert.equal(asked[0].status, 401);
     });
@@ -749,28 +796,131 @@ describe('Parallel stopIf', function () {
             settled: true,
             stopIf: (error, index) => (asked.push(index), fatal(error))
         });
-        assert.deepEqual(await runEffect(flow), Failure({ code: 'auth_expired' }));
+        assert.deepEqual(brief(/** @type {any} */ (await runEffect(flow)).value), ['auth_expired', 'aborted']);
         assert.deepEqual(asked, [0]);
     });
 
-    it('should let an enclosing Retry try a stopped batch again when the stopping failure is an I/O fault', async function () {
+    it('should not have an enclosing Retry try a stopped batch again, since the batch succeeded', async function () {
         let calls = 0;
+        const flaky = Command(function cmdFlaky() {
+            calls++;
+            throw Object.assign(new Error('Unauthorized'), { status: 401 });
+        });
         const flow = Retry(
-            Parallel(
-                [
-                    Command(function cmdFlaky() {
-                        calls++;
-                        if (calls === 1) throw Object.assign(new Error('Unauthorized'), { status: 401 });
-                        return 'ok';
-                    })
-                ],
-                { settled: true, stopIf: (/** @type {any} */ error) => error.status === 401 }
-            ),
+            Parallel([flaky], { settled: true, stopIf: (/** @type {any} */ error) => error.status === 401 }),
             { retries: 1, delay: 0 }
         );
-        const result = await runEffect(flow);
-        assert.equal(calls, 2);
-        assert.equal(result.type, 'Success');
+        assert.equal((await runEffect(flow)).type, 'Success');
+        assert.equal(calls, 1);
+    });
+
+    it('should replay a cancelled branch as cancelled where it ran no Command to show it', async function () {
+        // The trace holds no entry such a branch could be missing, so the decision says where each was cut.
+        const opened = Command(() => 'opened', undefined, { name: 'cmdOpen' });
+        const pure = {
+            ask: () => Ask(() => Success('read')),
+            retry: () => Retry(Ask(() => Success('read'))),
+            undo: () =>
+                Undo(
+                    Ask(() => Success('read')),
+                    () => Success(null)
+                ),
+            // Cancelled between its Command and the Ask after it.
+            later: () =>
+                effectPipe(
+                    () => Command(() => new Promise((r) => setTimeout(() => r('b'), 5)), undefined, { name: 'cmdB' }),
+                    () => Ask(() => Success('read'))
+                )(null),
+            // Its first attempt fails once the batch has stopped, so retryIf is never asked.
+            gaveUp: () =>
+                Retry(
+                    Command(() => new Promise((_, no) => setTimeout(() => no(new Error('late')), 5)), undefined, {
+                        name: 'cmdLate'
+                    }),
+                    { retries: 1, delay: 0, retryIf: () => false }
+                ),
+            // Its fallback runs no Command either.
+            fallback: () =>
+                Retry(
+                    Command(() => new Promise((_, no) => setTimeout(() => no(new Error('late')), 5)), undefined, {
+                        name: 'cmdLate'
+                    }),
+                    { retries: 1, delay: 0, onExhausted: () => Success('fell back') }
+                ),
+            nested: () => Parallel([Ask(() => Success('read'))], { settled: true })
+        };
+        for (const [kind, branch] of Object.entries(pure)) {
+            const flow = () =>
+                Parallel([failsWith({ code: 'auth_expired' }), branch(), opened], (o) => Success(brief(o)), {
+                    limit: ['later', 'gaveUp', 'fallback'].includes(kind) ? 2 : 1,
+                    settled: true,
+                    stopIf: fatal
+                });
+            const { result, trace } = await recordEffect(flow());
+            assert.deepEqual(result, Success(['auth_expired', 'ParallelCancelled', 'ParallelCancelled']), kind);
+            const replay = await replayEffect(flow(), JSON.parse(JSON.stringify(trace)), { context: {} });
+            assert.deepEqual(replay.result, result, kind);
+            assert.equal(replay.changed, null, kind);
+            assert.deepEqual(replay.unreached, [], kind);
+        }
+    });
+
+    it('should replay a fallback the stop kept from starting as cancelled', async function () {
+        const flow = () => {
+            let attempt = 0;
+            const late = Command(
+                () => new Promise((_, reject) => setTimeout(() => reject(new Error('late')), attempt++ ? 30 : 0)),
+                undefined,
+                { name: 'cmdLate' }
+            );
+            const branch = Retry(late, { retries: 1, delay: 0, onExhausted: () => Ask(() => Success('fell back')) });
+            return Parallel([failsWith({ code: 'auth_expired' }, 15), branch], (o) => Success(brief(o)), {
+                settled: true,
+                stopIf: fatal
+            });
+        };
+        const { result, trace } = await recordEffect(flow());
+        assert.deepEqual(result, Success(['auth_expired', 'ParallelCancelled']));
+        const decision = /** @type {any} */ (trace.trace.find((e) => e.command === 'Parallel')?.result);
+        assert.deepEqual(decision.cut, ['0p1/0rf/']);
+        assert.deepEqual((await replayEffect(flow(), trace, { context: {} })).result, result);
+    });
+
+    it('should record only its own cuts, and none for a batch an enclosing Parallel cancelled', async function () {
+        const stopped = () =>
+            Parallel([failsWith({ code: 'auth_expired' }), Ask()], { limit: 1, settled: true, stopIf: fatal });
+        const { trace } = await recordEffect(effectPipe(stopped, stopped)(null));
+        const decisions = trace.trace.filter((entry) => entry.command === 'Parallel').map((entry) => entry.result);
+        assert.deepEqual(
+            decisions.map((decision) => /** @type {any} */ (decision).cut),
+            [['0p1/0'], ['1p1/0']]
+        );
+        const inner = Parallel([failsWith('missing'), slow('b', 200, [])], { settled: true, stopIf: fatal });
+        const outer = await recordEffect(Parallel([inner, failsWith('refused', 10)]));
+        const cancelled = outer.trace.trace.find((entry) => entry.path === '0p0/0p');
+        assert.deepEqual(cancelled?.result, { cancelled: true, branch: null, branches: 2, settled: true });
+    });
+
+    it('should not replay a branch a hook vetoed as one the stop cancelled', async function () {
+        // A veto leaves no entry, and next got the veto's error, so the replay cannot know it and has to say so.
+        const vetoed = Command(() => 'a', undefined, { name: 'cmdVetoed' });
+        const flow = () =>
+            Parallel([vetoed, failsWith({ code: 'auth_expired' })], (o) => Success(brief(o)), {
+                limit: 1,
+                settled: true,
+                stopIf: fatal
+            });
+        configureEffect({
+            onBeforeCommand: (command) => {
+                if (command === vetoed) throw new Error('not allowed');
+            }
+        });
+        const { result, trace } = await recordEffect(flow());
+        configureEffect();
+        assert.deepEqual(result, Success(['not allowed', 'auth_expired']));
+        const replay = /** @type {any} */ (await replayEffect(flow(), trace));
+        assert.equal(replay.result.error?.name, 'ReplayError');
+        assert.match(replay.result.error.message, /onBeforeCommand hook vetoed/);
     });
 
     it('should reject the run when stopIf throws, cancelling the others and waiting for every branch to settle', async function () {
@@ -831,13 +981,21 @@ describe('Parallel stopIf', function () {
                 stopIf: fatal
             });
         const { result, trace } = await recordEffect(flow());
-        assert.deepEqual(result, Failure({ code: 'auth_expired' }));
+        assert.deepEqual(brief(/** @type {any} */ (result).value), ['missing', 'auth_expired', 'ParallelCancelled']);
         const decision = trace.trace.find((entry) => entry.command === 'Parallel');
-        assert.deepEqual(decision?.result, { cancelled: true, branch: 1, branches: 3, settled: true });
+        assert.deepEqual(decision?.result, {
+            cancelled: true,
+            branch: 1,
+            branches: 3,
+            settled: true,
+            failed: [0, 1, 2],
+            asked: [0, 1],
+            cut: ['0p2/0']
+        });
         const during = calls;
-        const replay = await replayEffect(flow(), trace);
+        const replay = await replayEffect(flow(), JSON.parse(JSON.stringify(trace)));
         assert.equal(calls, during, 'a replay executes no Command');
-        assert.deepEqual(replay.result, result);
+        assert.deepEqual(brief(/** @type {any} */ (replay.result).value), brief(/** @type {any} */ (result).value));
         assert.deepEqual(replay.unreached, []);
         assert.equal(replay.changed, null);
     });

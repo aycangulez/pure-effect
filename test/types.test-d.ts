@@ -741,8 +741,8 @@ if (settledBatchResult.type === 'Failure') {
     expectType<'all_failed' | Error>(settledBatchResult.error);
 }
 
-// stopIf gets any branch's error, or what a Command threw, and a failure it stops on escapes, so the branches' errors
-// come back into the Parallel's error, with or without a next
+// stopIf gets any branch's error, or what a Command threw, and a failure it stops on still reaches next as an outcome,
+// so the branches' errors stay out of the Parallel's error, with or without a next
 const stoppable = Parallel([failsA, failsB], {
     settled: true,
     stopIf: (error, index) => {
@@ -755,7 +755,7 @@ expectType<
     ParallelState<
         [number, string],
         ParallelOutcomes<[typeof failsA, typeof failsB]>,
-        'a' | 'b',
+        never,
         unknown,
         ParallelOutcomes<[typeof failsA, typeof failsB]>,
         'a' | 'b'
@@ -768,7 +768,7 @@ const stoppableNext = Parallel([failsA, failsB], () => Failure('all_failed' as c
 });
 const stoppableResult = await runEffect(stoppableNext);
 if (stoppableResult.type === 'Failure') {
-    expectType<'a' | 'b' | 'all_failed' | Error>(stoppableResult.error);
+    expectType<'all_failed' | Error>(stoppableResult.error);
 }
 // @ts-expect-error stopIf needs settled: true, since without it every failure stops the batch
 Parallel([failsA], { stopIf: () => true });
@@ -1105,6 +1105,9 @@ expectAssignable<TraceLog>(importedFixture);
 replayEffect(typedFlow(importedFixture.initialInput), importedFixture);
 // A value the recorder could not record is marked rather than stored, and declared as JSON imports widen it, as `threw` is
 expectType<string | undefined>(rec.entries[0].unrecorded);
+expectType<string | undefined>(rec.entries[0].startedAt);
+expectType<unknown>(rec.entries[0].meta);
+expectType<string | undefined>(rec.toTrace().startedAt);
 expectType<{ initialInput?: string; context?: string; outcome?: string } | undefined>(rec.toTrace().unrecorded);
 // A fixture imported as JSON widens its outcome's type to a string, and still replays
 declare const fixtureWithOutcome: { trace: []; outcome: { type: string; value: { id: number } } };
@@ -1119,7 +1122,7 @@ expectAssignable<TraceLog>(unrecordedFixture);
 const redactor: RecorderOptions['redact'] = (value, name, kind) => {
     expectType<any>(value);
     expectType<string>(name);
-    expectType<'result' | 'error' | 'initialInput' | 'context'>(kind);
+    expectType<'result' | 'error' | 'meta' | 'initialInput' | 'context'>(kind);
     return value;
 };
 // @ts-expect-error 'argument' is not a kind a trace records
@@ -1463,9 +1466,16 @@ const killSwitch: CommandInterceptor = (command, step) => {
     if (command.meta?.payment && !step.undo) throw new Error('payments are off');
 };
 const releaseStep = { name: 'cmdRelease', type: 'Command', path: '0' } as const;
-killSwitch(releaseSeatCmd, { ...releaseStep, attempts: [], branches: [], meta: undefined, context: { tenant: 't' } });
+killSwitch(releaseSeatCmd, {
+    ...releaseStep,
+    attempts: [],
+    branches: [],
+    meta: undefined,
+    context: { tenant: 't' },
+    flowName: ''
+});
 // @ts-expect-error a test that builds the step itself names it and gives its type and path, as the runtime does
-killSwitch(releaseSeatCmd, { attempts: [], branches: [], meta: undefined, context: {} });
+killSwitch(releaseSeatCmd, { attempts: [], branches: [], meta: undefined, context: {}, flowName: '' });
 // @ts-expect-error code that calls a hook itself passes step on, or a veto would stop every undo
 killSwitch(releaseSeatCmd);
 
@@ -1508,7 +1518,13 @@ expectType<string[]>(answers({ a: { result: 1 } }).names());
 
 // The flight recorder hands its sink why it kept each trace, and a sink written for one argument still fits.
 import { enableRecording } from '../flight-recorder.js';
-import type { KeptRun, RecordedRun, RecordingOptions } from '../flight-recorder.js';
+import type {
+    KeptRun,
+    RecordedRun,
+    RecordingOptions,
+    ReportedRun,
+    UndoFailure as RecordedFailure
+} from '../flight-recorder.js';
 enableRecording({
     sink: (trace, kept) => {
         expectType<KeptRun>(kept);
@@ -1531,8 +1547,69 @@ enableRecording({
 });
 // @ts-expect-error keep takes the outcome and the run, so a third parameter has nothing to receive
 enableRecording({ keep: (result, entries, flowName: string) => true });
+// a report says which run it is about, by name and context
+enableRecording({
+    onUndoFailed: (failures, run) => {
+        expectType<RecordedFailure[]>(failures);
+        expectType<ReportedRun>(run);
+        expectType<string>(run.flowName);
+        expectType<any>(run.context);
+    },
+    onSinkError: (error, run) => expectType<ReportedRun>(run)
+});
+// @ts-expect-error a report's second argument is the run, no longer its name
+enableRecording({ onUndoFailed: (failures, flowName: string) => {} });
+// @ts-expect-error a report's second argument is the run, no longer its name
+enableRecording({ onSinkError: (error, flowName: string) => {} });
 // a settled Parallel's decision lists the branches that collected a Failure
 const settledDecision: ParallelDecision = { cancelled: false, branches: 3, settled: true, failed: [0, 2] };
 expectType<readonly number[] | undefined>(settledDecision.cancelled === false ? settledDecision.failed : undefined);
 // @ts-expect-error: a baseline is minutes, Infinity or false, never true
 enableRecording({ sample: { baseline: true } });
+// journal gets one event at a time, told apart by `event`, and unfinishedRuns takes its lines or the events
+import { unfinishedRuns } from '../flight-recorder.js';
+import type { JournalEvent, UnfinishedRun } from '../flight-recorder.js';
+enableRecording({
+    journal: (event) => {
+        expectType<JournalEvent>(event);
+        expectType<string>(event.run);
+        if (event.event === 'entry') expectType<TraceEntry>(event.entry);
+        if (event.event === 'start') expectType<string>(event.command);
+        if (event.event === 'start') expectType<unknown>(event.meta);
+    }
+});
+enableRecording({ journal: undefined });
+expectType<UnfinishedRun[]>(unfinishedRuns(['{}']));
+expectType<TraceLog>(unfinishedRuns([] as JournalEvent[])[0].trace);
+expectType<unknown>(unfinishedRuns([])[0].inFlight[0].meta);
+// @ts-expect-error a journal is a function, not a file's path
+enableRecording({ journal: './journal.log' });
+
+// observer's listeners are typed from what they watch, and `threw` tells a result from an error
+import { observer } from '../index.js';
+import type { WatchedEnd } from '../index.js';
+expectType<EffectConfiguration>(
+    observer({
+        onStepStart: async (step) => {
+            expectType<StepInfo>(step);
+            expectType<string>(step.flowName);
+        },
+        onStepEnd: (step, { threw, result, error, durationMs }) => {
+            expectType<StepInfo>(step);
+            expectType<number>(durationMs);
+            expectType<unknown>(threw ? error : result);
+        },
+        onRunEnd: async (run, end) => {
+            expectType<RunInfo>(run);
+            if (!end.threw) expectType<SuccessState<unknown> | FailureState<unknown>>(end.result);
+        },
+        onUndoFailed: undefined,
+        onError: (error, source) => {
+            expectType<unknown>(error);
+            expectType<'onStepStart' | 'onStepEnd' | 'onRunEnd' | 'onUndoFailed'>(source.listener);
+        }
+    })
+);
+expectAssignable<WatchedEnd>({ threw: false, result: 1, durationMs: 2 });
+// @ts-expect-error onError is required, since nothing else says a listener threw
+observer({ onStepEnd: () => {} });

@@ -8,6 +8,8 @@ import {
     Retry,
     Parallel,
     Undo,
+    Final,
+    Ask,
     effectPipe,
     effectGen,
     step,
@@ -15,7 +17,7 @@ import {
     recordEffect,
     replayEffect
 } from '../index.js';
-import { answers, assertCommand, assertReproduced, assertStep } from '../testing.js';
+import { answers, assertCommand, assertReproduced, assertStep, everyRun } from '../testing.js';
 import { registerUserFlow, valueOf, errorOf } from './helpers.js';
 
 /** @import { User } from "./helpers.js" */
@@ -499,6 +501,311 @@ describe('pure-effect/testing', function () {
                 name: 'TypeError',
                 message: /^assertReproduced takes what replayEffect returns for a trace, got \{"result"/
             });
+        });
+    });
+
+    describe('everyRun', function () {
+        /** A Command that never runs, which hands on what the trip needs whatever its answer was. */
+        const call = (/** @type {string} */ name) => Command(unreachable(name), () => Success('trip'), { name });
+        const refund = () => call('cmdRefund');
+        const hold = () => Undo(call('cmdHold'), () => call('cmdRelease'));
+        const charge = () => Undo(call('cmdCharge'), refund);
+        const save = () => call('cmdSave');
+        const send = () => call('cmdSend');
+
+        const done = { result: {} };
+        const timedOut = { error: new Error('timeout') };
+        const declined = { error: Object.assign(new Error('declined'), { code: 'card_declined' }) };
+        const outcomes = {
+            cmdHold: [done, timedOut],
+            cmdCharge: [done, timedOut, declined],
+            cmdSave: [done, timedOut],
+            cmdRefund: [done, timedOut],
+            cmdRelease: [done, timedOut]
+        };
+
+        /** A failed run refunds a charge that may have been made, unless it was saved, which nothing may undo. */
+        const refunds = (/** @type {import('../testing.js').EveryRun<any, any>} */ { result, asked }) => {
+            const saved = asked.some(({ name, outcome }) => name === 'cmdSave' && 'result' in outcome);
+            const charged = asked.some(({ name, outcome }) => name === 'cmdCharge' && outcome !== declined);
+            const refunded = asked.some(({ name }) => name === 'cmdRefund');
+            if (saved) assert.ok(!refunded, 'refunded a saved trip');
+            else if (result.type === 'Failure' && charged) assert.ok(refunded, 'charged, not refunded');
+        };
+
+        it('should check every combination of the outcomes, undo steps included, once each', async function () {
+            /** @type {string[]} */
+            const seen = [];
+            const { runs } = await everyRun(effectPipe(charge, save)('trip'), {
+                outcomes: { cmdCharge: [done, timedOut], cmdSave: [done, timedOut], cmdRefund: [done, timedOut] },
+                check: ({ result, asked }) => {
+                    const steps = asked.map(({ name, outcome }) => name + ('error' in outcome ? '!' : ''));
+                    seen.push(`${steps.join(' ')} ${result.type}`);
+                }
+            });
+            // Fewest departures from the first outcome listed come first.
+            assert.deepEqual(seen, [
+                'cmdCharge cmdSave Success',
+                'cmdCharge! cmdRefund Failure',
+                'cmdCharge cmdSave! cmdRefund Failure',
+                'cmdCharge! cmdRefund! Failure',
+                'cmdCharge cmdSave! cmdRefund! Failure'
+            ]);
+            assert.equal(runs, 5);
+        });
+
+        it('should pass a flow that keeps its rule, a Final unit and its later step included', async function () {
+            const trip = effectPipe(hold, charge, save);
+            assert.deepEqual(await everyRun(trip('trip'), { outcomes, check: refunds }), { runs: 15 });
+            const final = effectPipe(() => Final(trip('trip')), send)('trip');
+            const withSend = { ...outcomes, cmdSend: [done, timedOut] };
+            assert.deepEqual(await everyRun(final, { outcomes: withSend, check: refunds }), { runs: 16 });
+        });
+
+        it('should name the run that broke the rule, with the error the check threw', async function () {
+            const noUndo = effectPipe(() => call('cmdCharge'), save)('trip');
+            const { cmdCharge, cmdSave } = outcomes;
+            await assert.rejects(everyRun(noUndo, { outcomes: { cmdCharge, cmdSave }, check: refunds }), (error) => {
+                const { name, message, cause, actual, expected } = /** @type {any} */ (error);
+                assert.equal(name, 'AssertionError');
+                assert.equal(
+                    message,
+                    'charged, not refunded\nIn run 2: cmdCharge threw Error: timeout. It ended in Failure(Error: timeout).'
+                );
+                assert.equal(cause.message, 'charged, not refunded');
+                assert.deepEqual([actual, expected], [false, true]);
+                return true;
+            });
+        });
+
+        it('should catch an undo skipped, a missing Final, and a refund skipped on the last error alone', async function () {
+            const skips = () =>
+                Undo(call('cmdCharge'), (value) => (value === undefined ? Success('trip') : call('cmdRefund')));
+            const { cmdCharge, cmdSave, cmdRefund } = outcomes;
+            const listed = { cmdCharge, cmdSave, cmdRefund };
+            const skipped = everyRun(effectPipe(skips, save)('trip'), { outcomes: listed, check: refunds });
+            await assert.rejects(skipped, /^AssertionError: charged, not refunded/);
+
+            const sent = everyRun(effectPipe(charge, save, send)('trip'), {
+                outcomes: { ...listed, cmdSend: [done, timedOut] },
+                check: refunds
+            });
+            await assert.rejects(sent, /^AssertionError: refunded a saved trip/);
+
+            const lastOnly = () =>
+                Undo(
+                    Retry(call('cmdCharge'), {
+                        retries: 1,
+                        retryIf: (/** @type {any} */ error) => error.code !== 'card_declined'
+                    }),
+                    (_, failure) =>
+                        /** @type {any} */ (failure)?.error.lastError?.code === 'card_declined'
+                            ? Success('trip')
+                            : refund()
+                );
+            const declinedLater = everyRun(effectPipe(lastOnly, save)('trip'), { outcomes: listed, check: refunds });
+            await assert.rejects(declinedLater, /: cmdCharge threw Error: timeout > cmdCharge threw Error: declined\./);
+        });
+
+        it('should say which result a Command returned where it lists several', async function () {
+            const flow = Command(
+                unreachable('cmdReserve'),
+                (/** @type {any} */ r) => (r.ok ? Success(r) : Failure('out')),
+                {
+                    name: 'cmdReserve'
+                }
+            );
+            const long = { result: { ok: false, note: 'x'.repeat(200) } };
+            const run = (/** @type {any} */ refused) =>
+                everyRun(flow, {
+                    outcomes: { cmdReserve: [{ result: { ok: true } }, refused] },
+                    check: ({ result }) => assert.equal(result.type, 'Success')
+                });
+            await assert.rejects(
+                run({ result: { ok: false } }),
+                /In run 2: cmdReserve returned \{"ok":false\}\. It ended/
+            );
+            await assert.rejects(
+                run(long),
+                /In run 2: cmdReserve returned \{"ok":false,"note":"x{40,60}\.\.\.\. It ended/
+            );
+        });
+
+        it('should fail a run that rejects, naming what it asked', async function () {
+            const readsValue = () =>
+                Undo(call('cmdCharge'), (/** @type {any} */ value) => (value.length ? refund() : refund()));
+            const { cmdCharge, cmdRefund, cmdSave } = outcomes;
+            const rejected = everyRun(effectPipe(readsValue, save)('trip'), {
+                outcomes: { cmdCharge, cmdRefund, cmdSave },
+                check: () => {}
+            });
+            await assert.rejects(rejected, (error) => {
+                const { name, message, cause } = /** @type {any} */ (error);
+                assert.equal(name, 'AssertionError');
+                assert.match(message, /^A run rejected: TypeError: .*\nIn run 2: cmdCharge threw/);
+                assert.ok(cause instanceof TypeError);
+                return true;
+            });
+        });
+
+        it('should fail a run that needs an answer or a context it was not given', async function () {
+            const check = () => assert.fail('a stopped run reached the check');
+            const unlisted = everyRun(save(), { outcomes: {}, check });
+            await assert.rejects(unlisted, /^AssertionError: A run stopped: ReplayError: .*cmdSave/);
+            const reads = Ask((/** @type {{ tenant: string }} */ { tenant }) => Success(tenant));
+            await assert.rejects(
+                everyRun(reads, /** @type {any} */ ({ outcomes: {}, check })),
+                /A run stopped: ReplayError: .*context/
+            );
+            const given = { outcomes: {}, context: { tenant: 'nyc' }, check: () => {} };
+            assert.deepEqual(await everyRun(reads, given), { runs: 1 });
+        });
+
+        it('should fail when no run asked for a Command the table names', async function () {
+            const table = { cmdSave: [done], cmdSvae: [done, timedOut], toString: [done] };
+            await assert.rejects(everyRun(save(), { outcomes: table, check: () => {} }), {
+                name: 'AssertionError',
+                message: 'everyRun: no run asked for cmdSvae, toString. Fix the name, or take it out of outcomes.'
+            });
+        });
+
+        it('should fail, not pass a part, when there are more than maxRuns runs', async function () {
+            const flow = effectPipe(charge, save)('trip');
+            const listed = { cmdCharge: [done, timedOut], cmdSave: [done, timedOut], cmdRefund: [done, timedOut] };
+            const check = () => {};
+            assert.deepEqual(await everyRun(flow, { outcomes: listed, check, maxRuns: 5 }), { runs: 5 });
+            await assert.rejects(everyRun(flow, { outcomes: listed, check, maxRuns: 4 }), {
+                name: 'AssertionError',
+                message: /^everyRun: the flow has more than 4 runs\. List fewer outcomes, test a smaller part/
+            });
+        });
+
+        it('should stop at maxRuns a loop its first outcome never ends', async function () {
+            const poll = effectGen(function* () {
+                while (!(yield* step(Command(() => false, { name: 'cmdPoll' }))));
+                return Success('ready');
+            });
+            const polling = { cmdPoll: [{ result: false }, { result: true }] };
+            await assert.rejects(everyRun(poll(null), { outcomes: polling, check: () => {} }), /more than 10000 runs/);
+        });
+
+        it('should refuse a flow that asks for something else in a later run', async function () {
+            let calls = 0;
+            const flow = effectPipe(
+                () => call('cmdHold'),
+                () => call(calls++ === 0 ? 'cmdSave' : 'cmdSend')
+            )('trip');
+            const both = { cmdHold: [done], cmdSave: [done, timedOut], cmdSend: [done, timedOut] };
+            await assert.rejects(everyRun(flow, { outcomes: both, check: () => {} }), {
+                name: 'AssertionError',
+                message:
+                    /^everyRun: given the same answers, the flow asked for cmdSave at path '1' in one run and cmdSend at path '1' in another/
+            });
+        });
+
+        it('should refuse a flow that asks for the same Command elsewhere in a later run', async function () {
+            let calls = 0;
+            const flow = effectPipe(
+                () => call('cmdHold'),
+                () => (calls++ === 0 ? save() : Retry(save(), { retries: 1 }))
+            )('trip');
+            const both = { cmdHold: [done], cmdSave: [done, timedOut] };
+            await assert.rejects(
+                everyRun(flow, { outcomes: both, check: () => {} }),
+                /asked for cmdSave at path '1' in one run and cmdSave at path '1r0\/0' in another/
+            );
+        });
+
+        it('should describe a run by names alone where a Command had one outcome, whatever the check threw', async function () {
+            const once = { outcomes: { cmdSave: [done] }, maxRuns: 1 };
+            await assert.rejects(everyRun(save(), { ...once, check: () => Promise.reject(undefined) }), {
+                name: 'AssertionError',
+                message: 'undefined\nIn run 1: cmdSave. It ended in Success.'
+            });
+            await assert.rejects(everyRun(Success(1), { outcomes: {}, check: () => assert.fail('no') }), {
+                message: 'no\nIn run 1: no Command was asked for. It ended in Success.'
+            });
+        });
+
+        it('should run Parallel branches, starting undos as a live run would', async function () {
+            const unit = (/** @type {string} */ name) => () => Undo(call(name), () => call(`${name}Undo`));
+            const flow = Parallel([unit('cmdA')(), unit('cmdB')()]);
+            const listed = {
+                cmdA: [done, timedOut],
+                cmdB: [done, timedOut],
+                cmdAUndo: [done],
+                cmdBUndo: [done]
+            };
+            const { runs } = await everyRun(flow, {
+                outcomes: listed,
+                check: ({ result, asked }) => {
+                    if (result.type === 'Success') return;
+                    const names = asked.map(({ name }) => name);
+                    for (const name of ['cmdA', 'cmdB']) {
+                        assert.equal(names.includes(`${name}Undo`), names.includes(name), name);
+                    }
+                }
+            });
+            assert.equal(runs, 4);
+        });
+
+        it('should hand check a copy, so one that changes what it got leaves the later runs whole', async function () {
+            const listed = { cmdCharge: [done, timedOut], cmdSave: [done, timedOut], cmdRefund: [done, timedOut] };
+            const check = (/** @type {import('../testing.js').EveryRun<any, any>} */ { asked }) => {
+                for (const step of asked) step.name = 'changed';
+                asked.reverse();
+            };
+            const flow = effectPipe(charge, save)('trip');
+            assert.deepEqual(await everyRun(flow, { outcomes: listed, check }), { runs: 5 });
+        });
+
+        it('should wait for an async check, and refuse one that returns true or false', async function () {
+            const listed = { outcomes: { cmdSave: [done] } };
+            const late = everyRun(save(), { ...listed, check: async () => assert.fail('late') });
+            await assert.rejects(late, /^AssertionError: late/);
+            for (const answer of [true, false]) {
+                await assert.rejects(everyRun(save(), { ...listed, check: /** @type {any} */ (() => answer) }), {
+                    name: 'TypeError',
+                    message: `everyRun: check returned ${answer}, which is ignored. Have it throw when the rule is broken, as assert.ok(...) does.`
+                });
+            }
+        });
+
+        it('should refuse malformed options before any run', async function () {
+            const check = () => assert.fail('ran');
+            const good = { outcomes: { cmdSave: [done] }, check };
+            /** @type {[any, RegExp][]} */
+            const bad = [
+                [undefined, /everyRun takes a flow and its options, .*got undefined/],
+                [null, /got null/],
+                [{ check }, /outcomes must be an object keyed by Command name, got undefined/],
+                [{ ...good, outcomes: [] }, /outcomes must be an object/],
+                [{ ...good, outcomes: null }, /outcomes must be an object/],
+                [{ ...good, outcomes: { cmdSave: done } }, /'cmdSave' must be a non-empty list of/],
+                [{ ...good, outcomes: { cmdSave: [] } }, /'cmdSave' must be a non-empty list of/],
+                [{ ...good, outcomes: { cmdSave: [done, 1] } }, /'cmdSave' must be a non-empty list of/],
+                [{ outcomes: {} }, /check must be a function, got undefined/],
+                [{ ...good, maxRuns: 0 }, /maxRuns must be a whole number of at least 1, got 0/],
+                [{ ...good, maxRuns: 1.5 }, /maxRuns must be a whole number of at least 1, got 1\.5/],
+                [{ ...good, maxRun: 5 }, /does not take 'maxRun'/]
+            ];
+            for (const [options, message] of bad) {
+                await assert.rejects(everyRun(save(), options), { name: 'TypeError', message });
+            }
+        });
+
+        it('should check a retried generator flow in every run', async function () {
+            const flow = effectGen(function* () {
+                yield* step(Retry(call('cmdHold'), { retries: 1, delay: 1000 }));
+                yield* step(save());
+                return Success('ok');
+            });
+            const { runs } = await everyRun(flow('trip'), {
+                outcomes: { cmdHold: [done, timedOut], cmdSave: [done, timedOut] },
+                check: () => {}
+            });
+            // Hold at once or on the retry, each with two saves, or never.
+            assert.equal(runs, 5);
         });
     });
 });

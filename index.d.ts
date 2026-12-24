@@ -95,7 +95,7 @@ export type ParallelOptions = {
     limit?: number | undefined;
     /** Hand every branch's outcome to `next` instead of failing on the first one. */
     settled?: boolean | undefined;
-    /** Beside `settled: true`, whether a branch's failure stops the batch anyway, as a `Parallel` that is not settled stops. */
+    /** Beside `settled: true`, whether a branch's failure cancels the rest. `next` gets them as `ParallelCancelled` Failures. */
     stopIf?: ((error: any, index: number) => boolean) | undefined;
 };
 
@@ -293,11 +293,11 @@ export declare function Final<N extends AnyEffect>(
     effect: N
 ): UndoState<EffectValue<N>, EffectError<N>, EffectContext<N> & EffectContext<SuccessState<null>>, SuccessState<null>>;
 
-/** A settled `Parallel`'s options with a `stopIf`, which gets a branch's error or what its Command threw. */
-type StopOptions<B extends readonly unknown[]> = {
+/** A settled `Parallel`'s options, whose `stopIf` gets a branch's error or what its Command threw. */
+type SettledOptions<B extends readonly unknown[]> = {
     limit?: number | undefined;
     settled: true;
-    stopIf: (error: EffectError<B[number]> | Error, index: number) => boolean;
+    stopIf?: ((error: EffectError<B[number]> | Error, index: number) => boolean) | undefined;
 };
 
 // `settled?: false | undefined` keeps a `settled` typed boolean from matching; `| []` infers tuples on TypeScript 5.1.
@@ -305,36 +305,11 @@ type StopOptions<B extends readonly unknown[]> = {
 /**
  * Runs the branches at the same time and hands `next` their values in order. The first to fail cancels the rest, unless
  * `settled`, which hands `next` every outcome. Write `settled` as `true` or `false`; to choose at runtime, branch.
- * Beside `settled: true`, `stopIf` names the failures that still stop the batch.
+ * Beside `settled: true`, `stopIf` names the failures that cancel the rest; `next` still gets every outcome.
  */
 export declare function Parallel<B extends readonly unknown[] | []>(
     effects: ParallelBranches<B>,
-    options: StopOptions<B>
-): ParallelState<
-    ParallelValues<B>,
-    ParallelOutcomes<B>,
-    EffectError<B[number]>,
-    ParallelContext<B>,
-    ParallelOutcomes<B>,
-    EffectError<B[number]>
->;
-
-export declare function Parallel<B extends readonly unknown[] | [], N extends AnyEffect = Effect<any, never, unknown>>(
-    effects: ParallelBranches<B>,
-    next: (outcomes: ParallelOutcomes<B>) => N,
-    options: StopOptions<B>
-): ParallelState<
-    ParallelValues<B>,
-    EffectValue<N>,
-    EffectError<B[number]> | EffectError<N>,
-    ParallelContext<B> & EffectContext<N>,
-    ParallelOutcomes<B>,
-    EffectError<B[number]>
->;
-
-export declare function Parallel<B extends readonly unknown[] | []>(
-    effects: ParallelBranches<B>,
-    options: ParallelOptions & { settled: true; stopIf?: undefined }
+    options: SettledOptions<B>
 ): ParallelState<
     ParallelValues<B>,
     ParallelOutcomes<B>,
@@ -347,7 +322,7 @@ export declare function Parallel<B extends readonly unknown[] | []>(
 export declare function Parallel<B extends readonly unknown[] | [], N extends AnyEffect = Effect<any, never, unknown>>(
     effects: ParallelBranches<B>,
     next: (outcomes: ParallelOutcomes<B>) => N,
-    options: ParallelOptions & { settled: true; stopIf?: undefined }
+    options: SettledOptions<B>
 ): ParallelState<
     ParallelValues<B>,
     EffectValue<N>,
@@ -1418,6 +1393,8 @@ export type StepInfo = {
     meta: CommandMeta | undefined;
     /** The run's context, as `Ask` reads it and `{}` for a run given none, so a hook can tell which request a step is in. */
     context: any;
+    /** The run's `flowName`, or `''` when it has none. */
+    flowName: string;
     /** `true` for a step run as part of an undo, and absent for every other step. */
     undo?: true | undefined;
 };
@@ -1440,6 +1417,8 @@ export type ParallelDecision =
           settled?: boolean | undefined;
           /** The branches of a settled `Parallel` that collected a `Failure`, in array order; absent when none did. */
           failed?: readonly number[] | undefined;
+          /** The branches `stopIf` was asked about, in the order it was; a replay asks in that order too. */
+          asked?: readonly number[] | undefined;
       }
     | {
           cancelled: true;
@@ -1447,6 +1426,12 @@ export type ParallelDecision =
           branches?: number | undefined;
           settled?: boolean | undefined;
           threw?: true | undefined;
+          /** The branches of a batch `stopIf` stopped that ended in a `Failure`, cancelled ones included. */
+          failed?: readonly number[] | undefined;
+          /** The branches `stopIf` was asked about, in the order it was; a replay asks in that order too. */
+          asked?: readonly number[] | undefined;
+          /** The path of each step that stop kept from starting, which a replay stops at too. */
+          cut?: readonly string[] | undefined;
       };
 
 /** What an `onRun` hook is told about its run. */
@@ -1501,6 +1486,33 @@ export interface EffectConfiguration {
 
 /** Adds a layer of hooks and returns a function that removes it. With no arguments, removes every layer. */
 export declare function configureEffect(...configs: (EffectConfiguration | undefined)[]): () => void;
+
+/** How a step or a run ended: its `result`, or, when `threw` is `true`, its `error`; and how long it took. */
+export type WatchedEnd<R = unknown> =
+    | { threw: false; result: R; error?: undefined; durationMs: number }
+    | { threw: true; error: unknown; result?: undefined; durationMs: number };
+
+export interface ObserverListeners {
+    /** Told of each Command and each `Parallel` just before it runs. Not awaited. */
+    onStepStart?: ((step: StepInfo) => unknown) | undefined;
+    /** Told of each Command and each `Parallel` as it ends. Not awaited. */
+    onStepEnd?: ((step: StepInfo, end: WatchedEnd) => unknown) | undefined;
+    /** Told of each run as it ends. `threw` means it rejected; a `Failure` is a `result`. Not awaited. */
+    onRunEnd?: ((run: RunInfo, end: WatchedEnd<SuccessState<unknown> | FailureState<unknown>>) => unknown) | undefined;
+    /** Told of each undo that ended in a Failure, and awaited, so an alert is sent before the run returns. */
+    onUndoFailed?: ((failure: UndoFailure, context: any) => unknown) | undefined;
+    /** Told what another listener threw or rejected with, which one, and the run's context. */
+    onError: (
+        error: unknown,
+        source: { listener: 'onStepStart' | 'onStepEnd' | 'onRunEnd' | 'onUndoFailed'; context: any }
+    ) => unknown;
+}
+
+/**
+ * Builds hooks for logging, metrics and alerts, to pass to `configureEffect`. They cannot change a run: what a listener
+ * throws goes to `onError`, where a throw from an `onStep` hook would reject the run and leave its undos unrun.
+ */
+export declare function observer(listeners: ObserverListeners): EffectConfiguration;
 
 /**
  * Hooks for one `runEffect` call, inside the installed ones; `inherit: false` leaves those out. `flowName` names the run
@@ -1558,6 +1570,10 @@ export type TraceEntry = {
     command: string;
     /** The step's position in the flow, which a replay matches on. */
     path?: string;
+    /** When the step started, as an ISO time. A replay ignores it. */
+    startedAt?: string;
+    /** The Command's `meta` without its `name`, after `redact`. A replay ignores it, and `timeTravel` prints it. */
+    meta?: unknown;
     result?: unknown;
     /** Marks a step that threw; `false` is the same as leaving it out. */
     threw?: boolean;
@@ -1572,6 +1588,8 @@ export type TraceEntry = {
 export type TraceLog<I = unknown, C = unknown> = {
     flowName?: string;
     version?: string;
+    /** When the run started, as an ISO time. */
+    startedAt?: string;
     initialInput?: I;
     context?: C;
     /** How the run ended, unless it was recorded with `recordOutcome: false`. */
@@ -1580,6 +1598,8 @@ export type TraceLog<I = unknown, C = unknown> = {
     unrecorded?: { initialInput?: string; context?: string; outcome?: string };
     /** Each undo that ended in a Failure: its Command's name or `'undo'`, its path, and its error after `redact`. Data only; a replay ignores it. */
     undoFailed?: { name: string; path: string; error?: unknown; unrecorded?: string }[] | undefined;
+    /** Only on a run that never ended, as `unfinishedRuns` rebuilds one: the steps it had started and not finished. */
+    inFlight?: { command: string; path: string; meta?: unknown; startedAt?: string }[] | undefined;
     dropped?: number;
     trace: TraceEntry[];
 };
@@ -1593,9 +1613,11 @@ export type RecordedOutcome = { type: string; value?: unknown; error?: unknown }
 export interface RecorderOptions {
     /**
      * Scrubs each value before it enters a trace; `kind` says which. It gets a copy, so editing it in place is safe.
-     * How the run ended comes as a result or an error named `'outcome'`.
+     * How the run ended comes as a result or an error named `'outcome'`. Return `undefined` for a `'meta'` to leave it out.
      */
-    redact?: ((value: any, name: string, kind: 'result' | 'error' | 'initialInput' | 'context') => unknown) | undefined;
+    redact?:
+        | ((value: any, name: string, kind: 'result' | 'error' | 'meta' | 'initialInput' | 'context') => unknown)
+        | undefined;
     /** Cap trace length; further steps are counted in `dropped`, not stored. */
     maxEntries?: number | undefined;
     /** Record stack traces for thrown errors. Off by default. */

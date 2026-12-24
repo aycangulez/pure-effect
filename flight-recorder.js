@@ -34,10 +34,14 @@ import { configureEffect, recorder, Failure } from './index.js';
  *           runs, with a cap on how many traces a flow stores in a minute, and other shares for the flows `flows`
  *           names. Without `sample` or `keep`, its defaults decide: every run that failed, threw or had a failed
  *           undo, and a successful run of each flow an hour.
- * @property {((error: unknown, flowName?: string) => void) | undefined} [onSinkError] - Receives an error thrown by `keep` or
- *           `sink`. Defaults to `console.error`.
- * @property {((failures: UndoFailure[], flowName: string) => Promise<void> | void) | undefined} [onUndoFailed] - Receives the
- *           run's failed undos with their live errors, once per run that had any, kept or not. Defaults to
+ * @property {((event: JournalEvent) => void) | undefined} [journal] - Receives each step of every run as it starts and
+ *           as it ends, to append to a file, so a process that is killed leaves behind what its runs were doing. Read
+ *           it back with `unfinishedRuns`. It must be synchronous, since a write still pending when the process dies
+ *           is lost. Off by default.
+ * @property {((error: unknown, run: ReportedRun) => void) | undefined} [onSinkError] - Receives an error thrown by `keep` or
+ *           `sink`, and the first `journal` throws in a run, with the run it happened in. Defaults to `console.error`.
+ * @property {((failures: UndoFailure[], run: ReportedRun) => Promise<void> | void) | undefined} [onUndoFailed] - Receives the
+ *           run's failed undos with their live errors, and the run, once per run that had any, kept or not. Defaults to
  *           `console.error`, which prints the errors as the trace keeps them, after `redact`. A throw from it goes to
  *           `onSinkError`.
  * @property {((message: string, flowName?: string) => void) | undefined} [onWarning] - Receives a warning, once per flow, about a
@@ -61,6 +65,32 @@ import { configureEffect, recorder, Failure } from './index.js';
  * What `keep` is told about a run beside its outcome: its `flowName`, `''` for a run with none, its kind as `sample`
  * counts it, its trace's entries, and its failed undos, `[]` for none.
  * @typedef {{ flowName: string, kind: RunKind, entries: TraceEntry[], undoFailed: UndoFailure[] }} RecordedRun
+ */
+
+/**
+ * Which run a report is about: its `flowName`, `''` for a run with none, and the context it ran with, the live object
+ * rather than the copy a trace keeps, so it has not been through `redact`.
+ * @typedef {{ flowName: string, context: any }} ReportedRun
+ */
+
+/**
+ * What `journal` is handed, each with the `run` it belongs to, an ID of its own, and the time as an ISO string: a run
+ * starting, with its trace so far, a step starting, a step or a decision to undo recorded, one `maxEntries` left out,
+ * an undo that failed, and a run that ended, its trace stored if it was kept. All of it has been through `redact`.
+ * @typedef {{ run: string, at: string } & (
+ *     | { event: 'run', trace: TraceLog }
+ *     | { event: 'start', command: string, path: string, meta?: unknown }
+ *     | { event: 'entry', entry: TraceEntry }
+ *     | { event: 'dropped', path: string }
+ *     | { event: 'undoFailed', failure: NonNullable<TraceLog['undoFailed']>[number] }
+ *     | { event: 'end' }
+ * )} JournalEvent
+ */
+
+/**
+ * A run the journal holds no end for: its ID, when it started, the trace of what it finished, and the steps that had
+ * started and not ended. Such a step may or may not have taken effect.
+ * @typedef {{ run: string, startedAt: string, trace: TraceLog, inFlight: { command: string, path: string, meta?: unknown, startedAt: string }[] }} UnfinishedRun
  */
 
 /**
@@ -88,6 +118,21 @@ import { configureEffect, recorder, Failure } from './index.js';
 
 /** @typedef {'undoFailed' | 'threw' | 'failed' | 'succeeded'} RunKind */
 
+/**
+ * An event before the run and the time are added, for each kind of event on its own.
+ * @template E
+ * @typedef {E extends unknown ? Omit<E, 'run' | 'at'> : never} Unstamped
+ */
+
+/**
+ * What the hooks tell a run's journal.
+ * @typedef {Object} RunJournal
+ * @property {(event: Unstamped<JournalEvent>) => void} write
+ * @property {(command: string, path: string, meta: unknown) => void} started
+ * @property {(path: string) => void} deciding
+ * @property {(path: string) => void} ended
+ */
+
 /** What `sample` keeps when a key is left out, which is what the flight recorder keeps without `sample` or `keep`. */
 const defaultRates = { undoFailed: 1, threw: 1, failed: 1, succeeded: 0, perMinute: Infinity, baseline: 60 };
 
@@ -102,6 +147,57 @@ const describe = (value) => {
     if (typeof value === 'object' || typeof value === 'function')
         return `a${typeof value === 'object' ? 'n' : ''} ${typeof value}`;
     return typeof value === 'string' ? JSON.stringify(value) : `the ${typeof value} ${String(value)}`;
+};
+
+/** What an option that is a function has to pass, and the words for it. @type {[(value: unknown) => boolean, string]} */
+const functionRule = [(value) => typeof value === 'function', 'a function'];
+/** @type {[(value: unknown) => boolean, string]} */
+const booleanRule = [(value) => typeof value === 'boolean', 'true or false'];
+
+/**
+ * Every option `recordingHooks` reads, with the test its value has to pass. `null` for one checked elsewhere or that
+ * takes any value.
+ * @type {Record<string, [(value: any) => boolean, string] | null>}
+ */
+const optionRules = {
+    sink: functionRule,
+    redact: functionRule,
+    maxEntries: [
+        (value) => value === Infinity || (Number.isInteger(value) && value >= 1),
+        'a positive integer or Infinity'
+    ],
+    stack: booleanRule,
+    recordOutcome: booleanRule,
+    version: null,
+    sample: null,
+    keep: functionRule,
+    journal: functionRule,
+    onSinkError: functionRule,
+    onUndoFailed: functionRule,
+    onWarning: functionRule
+};
+
+/**
+ * Refuses options that are not an object, a name `recordingHooks` does not read, and a value it cannot use, since a
+ * misspelt `redact` would store every value unmasked. An option set to `undefined` keeps its default. It stands in for
+ * the core's `checkOptions`, which `index.js` does not export.
+ * @param {any} options
+ */
+const checkRecordingOptions = (options) => {
+    if (typeof options !== 'object' || Array.isArray(options)) {
+        throw new TypeError(`recordingHooks' options must be an object, got ${describe(options)}.`);
+    }
+    const known = Object.keys(optionRules);
+    const unknown = Object.keys(options).find((name) => !known.includes(name));
+    if (unknown !== undefined) {
+        const list = `${known.slice(0, -1).join(', ')} and ${known[known.length - 1]}`;
+        throw new TypeError(`recordingHooks has no option named '${unknown}'; its options are ${list}.`);
+    }
+    for (const [name, rule] of Object.entries(optionRules)) {
+        const value = options[name];
+        if (rule === null || value === undefined || rule[0](value)) continue;
+        throw new TypeError(`recordingHooks' ${name} must be ${rule[1]}, got ${describe(value)}.`);
+    }
 };
 
 /**
@@ -210,7 +306,9 @@ const sampler = (sample) => {
  * @param {RecordingOptions} [options]
  * @returns {EffectConfiguration}
  */
-export function recordingHooks(options = {}) {
+export function recordingHooks(options) {
+    const given = options ?? {};
+    checkRecordingOptions(given);
     const {
         sink = async () => {},
         redact,
@@ -220,19 +318,20 @@ export function recordingHooks(options = {}) {
         version,
         sample,
         keep,
-        onSinkError = (error, flowName) => console.error(`Recording failed for '${flowName || 'flow'}':`, error),
+        journal,
+        onSinkError = (error, run) => console.error(`Recording failed for '${run.flowName || 'flow'}':`, error),
         onUndoFailed,
         onWarning = (message) => console.warn(message)
-    } = options;
+    } = given;
     // `keep` is called with two arguments, so a third parameter, as one written for its older shape declares, would
     // always be undefined.
-    if (typeof keep === 'function' && keep.length > 2) {
+    if (keep !== undefined && keep.length > 2) {
         throw new TypeError(
             `recordingHooks' keep declares ${keep.length} parameters, and it is called with two: (result, run), and ` +
                 'run holds its flowName, kind, entries and undoFailed.'
         );
     }
-    if (sample !== undefined && options.keep !== undefined) {
+    if (sample !== undefined && keep !== undefined) {
         throw new TypeError(
             'recordingHooks takes sample or keep, not both: sample keeps a share of each kind of run, and keep ' +
                 'decides each run itself.'
@@ -252,7 +351,8 @@ export function recordingHooks(options = {}) {
     // One recorder per run, found through async-local scope: a single shared recorder would mix concurrent runs.
     // `head` holds the trace's own fields, packaged as the run starts rather than after it.
     // `collected` notes a settled Parallel that collected a Failure, which the run's outcome does not show.
-    /** @type {AsyncLocalStorage<{ rec: ReturnType<typeof recorder>, head: TraceLog, failed: UndoFailure[], collected: boolean }>} */
+    // `journal` writes the run to the journal, when there is one.
+    /** @type {AsyncLocalStorage<{ rec: ReturnType<typeof recorder>, head: TraceLog, failed: UndoFailure[], collected: boolean, journal: RunJournal | undefined }>} */
     const scope = new AsyncLocalStorage();
     /** Warnings already given, as `kind:flowName`. */
     const warned = new Set();
@@ -263,9 +363,85 @@ export function recordingHooks(options = {}) {
         onWarning(`Recording '${flowName || 'flow'}': ${message}`, flowName);
     };
 
+    /**
+     * A Command's `meta` as its entry will hold it, for the line written before the entry exists, or `undefined` for
+     * one with nothing to say or that cannot be recorded. A recorder of its own packs it, as an input whose `redact`
+     * is told it is a `meta`, so the copying and the rule for a `redact` that throws stay the core's.
+     * @param {string} command
+     * @param {unknown} meta
+     */
+    const recordedMeta = (command, meta) => {
+        if (meta === null || typeof meta !== 'object') return undefined;
+        const packed = recorder({
+            redact: ({ name, ...rest }) => {
+                if (Object.keys(rest).length === 0) return undefined;
+                return redact ? redact(rest, command, 'meta') : rest;
+            }
+        });
+        return packed.toTrace({ initialInput: meta }).initialInput;
+    };
+
+    /**
+     * Writes one run to the journal. A journal that throws changes nothing about the run, and is reported once for it,
+     * since a full disk would otherwise report every step.
+     * @param {(event: JournalEvent) => void} journal
+     * @param {ReturnType<typeof recorder>} rec
+     * @param {ReportedRun} reportedRun
+     */
+    const runJournal = (journal, rec, reportedRun) => {
+        const run = crypto.randomUUID();
+        let reported = false;
+        const report = (/** @type {unknown} */ error) => {
+            if (!reported) reportSinkError(error, reportedRun);
+            reported = true;
+        };
+        const write = (/** @type {Unstamped<JournalEvent>} */ event) => {
+            try {
+                const returned = /** @type {unknown} */ (journal({ run, at: new Date().toISOString(), ...event }));
+                if (!(returned instanceof Promise)) return;
+                returned.catch(report);
+                warnOnce(
+                    'journal',
+                    reportedRun.flowName,
+                    'journal returned a Promise. It must be synchronous, as appendFileSync is, since a write still ' +
+                        'pending when the process dies is lost.'
+                );
+            } catch (error) {
+                report(error);
+            }
+        };
+        /** The paths of the steps that have started and have no entry yet. @type {Set<string>} */
+        const open = new Set();
+        let written = 0;
+        /** Writes the entries recorded since the last call. Branches share one list, so some may be another's. */
+        const writeEntries = () => {
+            for (; written < rec.entries.length; written++) {
+                const entry = rec.entries[written];
+                open.delete(/** @type {string} */ (entry.path));
+                write({ event: 'entry', entry });
+            }
+        };
+        return {
+            write,
+            started: (/** @type {string} */ command, /** @type {string} */ path, /** @type {unknown} */ meta) => {
+                open.add(path);
+                const recorded = recordedMeta(command, meta);
+                write({ event: 'start', command, path, ...(recorded !== undefined && { meta: recorded }) });
+            },
+            /** A decision to undo has no start of its own, being made at once. */
+            deciding: (/** @type {string} */ path) => void open.add(path),
+            /** Called once a step has ended: one still open then is one `maxEntries` left out. */
+            ended: (/** @type {string} */ path) => {
+                writeEntries();
+                if (open.delete(path)) write({ event: 'dropped', path });
+            }
+        };
+    };
+
     /** @type {RunWrapper} */
     const onRun = async (op, { flowName, initialInput, context }) => {
         const rec = recorder({ redact, maxEntries, stack });
+        const reportedRun = { flowName: flowName ?? '', context };
         // Packaged before the run, so a Command that changes its input or context cannot rewrite what the trace says
         // the run received, and a run that stops before its first Command keeps both. `toTrace` never throws, which
         // matters here, where a throw would stop the run before it started: a value it cannot record is left out and
@@ -273,7 +449,9 @@ export function recordingHooks(options = {}) {
         const head = rec.toTrace({ flowName, initialInput, context, version });
         /** @type {UndoFailure[]} The run's failed undos as the core reported them, with their live errors. */
         const failed = [];
-        const store = { rec, head, failed, collected: false };
+        const journalled = journal && runJournal(journal, rec, reportedRun);
+        journalled?.write({ event: 'run', trace: head });
+        const store = { rec, head, failed, collected: false, journal: journalled };
         return scope.run(store, async () => {
             /** @type {{ result: SuccessState<any> | FailureState<any> } | { error: unknown }} */
             let outcome;
@@ -290,9 +468,9 @@ export function recordingHooks(options = {}) {
             // A throw from the report, like one from `keep`, goes to `onSinkError`, and neither stops the other.
             if (failed.length > 0) {
                 try {
-                    await reportUndoFailed([...failed], tail.undoFailed ?? [], flowName ?? '');
+                    await reportUndoFailed([...failed], tail.undoFailed ?? [], reportedRun);
                 } catch (error) {
-                    reportSinkError(error, flowName);
+                    reportSinkError(error, reportedRun);
                 }
             }
             try {
@@ -336,8 +514,10 @@ export function recordingHooks(options = {}) {
                     );
                 }
             } catch (error) {
-                reportSinkError(error, flowName);
+                reportSinkError(error, reportedRun);
             }
+            // Last, so a process killed while its sink was storing the trace leaves the run in the journal.
+            journalled?.write({ event: 'end' });
             if ('error' in outcome) throw outcome.error;
             return outcome.result;
         });
@@ -358,8 +538,9 @@ export function recordingHooks(options = {}) {
                 'input',
                 flowName,
                 'the flow carries no input, so its traces hold none and timeTravel rebuilds it from undefined. ' +
-                    'If the flow takes an input, build its outermost flow with effectPipe, even as a one-step ' +
-                    'pipeline.'
+                    'If the flow takes an input, build its outermost flow with effectPipe or effectGen and call it with ' +
+                    'that input; one wrapped in a Final, Retry or Parallel records none. If it takes no input, ignore ' +
+                    'this.'
             );
         }
         if (dropped > 0) {
@@ -406,20 +587,20 @@ export function recordingHooks(options = {}) {
      * through `redact`, since a live error can hold what `redact` keeps out of stored traces.
      * @param {UndoFailure[]} failures - As the core reported them
      * @param {NonNullable<TraceLog['undoFailed']>} copies - As the trace keeps them
-     * @param {string} flowName
+     * @param {ReportedRun} run
      */
-    const reportUndoFailed = async (failures, copies, flowName) => {
-        if (onUndoFailed) return await onUndoFailed(failures, flowName);
+    const reportUndoFailed = async (failures, copies, run) => {
+        if (onUndoFailed) return await onUndoFailed(failures, run);
         console.error(
-            `Undo failed in '${flowName || 'flow'}': ` + copies.map((copy) => copy.path).join(', '),
+            `Undo failed in '${run.flowName || 'flow'}': ` + copies.map((copy) => copy.path).join(', '),
             ...copies.map((copy) => ('error' in copy ? copy.error : copy))
         );
     };
 
     /** A reporter that throws does not change the run either. */
-    const reportSinkError = (/** @type {unknown} */ error, /** @type {string} */ flowName) => {
+    const reportSinkError = (/** @type {unknown} */ error, /** @type {ReportedRun} */ run) => {
         try {
-            onSinkError(error, flowName);
+            onSinkError(error, run);
         } catch {}
     };
 
@@ -431,10 +612,17 @@ export function recordingHooks(options = {}) {
     const onStep = async (op, step) => {
         const store = scope.getStore();
         if (!store) return await op();
-        const returned = await store.rec.hooks.onStep(op, step);
+        store.journal?.started(step.name, step.path, step.meta);
+        /** @type {unknown} */
+        let returned;
+        try {
+            returned = await store.rec.hooks.onStep(op, step);
+        } finally {
+            store.journal?.ended(step.path);
+        }
         if (step.type === 'Parallel') {
             const decision = /** @type {ParallelDecision} */ (returned);
-            if (!decision.cancelled && decision.failed?.length) store.collected = true;
+            if (decision.failed?.length) store.collected = true;
         }
         return returned;
     };
@@ -448,7 +636,9 @@ export function recordingHooks(options = {}) {
         const store = scope.getStore();
         if (!store) return;
         store.failed.push(failure);
-        return store.rec.hooks.onUndoFailed(failure, context);
+        store.rec.hooks.onUndoFailed(failure, context);
+        const recorded = store.journal && store.rec.toTrace().undoFailed?.at(-1);
+        if (recorded) store.journal?.write({ event: 'undoFailed', failure: recorded });
     };
 
     /**
@@ -458,7 +648,9 @@ export function recordingHooks(options = {}) {
     const onUndoStartHook = (start, context) => {
         const store = scope.getStore();
         if (!store) return;
-        return store.rec.hooks.onUndoStart(start, context);
+        store.journal?.deciding(start.path);
+        store.rec.hooks.onUndoStart(start, context);
+        store.journal?.ended(start.path);
     };
 
     return { onRun, onStep, onUndoFailed: onUndoFailedHook, onUndoStart: onUndoStartHook };
@@ -473,3 +665,68 @@ export function recordingHooks(options = {}) {
 export function enableRecording(options) {
     return configureEffect(recordingHooks(options));
 }
+
+/**
+ * Reads back what `journal` was handed and rebuilds each run that never ended, oldest first: the trace of the steps it
+ * finished, and the steps it was in the middle of. A run still going in a live process looks the same as one that died.
+ *
+ * @param {Iterable<string | JournalEvent>} events - The journal's lines, or the events themselves. A line that is not
+ *        a journal event, such as one cut short as the process died, is skipped.
+ * @returns {UnfinishedRun[]}
+ */
+export function unfinishedRuns(events) {
+    if (typeof events === 'string') {
+        throw new TypeError("unfinishedRuns takes the journal's lines, got one string. Pass text.split('\\n').");
+    }
+    /** @type {Map<string, UnfinishedRun>} */
+    const runs = new Map();
+    for (const line of events) {
+        const event = typeof line === 'string' ? parseEvent(line) : line;
+        if (!event) continue;
+        const { run: id, at } = event;
+        if (event.event === 'end') {
+            runs.delete(id);
+            continue;
+        }
+        let run = runs.get(id);
+        if (!run) {
+            // Without its first line a run's input and context are unknown, so its trace says so and is not rebuilt
+            // from `undefined`.
+            const head =
+                event.event === 'run' ? event.trace : { unrecorded: { initialInput: 'journal', context: 'journal' } };
+            runs.set(id, (run = { run: id, startedAt: at, trace: { ...head, dropped: 0, trace: [] }, inFlight: [] }));
+        }
+        const { trace } = run;
+        const close = (/** @type {string | undefined} */ path) => {
+            run.inFlight = run.inFlight.filter((step) => step.path !== path);
+        };
+        if (event.event === 'start') {
+            const { command, path, meta } = event;
+            run.inFlight.push({ command, path, ...(meta !== undefined && { meta }), startedAt: at });
+        } else if (event.event === 'entry') {
+            trace.trace.push(event.entry);
+            close(event.entry.path);
+        } else if (event.event === 'dropped') {
+            trace.dropped = (trace.dropped ?? 0) + 1;
+            close(event.path);
+        } else if (event.event === 'undoFailed') (trace.undoFailed ??= []).push(event.failure);
+    }
+    // The trace says it too, so one stored on its own still tells a replay that its run never ended.
+    return [...runs.values()].map((run) => ({ ...run, trace: { ...run.trace, inFlight: run.inFlight } }));
+}
+
+const eventNames = ['run', 'start', 'entry', 'dropped', 'undoFailed', 'end'];
+
+/**
+ * The journal event a line holds, or `undefined` for any other line.
+ * @param {string} line
+ * @returns {JournalEvent | undefined}
+ */
+const parseEvent = (line) => {
+    try {
+        const event = JSON.parse(line);
+        return eventNames.includes(event?.event) && typeof event.run === 'string' ? event : undefined;
+    } catch {
+        return undefined;
+    }
+};

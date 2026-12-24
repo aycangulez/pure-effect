@@ -702,7 +702,8 @@ describe('Undo: hooks', function () {
             attempts: [],
             branches: [],
             meta: { name: 'a' },
-            context: {}
+            context: {},
+            flowName: ''
         });
         assert.deepEqual(seen[1], seen[0]);
     });
@@ -878,7 +879,7 @@ describe('Undo: Parallel', function () {
         }
     });
 
-    it("should hand a stopped settled batch's undos on, a collected failure's included, for the run to undo", async () => {
+    it('should undo the failed branches of a stopped settled batch before next, and hand the rest on', async () => {
         const t = track();
         const branches = () => [
             Undo(t.ok('a'), () => t.ok('ua')),
@@ -886,18 +887,51 @@ describe('Undo: Parallel', function () {
                 () => Undo(t.ok('b'), () => t.ok('ub')),
                 () => t.refuses('b2')
             )(null),
-            t.refuses('c')
+            t.refuses('c'),
+            Undo(t.ok('d'), () => t.ok('ud'))
         ];
         const stopIf = (/** @type {any} */ error) => error === 'c refused';
-        // Collected, branch 1's failure is undone in the branch at once, and the run goes on.
-        const collected = await runEffect(Parallel(branches(), { limit: 1, settled: true }));
-        assert.equal(collected.type, 'Success');
-        assert.deepEqual(t.log, ['a', 'b', 'b2', 'c', 'ub']);
+        const options = /** @type {const} */ ({ limit: 1, settled: true });
+        const stopped = { ...options, stopIf };
+        assert.equal((await runEffect(Parallel(branches(), () => t.ok('next'), stopped))).type, 'Success');
+        assert.deepEqual(t.log, ['a', 'b', 'b2', 'c', 'ub', 'next'], 'what finished stays, and d never started');
         t.log.length = 0;
-        // Stopped, the batch ends as one that is not settled does: everything is handed on and the run undoes it.
-        const stopped = await runEffect(Parallel(branches(), { limit: 1, settled: true, stopIf }));
-        assert.deepEqual(stopped, Failure('c refused'));
-        assert.deepEqual(t.log, ['a', 'b', 'b2', 'c', 'ub', 'ua']);
+        assert.deepEqual(await runEffect(Parallel(branches(), () => Failure('stop'), stopped)), Failure('stop'));
+        assert.deepEqual(t.log, ['a', 'b', 'b2', 'c', 'ub', 'ua'], 'and the run undoes it when next fails');
+    });
+
+    it('should undo a branch a stop cut short before next, though it was cancelled', async () => {
+        const t = track();
+        const refused = gate();
+        const cut = effectPipe(
+            () =>
+                Undo(
+                    Command(
+                        async () => {
+                            t.log.push('a');
+                            await refused.opened;
+                            // Past the cancellation the refusal below sets off.
+                            await new Promise((resolve) => setTimeout(resolve, 5));
+                        },
+                        { name: 'a' }
+                    ),
+                    () => t.ok('ua')
+                ),
+            () => t.ok('a2')
+        );
+        const refuses = Command(
+            () => refused.open(),
+            () => Failure('b refused'),
+            { name: 'b' }
+        );
+        const flow = () => Parallel([cut(null), refuses], () => t.ok('next'), { settled: true, stopIf: () => true });
+        const { result, trace } = await recordEffect(flow());
+        assert.equal(result.type, 'Success');
+        assert.deepEqual(t.log, ['a', 'ua', 'next']);
+        const replay = await replayEffect(flow(), trace);
+        assert.deepEqual(replay.unreached, []);
+        assert.equal(replay.changed, null);
+        assert.deepEqual(t.log, ['a', 'ua', 'next'], 'a replay runs nothing');
     });
 
     it("should hand every branch's undos on in array order", async () => {
@@ -2535,7 +2569,10 @@ describe('Undo: recorded start decisions', function () {
     beforeEach(() => configureEffect());
 
     /** The decision entries of a trace, which are the ones recorded as an `Undo` command. */
-    const decisions = (/** @type {any} */ trace) => trace.trace.filter((/** @type {any} */ e) => e.command === 'Undo');
+    const decisions = (/** @type {any} */ trace) =>
+        trace.trace
+            .filter((/** @type {any} */ e) => e.command === 'Undo')
+            .map((/** @type {any} */ { startedAt, ...entry }) => entry);
 
     it('should record each undo decision as an entry', async () => {
         const t = track();

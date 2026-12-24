@@ -44,6 +44,7 @@ Everything is in `index.js`, and `index.d.ts` declares it.
 | `effectPipe(...fns)` | n/a | Composes steps into a pipeline through `chain` |
 | `runEffect(effect, context, callConfig?)` | async | Runs a flow; a per-call `callConfig` merges over the installed hooks, or replaces them under `inherit: false` |
 | `configureEffect(...configs)` | n/a | Adds a layer of process-wide hooks (`onStep`, `onRun`, `onBeforeCommand`, `onUndoFailed`, `onUndoStart`) and returns a function that removes it |
+| `observer(listeners)` | n/a | Builds a configuration of hooks that only watch, whose throws go to `onError` and never to the run |
 | `commandName(command)` | `string` | Returns a Command's identity, so a test walking a flow checks a step by the rule a trace uses |
 
 ### Defaults and argument shapes
@@ -57,7 +58,7 @@ Everything is in `index.js`, and `index.d.ts` declares it.
 
 ### Composing without combinators
 
-The README's `Composing Larger Flows` section shows the patterns the primitives already support: branching into sub-pipelines, joining `Parallel` results, and small local joins, written as named steps, that carry a minimal value shaped for their purpose. That is why no combinators were added for them.
+The `Composing Larger Flows` section of `guides/writing-flows.md` shows the patterns the primitives already support: branching into sub-pipelines, joining `Parallel` results, and small local joins, written as named steps, that carry a minimal value shaped for their purpose. That is why no combinators were added for them.
 
 Its advice against a growing accumulator object is bug avoidance, not taste. An accumulator hides which step depends on what, lets stale fields outlive the steps that produced them, and widens what carries PII. Keep the examples threading minimal values.
 
@@ -73,7 +74,7 @@ A Command's identity is `commandName(eff)`: a non-empty string `meta.name`, else
 - `meta` is not checked. It belongs to the user, whose hooks read whatever keys they put on it, so a `meta.name` that is not a non-empty string is ignored, and the Command falls back to `cmd.name`, rather than refused. An October 2026 DX experiment flagged the silent fallback; the maintainer kept it, and the README states it.
 - `meta` can come second when a Command has no `next`: `Command(cmd, { name })`. `next` is a function, so an object in its place can only be `meta`. It went third only, after an `undefined`, and from September 2026 an object second was refused with a message naming that form, since a Command then ran and its run rejected with `effect.next is not a function`. Seven agents across three October 2026 DX rounds called `Command(cmd, undefined, { name })` awkward, mostly for `Parallel` branches built by one function. Accepting it changes no working code, since the form threw. The types take `CommandMeta` in `next`'s place rather than adding a third overload, so a mistake in `next` still reports two overloads. A Command given `meta` both second and third throws.
 
-The README shows two shorter forms where it first teaches a Command and the context: naming a Command where it is built, and reading the context once in a generator flow with `yield* step(Ask())`. Both already worked. In the November 2026 rounds every agent wrote the two-statement wrapper instead, 20 to 40 times each, and one wrote twelve `Ask` wrappers, since those were the forms the README's examples used. A `commands(service)` helper that builds a named Command per method was weighed in the same month and left for a separate decision: it removes the wrapper in a generator flow, and in a pipeline only if `Command` also takes a built Command and a `next`.
+The docs show two shorter forms where they first teach a Command and the context: naming a Command where it is built, and reading the context once in a generator flow with `yield* step(Ask())`. Both already worked. In the November 2026 rounds every agent wrote the two-statement wrapper instead, 20 to 40 times each, and one wrote twelve `Ask` wrappers, since those were the forms the README's examples used. In December 2026 the guides' long examples moved to the first form wherever a Command's plumbing is not the point, and each test moved to a block of its own after the code it tests, so no block in them runs past 25 lines. A `commands(service)` helper that builds a named Command per method was weighed in the same month and left for a separate decision: it removes the wrapper in a generator flow, and in a pipeline only if `Command` also takes a built Command and a `next`.
 
 ## Composition and the flow's input
 
@@ -94,9 +95,9 @@ A `Failure` holds only its error, untrimmed, since a test and a developer both n
 
 - The key is a copy of the root. The last step can return an object other flows share, such as a `Failure` kept in a constant, and keying on that would hand one run's input to another run's recorder.
 - A nested pipeline's root is a new object, built by the outer `effectPipe`, so `onRun` gets the input of the flow that was called rather than a sub-pipeline's.
-- Only `effectPipe` and `effectGen` record an input. A flow whose root is a bare `Command`, `Ask`, `Retry` or `Parallel` has none, so neither a hook-based recorder nor `recordEffect` records one. The README says to wrap such a flow in a one-step pipeline, since nothing can recover an input that only a closure holds.
+- Only `effectPipe` and `effectGen` record an input. A flow whose root is a bare `Command`, `Ask`, `Retry` or `Parallel` has none, so neither a hook-based recorder nor `recordEffect` records one. Nor has one built by `effectGen` and then wrapped in a `Final`, `Retry` or `Parallel`, and the flight recorder's warning says so, since agents who saw it had used `effectGen` already. `REFERENCE.md` says to wrap such a flow in a one-step pipeline, since nothing can recover an input that only a closure holds.
 - Anything that wraps `onRun` passes `initialInput` and `context` on, as `chainHooks` does, or a recorder inside it stores neither.
-- A flow takes one input. `effectGen` refuses a generator function that declares more than one parameter, since only the first value is recorded and every run after the first builds the flow again from it, so a second parameter could only be `undefined`. In the second DX round, a webhook worker written as `function* (batch, { limit })` silently ran with the default `limit`, and took bisecting to diagnose. The check is on the definition, not the call: `list.map(flow)` passes an index and the list as well, and the loop recipe maps a list onto a flow, so refusing extra arguments at the call would break it. `effectPipe`'s steps are not checked the same way, since a step is often a helper shared with callers that pass an optional second argument; the README states the one-input rule instead. TypeScript already refuses a body with two parameters.
+- A flow takes one input. `effectGen` refuses a generator function that declares more than one parameter, since only the first value is recorded and every run after the first builds the flow again from it, so a second parameter could only be `undefined`. In the second DX round, a webhook worker written as `function* (batch, { limit })` silently ran with the default `limit`, and took bisecting to diagnose. The check is on the definition, not the call: `list.map(flow)` passes an index and the list as well, and the loop recipe maps a list onto a flow, so refusing extra arguments at the call would break it. `effectPipe`'s steps are not checked the same way, since a step is often a helper shared with callers that pass an optional second argument; `REFERENCE.md` states the one-input rule instead. TypeScript already refuses a body with two parameters.
 
 Every `Failure` used to carry the input; [A `Failure` carries only its error](#a-failure-carries-only-its-error) gives the case for moving it.
 
@@ -191,7 +192,7 @@ Outcomes:
 
 **Each attempt runs the entire wrapped tree again**, including Commands that already succeeded. A Command's `next` is part of that tree, so `Retry(Command(cmd, next))`, where `next` continues the flow, wraps everything downstream. A booking saga with two such nested retries charged a card nine times. The rule is that a retried Command keeps its default `next`, and the branching happens in a later pipeline step, as the README, the JSDoc and the second `Documented sharp edges` test say.
 
-Catching and retrying are alternatives. A miss caught inside the `cmd` function and returned as a value is an abort, so a `Retry` around it makes one call and never tries again. The README says to catch when the flow should handle the outcome as data, and to let it throw when `Retry` should act on it, which since November 2026 includes deciding with `retryIf` not to try it again.
+Catching and retrying are alternatives. A miss caught inside the `cmd` function and returned as a value is an abort, so a `Retry` around it makes one call and never tries again. `guides/failures.md` says to catch when the flow should handle the outcome as data, and to let it throw when `Retry` should act on it, which since November 2026 includes deciding with `retryIf` not to try it again.
 
 ### A `delay` function
 
@@ -229,13 +230,13 @@ How it works:
 Order:
 
 - Branches run through `runBounded`: `Promise.all` without a `limit`, and a pull-by-index worker pool with one, so results and paths follow array order either way.
-- Under `limit: 1` the pool is a sequential loop that stops at the first failure, unless `settled`. That is how the README's `Writing Loops` writes a `for` loop in a pipeline: a step that gets the list, then a `Parallel` that maps over it. A test therefore pins the order branches start in, as well as the order results return.
+- Under `limit: 1` the pool is a sequential loop that stops at the first failure, unless `settled`. That is how `Writing Loops`, in `guides/writing-flows.md`, writes a `for` loop in a pipeline: a step that gets the list, then a `Parallel` that maps over it. A test therefore pins the order branches start in, as well as the order results return.
 
 Failure:
 
 - By default, the first branch to fail, or to throw, cancels the others, and `next` is skipped. A failing branch's `Failure` is the result; a throw rejects the run once every branch has settled.
 - Under `settled`, a failing branch cancels nothing, and `next` receives every branch's outcome as a plain `Success` or `Failure`, in array order. A throw still cancels the others and rejects the run: `settled` catches outcomes that were always possible, not mistakes.
-- A failure `stopIf` stops on cancels the others as it would without `settled`, and `runParallel` then ends the `Parallel` as one without `settled`: every branch hands its undos on and the trigger's failure is the result. Its recorded decision is the one a fail-fast `Parallel` records, `{ cancelled: true, branch, branches, settled: true }` with no `threw`, which no other settled run produces, so a replay reads a stop from it with no new field. See [`stopIf` stops a settled batch](#stopif-stops-a-settled-batch).
+- A failure `stopIf` stops on cancels the others, and `next` still gets every outcome, a cancelled branch's as the `ParallelCancelled` Failure. The undos follow the `settled` rule: a branch that did not succeed is undone before `next`, and the rest hand theirs on. The recorded decision is `{ cancelled: true, branch, branches, settled: true, failed }` with no `threw`, which no other settled run produces, so a replay reads a stop from it with no new field. See [`stopIf` stops a settled batch](#stopif-stops-a-settled-batch).
 - `limit` and `settled` are per-use, since they describe the resource and the batch rather than the process. A limit never reaches a trace, since paths come from array index.
 
 The step and its decision:
@@ -269,7 +270,7 @@ Boundaries. A boundary is a part of the flow that is undone as a whole when it e
 - An `Undo`'s step that succeeds drops the undos inside it and hands on its own undo in their place, so a unit is undone as a unit and flows that use `Undo` compose. One that fails runs the undos inside it and then its own, which was registered first. That last undo is redundant when the inner ones cover the same work, and safe, since every undo must be.
 - An undo is a boundary of its own. The undos it registered run if it fails and are dropped if it succeeds, never handed on, since handing them on would undo the undo.
 - A `Retry` attempt that fails runs its undos before the `Retry` decides, and the `Retry` decides on the error the attempt failed with, whatever its undos did. An attempt that ends in an abort is undone the same way before its `Failure` leaves the `Retry`, since the rule is the same for every boundary; the first build handed those undos on, and a review caught it.
-- In a `Parallel`, a branch that failed under `settled` is undone before `next`, branch by branch in array order, since the flow goes on. Every other branch hands its undos on in array order, finished or cancelled, so the order is the same in a live run and a replay.
+- In a `Parallel`, a branch that failed under `settled`, or that `stopIf` cancelled, is undone before `next`, branch by branch in array order, since the flow goes on. Every other branch hands its undos on in array order, finished or cancelled, so the order is the same in a live run and a replay.
 - A cancelled branch starts no undo, and neither does a branch whose scope a throw has marked (`thrownScopes`), since the run is about to reject. An undo already running finishes, as a Command in flight does. One not yet started is handed on to the boundary around the `Parallel`, with its `failure` left unset.
 - A generator flow's `finally` runs as the body stops, before the boundary around the flow runs its undos.
 - What is inside an `Undo` is the tree it wraps, `next` included. That is the boundary a `Retry` attempt draws, with the same sharp edge (see [Sharp edges are documented, not guarded](#sharp-edges-are-documented-not-guarded)).
@@ -339,6 +340,20 @@ The maintainer's choice, made in December 2026, before 1.0. `onStep` was `(name,
 - A wrapping hook that declares more than two parameters is refused by `checkConfiguration` (`twoArgumentHooks`), with the shape to use. Its third parameter would always be `undefined`, so the check refuses only mistakes, and a hook written for the old shapes fails when it is installed rather than on every Command: an old `onStep` would have called `step` as `op`, a throw that counts as an I/O fault, so `Retry` would have retried every Command and reported an outage. A hook that declares two or fewer, such as `(op, flowName)` for `onRun`, still slips through, and TypeScript catches it.
 - `recorder()` returns only `{ hooks, entries, toTrace }`. It also returned its three hooks one by one, from before `hooks` existed, which invited wiring some and not others, and a recorder wired without `onUndoStart` writes a trace a replay refuses.
 
+### `observer` builds hooks that only watch
+
+The maintainer's choice, made in December 2026, before 1.0. `onStep` does two jobs. It can replace a step, which replay and a circuit breaker need, so what it throws has to count; and it is where people log. In that month's fourth DX round an agent's `onStep` logger threw after a charge, the run rejected with nothing undone, and the customer stayed charged with the order pending, while its 38 tests passed. Its `onUndoFailed`, which wrote to a database, could reject a run the same way, as could the README's own example, which awaited a pager.
+
+- It returns an ordinary configuration, so the interpreter knows nothing of it, and layers merge as they do for any other hook.
+- It is the kind of helper that ships: without it each user copies the rule for a watcher, to await `op`, return its result, rethrow its error and never throw or reject.
+- Ignoring a throw from `onStep` once `op` has succeeded was weighed and refused: a broken logger cannot be told from a hook that meant to stop the step or lost its result, so a bug would be hidden. Undoing a rejected run was not reopened: here the charge had succeeded and nothing was wrong with the order.
+- `onError` is required, since the core logs nothing, and a listener that fails unheard is a log that stopped with nobody told. It gets the listener's name and the context, for the reason in [A report says which run it is about](#a-report-says-which-run-it-is-about). What it throws is dropped, as it is for the flight recorder's `onSinkError`.
+- `onUndoFailed` is awaited, as the hook is, so a process that ends once its run returns has sent the alert. The other two are not, so a slow log cannot hold up a flow.
+- `onStepStart` came two DX rounds later: a logger with only `onStepEnd` said nothing of a step that hung or was running when its process was killed, and one agent rebuilt it from the journal. There is no `onRunStart`, since a run's first step says it began.
+- `threw` tells the two endings apart, as in a trace, since a Command can throw `undefined`.
+- It returns no `onBeforeCommand` or `onUndoStart`: the first exists to veto, and the second is for a recorder.
+- `observe`, exported once and removed, wrapped any `onStep` in catches. It had no consumer (see [What is internal stays internal](#what-is-internal-stays-internal)); this one takes listeners instead, so there is no `op` to forget.
+
 ### `onRun` gets the context, and not the flow
 
 The maintainer's choice, made in October 2026, for 0.22.0. `onRun` was `onRun(effect, op, flowName, initialInput)`. It had no context, so the recording example copied the context in `onBeforeCommand`, the first hook that had it. A run that stopped before its first Command, such as one a permission check refused, was recorded with no context, and its replay stopped asking for one. The README advises checking permissions with `Ask` before any write, so following that advice produced exactly those runs. In two DX rounds, agents who had read the caveat still met it only when a replay failed.
@@ -351,9 +366,10 @@ It breaks every `onRun` hook, since each later argument moves left. `onRun` hook
 
 The maintainer's choice, made in November 2026. `onStep` had `(name, type, op, path)`. In that month's DX round, three of four agents wrote a regex over `path` to find the attempt number for a log line or a retry count, and two invented a name prefix such as `cmdHttp` so a hook could tell an external call from a database read, since `meta` reached only `onBeforeCommand` and the two hooks cannot be matched up under a `Parallel`. Each copied the path's format, which the library owns, the bar `branches` on a Resolver's step had already met (see [A helper ships only when users would otherwise copy a library rule](#a-helper-ships-only-when-users-would-otherwise-copy-a-library-rule)).
 
-- `step` is `{ name, type, path, attempts, branches, meta, context }`, built by `stepInfo` from the path, the Command and the run. The first three were arguments of their own until December 2026.
+- `step` is `{ name, type, path, attempts, branches, meta, context, flowName }`, built by `stepInfo` from the path, the Command and the run. The first three were arguments of their own until December 2026.
 - `attempts` is a list, the attempt at each `Retry` on the path, outermost first, as `branches` is for each `Parallel`, since a `Retry` can wrap another. It counts as the path does, so `0` is a first try. A fallback's `rf` segment is not an attempt and adds nothing.
 - `meta` is the Command's own object, the one `onBeforeCommand` reads off the Command, and `undefined` for a `Parallel`.
+- `flowName` joined it later in December 2026: in three DX rounds agents copied the name into the context so a step's log line could say which flow it was in.
 - `undo` is `true` for a step run as part of an undo, read from a `<n>u` segment on the path (`insideUndo`), and absent otherwise, so the object every other step gets is unchanged.
 - It is one object rather than three more positions, so the next thing a hook needs to know does not move an argument again, as `onRun`'s change did.
 - `context` is the run's context, the object `Ask` reads, not a copy. It was left out at first, for a hook to find its request through `AsyncLocalStorage` as the README then showed. The maintainer reversed that in December 2026: in that month's DX round all four agents wrote the same `AsyncLocalStorage` code only to put a request ID on each step's log line, most after missing the guide that showed it, and `onStep` was the one hook without the context, which `onRun`, `onBeforeCommand`, `onUndoFailed` and `onUndoStart` all get. A field on `step` breaks no hook, since a wrapper already passes `step` on, and it works where `AsyncLocalStorage` does not, which the core supports. The cost is that a value reaches hooks that write telemetry, so a span carrying no values rests on each integration; the OpenTelemetry example puts none on its spans. It is typed `any`, as the other hooks' context is, since hooks are installed for every flow. It was optional in the declaration until the step gained `name`, `type` and `path`, which a step a test builds must hold anyway.
@@ -467,13 +483,14 @@ A step's `path` is its position in the tree, numbered within a subtree, with eac
 
 #### 3. A cancelled `Parallel` replays its recorded decision
 
-Timing decides which branch cancels a `Parallel`, so the decision is recorded as the `Parallel`'s own entry at its path (`0p`): `{ cancelled: false }`, `{ cancelled: true, branch: i }`, or `branch: null` when an enclosing `Parallel` cancelled it, each with `branches`, the number of branches, and `settled` (see invariant 2). An uncancelled settled one adds `failed` when a branch collected a `Failure`, which a replay does not check (see [A settled batch that collected a `Failure` counts as failed](#a-settled-batch-that-collected-a-failure-counts-as-failed)).
+Timing decides which branch cancels a `Parallel`, so the decision is recorded as the `Parallel`'s own entry at its path (`0p`): `{ cancelled: false }`, `{ cancelled: true, branch: i }`, or `branch: null` when an enclosing `Parallel` cancelled it, each with `branches`, the number of branches, and `settled` (see invariant 2). A settled one whose `next` gets a `Failure` adds `failed`, which a replay does not check (see [A settled batch that collected a `Failure` counts as failed](#a-settled-batch-that-collected-a-failure-counts-as-failed)).
 
 A replay reproduces a cancellation rather than recomputing it:
 
 - Nothing cancels, and each branch runs its recorded steps.
 - A step missing from a branch the decision cancelled is where production stopped it. `fromTrace` throws the `replayCut` marker, and the interpreter stops that branch as cancelled.
 - The result is the recorded branch's failure. A `TimeParadox` fires if that branch no longer fails, or if the decision names a branch past the end.
+- The decision of a batch `stopIf` stopped also holds `cut`, the path of each step the stop kept from starting, at any depth. A replay stops at those paths (`isCut`), and a step it reaches past them is a missing step rather than a cut. A missing entry was enough while a cancelled branch's outcome was dropped, but `next` now gets it. A branch that would have run no Command, such as one that only reads an `Ask`, leaves no entry to miss, so it replayed as a `Success` where production had `ParallelCancelled`; the fuzz test found it at once. A branch a hook vetoed leaves none either, and replayed as cancelled where `next` had been given the veto's error. A decision without `cut`, as in a trace from 0.26.0, replays by missing entries alone.
 - Nothing in a replay waits for a cancellation, so a diverged flow cannot hang.
 - A `Parallel` a cut branch reaches is skipped, as production's cancellation skipped it, and `stopSkipped` tells the generator flows built in its branches, so their `finally` runs in the replay as it did in production.
 - Whether a boundary in a cancelled branch started an undo is timing too, so each decision is an entry of its own, which a replay follows; a decision in a branch the recorded decision cancelled is a cut, and a cut is a refusal. See the decision record under [Undo](#undo).
@@ -524,7 +541,7 @@ What `reviveError` restores:
 
 An Error anywhere else in a recorded value is carried the same way: one a Command returns inside its result, one held in a thrown error's own property, and the `lastError` of a `Retry` that gave up, which a run's outcome holds. JSON alone stored each as `{}`. In the December 2026 DX experiment, two of four apps found an error's message missing from their traces' outcomes, one of them the `lastError` of an exhausted `Retry`. A replay also handed a Command's returned error to `next` as `{}`, so a `next` that branched on it took the other branch.
 
-- `snapshot` searches a value JSON has just encoded for an Error (`holdsError`), and only then encodes it again with `stringifyForTrace`, whose replacer carries each one. The search follows the keys `JSON.stringify` reads and stops at an object with its own `toJSON`, whose fields JSON never reads and may loop. On a 1.5 MB result with no Error, the search measured about 0.5 ms against about 4.6 ms for the copy itself.
+- `snapshot` searches a value JSON has just encoded for an Error (`needsReplacer`), and only then encodes it again with `stringifyForTrace`, whose replacer carries each one. The search follows the keys `JSON.stringify` reads and stops at an object with its own `toJSON`, whose fields JSON never reads and may loop. On a 1.5 MB result with no Error, the search measured about 0.5 ms against about 4.6 ms for the copy itself.
 - A nested Error carries no stack, even under `stack: true`, which applies to the thrown error.
 - `revived` restores them on the way out, in `entryToOutcome`, for a result as well as an error. So a result object with `__error: true` of its own comes back as an Error too.
 - A trace recorded before this held `{}` there. Its replay hands the flow `{}` as before, and one whose outcome held such an error reports `changed`, so it is recorded again.
@@ -539,6 +556,7 @@ Without a copy, a later step that mutates a returned object rewrites what the tr
 - The copy tries `JSON.stringify` with no replacer first and turns to the one that cuts loops only when that throws, or when the value holds an Error. A value with no loop and no Error gives the same text either way, and the replacer made the copy of a 1.4 MB result take about three times as long, all of it on the thread every other request waits on.
 - A reference back to an object the value is inside of is cut, as `serializeError` cuts an error chain, and an object shared without a loop is kept in full each time. A plain JSON copy refused the loop between an HTTP client's request and response before `redact` could trim them, so that step was left out of the trace whatever `redact` did.
 - A value JSON cannot encode, such as a `BigInt` or a property whose getter throws, makes the copy throw, and the value is marked `unrecorded: 'copy'`. The copy comes before `redact`, so a `redact` cannot rescue a context holding a lazy client: the whole context is left out. Reading such a getter once made `toTrace` throw, so `recordEffect` rejected before the run and the reference wiring vetoed the run's first Command; `recordPart` keeps that fixed.
+- A Command's result holding `NaN` or an `Infinity` is marked the same way, since JSON writes `null` for either. A DX agent's flow that answered `'big'` for `Infinity` answered `'small'` in its replay, with nothing to say why. Only results are checked. An HTTP client's error often carries `maxBodyLength: Infinity` in its settings, and losing the whole error, the context or the input over that would cost more than the `null`; an outcome is compared with a replay's copied the same way. The check rides on the walk that already looks for an Error, so a result full of `null`s stays on the quick path.
 - An instance of a class with an arrow-function field, which `structuredClone` refused, was once kept as it was, so the trace held the object the run held, and `redact` was handed it: one that deleted a password in place changed what the run's `next` received, the incident below. A JSON copy rebuilds every instance as plain data.
 - `redact` is handed the copy, so a redact that deletes a field in place never reaches the run, and what it returns is copied into the same form, so a `Date` or an `undefined` field it leaves reads the same from memory as from storage. With no `redact` there is nothing to copy again, since the first copy is in that form already, so `redactCopy` returns it as it is; the default is known by identity (`noRedact`), and a caller's `redact` that returns its argument is still copied, since it may have changed the value in place. One written as `delete value.password` once saved users without a password, but only while recording was installed.
 - Replay copies on the way out, in `entryToOutcome`, so a replayed step or a caller that mutates a value cannot change the next replay. A trace built by hand can hold a value JSON cannot encode, which no recorded trace does, and the replay stops there with a `ReplayError` naming the entry rather than a bare `TypeError`.
@@ -547,8 +565,9 @@ Without a copy, a later step that mutates a returned object rewrites what the tr
 
 ### `redact` sees everything a trace holds
 
-`redact` sees results, serialized errors, the trace's own `initialInput` and `context`, how the run ended, and the run's failed undos, told apart by its `kind` argument and, for the outcome, its `name`. **Keep that coverage complete if the trace format grows a field**, since a field `redact` cannot see is a field that leaks.
+`redact` sees results, serialized errors, each Command's `meta`, the trace's own `initialInput` and `context`, how the run ended, and the run's failed undos, told apart by its `kind` argument and, for the outcome, its `name`. **Keep that coverage complete if the trace format grows a field**, since a field `redact` cannot see is a field that leaks.
 
+- A Command's `meta` has a kind of its own, `'meta'`, and is left out unmarked when it cannot be recorded; see [An entry says when it started and what its Command said of itself](#an-entry-says-when-it-started-and-what-its-command-said-of-itself).
 - `undoFailed`, which `Undo` added, goes through `recordError` as an `'error'` named after the Command that failed in the undo, else the last Command it ran, else `'undo'`, so a `redact` that masks errors by kind covers it unchanged and the error stays an `Error` through it. One `redact` throws on, or whose copy throws, keeps its `name` and `path` and is marked `unrecorded` in place of `error`. The list is data for whoever reads the trace, and a replay ignores it. It is not counted against `maxEntries`, since it holds one item per failed undo, and the steps of an undo that ran a Command are entries under its `u/` path as well.
 
 - An absent `initialInput` or `context` stays `undefined`, so a redact that spreads its argument cannot invent an empty object.
@@ -807,6 +826,7 @@ Under `settled`:
 
 - The example ships in the package under `examples/`, through the `files` list, so an application can copy it from `node_modules`. `exports` offers only `index.js`, `flight-recorder.js` and `testing.js`, so the example cannot be imported as part of the library.
 - All three have suites, so edit them only with `npm test`.
+- `examples/recovery-job.js` is the recovery job the failures guide teaches, whole and typed, to copy. It was in the guide until December 2026, as a block of 82 lines followed by a test of 95, which buried the idea. The guide now shows the parts a reader has to understand, with the lease, the check for a saved booking and the page to a person kept in, since a copy without one of those refunds a finished booking, undoes a running one, or tells nobody. The long test is the example's suite. The guide and the file say the same thing twice, so change them together.
 - Each ships a declaration file beside it, the testing helpers too, which `scripts/js-declarations.js` writes from its JSDoc, and a test fails when one differs from what it writes. They shipped as JavaScript alone until 0.22.0, so a TypeScript project that copied one needed `allowJs`, which also type-checked the copy under its own settings: the telemetry example's SDK imports then failed a project without the SDK installed. A TypeScript reader raised it in every October 2026 DX round. Generating the declarations keeps them in step with the code. `startTelemetrySdk`'s JSDoc declares its result as what a caller uses, `{ shutdown() }`, since the SDK's own type would put the SDK back in every declaration that imports it, and each optional field is declared `T | undefined`, as `index.d.ts`'s are.
 - Each exports a function that returns a configuration (`telemetryHooks`, `recordingHooks`), which is the form that composes, and one that installs it (`enableTelemetry`, `enableRecording`). Nothing happens on import.
 - The example imports the library as `'pure-effect'`, which resolves to this repository through `package.json`'s `exports`, so a copy runs as it is in a project that installs the library. The examples imported `'../index.js'`, so every evaluator's copy failed with `Cannot find module`. A test imports the example from such a project.
@@ -852,11 +872,23 @@ The maintainer's choice, made in December 2026, before 1.0, with [The wrapping h
 - `kind` is the run's kind as `sample` counts it, which `sink` already got. The rule now reads a settled `Parallel`'s decisions, so a `keep` without it would copy a library rule.
 - `recordingHooks` refuses a `keep` declaring more than two parameters, as `checkConfiguration` refuses such a wrapping hook: one written for the older shape would read `run` as its entries and throw on every run, each throw reported to `onSinkError`.
 
+### The flight recorder refuses an option it does not read
+
+`recordingHooks` took its options apart and ignored the rest, so `{ redcat }` recorded every value unmasked and said nothing, though `REFERENCE.md` said every options argument refuses a name it does not read. An agent in a December 2026 DX round found it by probing. A `redact` that was not a function was worse placed still: the recorder inside refused it as each run started, which rejected the run. Both are now refused as the hooks are built, by `checkRecordingOptions`, a small copy of the core's `checkOptions`, which `index.js` does not export. A new option gets a rule in `optionRules`, or the hooks refuse it.
+
+### A report says which run it is about
+
+The maintainer's choice, made in December 2026, before 1.0. `onUndoFailed` was `(failures, flowName)` and `onSinkError` `(error, flowName)`, and in that month's third DX round two agents of four had a failed-refund alert they could not trace to a request. Both take the run second, as `keep` does: `{ flowName, context }`, so the next thing they need is a field.
+
+- `context` is the live object, as a hook's `step.context` is, not the trace's redacted copy: a report runs in the application, which has it already. `flowName` is `''` for a run with none, as `keep`'s is.
+- `onWarning` keeps `(message, flowName)`: it warns once per flow, not about a run.
+- Nothing refuses a handler written for the older shape, since both shapes take two arguments: in JavaScript one prints `[object Object]`, and TypeScript refuses one that types `flowName` as a string.
+
 ### A settled batch that collected a `Failure` counts as failed
 
 The maintainer's choice, made in December 2026. A settled `Parallel` hands its failures to `next`, so a batch whose items failed ends in a `Success` with nothing thrown, and the flight recorder counted it `succeeded`: kept only as a baseline, if at all. A round 4 DX agent named it what it hated most, since the README recommended a `keep` that read the result, and `keep` cannot be given with `sample`, so keeping those runs meant giving up the default shares and the baseline.
 
-- A settled `Parallel` that ends uncancelled with a branch that collected a `Failure`, returned or from a Command that threw, records `failed`, those branches' indices in array order, in its decision. It is absent when none failed, so a decision that holds no news is unchanged, as `threw` is absent unless a branch threw. A cancelled decision has none: a stopped batch's run already ends in a `Failure`.
+- A settled `Parallel` whose `next` gets a `Failure`, a batch `stopIf` stopped included, returned or from a Command that threw, records `failed`, those branches' indices in array order, in its decision. It is absent when none failed, so a decision that holds no news is unchanged, as `threw` is absent unless a branch threw. A `Parallel` that is not settled, and one an enclosing `Parallel` cancelled, has none, since its `next` gets no outcomes.
 - The flight recorder's `onStep` reads `failed` off the decision `op` returns, and counts the run `failed` unless it is `undoFailed` or `threw`, which take precedence as before. It reads the decision as a hook rather than scanning the trace's entries, so it needs no path and still sees a decision `maxEntries` dropped.
 - Indices, not errors, so `redact` has nothing new to see and the decision stays free of user data.
 - A replay does not check `failed`. Which branches failed is what the flow computed from the answers the trace holds, and a replay proves the Commands, not what the flow computes (see [Recording and replay](#recording-and-replay)). A replay that ends differently says so through `changed`.
@@ -864,9 +896,24 @@ The maintainer's choice, made in December 2026. A settled `Parallel` hands its f
 
 A run with no `flowName` gets a warning too, once, kept or not, since the name decides how runs are counted as well as where their traces go: every unnamed run shares `''`, so `sample`'s shares, the baseline and `perMinute` pool across flows. In the third December 2026 DX round an agent found that only from its trace filenames. Defaulting the name to the flow's function name was weighed and dropped. A run is handed a built flow, and `effectPipe`'s result does not carry the name of the `const` it was assigned to, so only a named generator function would have one, and a bundler that renames functions, or a refactor, would move a flow's runs into another bucket without a word. A Command's name falls back to its function's, but replay refuses an unnamed one and the flight recorder warns about it, for the same reason.
 
+### The journal writes steps down as they happen
+
+The maintainer's choice, made in December 2026. The recorder keeps a run's entries in memory until the run ends, so a killed process left no trace of the runs it was in the middle of. In that month's isolated DX round, three of four agents killed their own process as a rehearsal, found nothing stored, and wrote a step log by hand.
+
+- `journal` is a callback, not a file writer: where a crash record can live depends on the deployment, and the flight recorder already leaves storage to `sink`. It costs `index.js` nothing, since the recorder builds each entry, through `redact`, as its step ends.
+- It is synchronous. A step's start has to be on disk before its I/O, and an awaited write would delay every step and could still be pending at the kill. One that returns a Promise is warned about rather than refused, since the run has already begun.
+- `unfinishedRuns` ships because working out which steps were in flight copies library rules: which entry closes which start, that branches share one list of entries, and that a step past `maxEntries` ended though it has no entry, which is what the `'dropped'` event says.
+- `'start'` carries the Command's `meta`, since a killed charge is only worth finding if someone can say whose it was. It is written before the entry exists, so `redact` gets a journaled Command's `meta` twice, once for each. The flight recorder packs it through a `recorder` of its own, as an input (`recordedMeta`), because the copying and the rules for a `redact` that throws are private to `index.js`, and an export for one caller would be public.
+- The trace `unfinishedRuns` rebuilds holds `inFlight` itself, as well as the run beside it, since a trace is often stored and replayed alone. A replay of one stopped at the step in flight with the message for any step a trace lacks, which blamed a veto or a changed flow and suggested `onMissing: 'execute'`, the one thing not to do with a charge that may have gone through. In December 2026's DX rounds four agents read it as a fault in the replay. Such a stop is still a `ReplayError`, marked `recordingEnded`, so `timeTravel` says where the recording stops rather than that the replay failed. A flow that asks for another Command where one was in flight is a `TimeParadox`, under `'execute'` too, as for a recorded step. Entries dropped under `maxEntries` are still blamed first for a step that was not in flight, since the run may have passed it.
+- The guide's example names each file after its process, reports only files whose process is gone, and moves each one it reported. Its first version read every file in the folder and left all of that to a list of warnings below it, and in two DX rounds in a row agents wrote a journal that would report another process's live runs as crashed. A file with the reader's own process ID counts as a dead run's, since a container's process often gets the same ID at every start. It stays an example rather than a shipped file writer, for the reason above.
+- `'end'` is written after the sink, so a process killed while storing a trace leaves the run in the journal.
+- A failing journal is reported once per run, not per step, since a full disk fails every write. Later events are still tried: a missing entry only makes its step look in flight, which the docs say may or may not have happened.
+- A run whose first line is missing is listed rather than skipped, since leaving out a crashed run is the failure the journal exists to prevent. Its trace names its input and context as `unrecorded`, so `timeTravel` refuses it instead of rebuilding the flow from `undefined`.
+- It is for diagnosis, never for resuming. In the spike, replaying a journal's trace with `onMissing: 'execute'` did finish a simple run, but it charged again, charged a card number `redact` had masked as `***`, and refused a run killed inside a `Retry`, whose further attempts never run live. Durable execution also needs shared storage, an owner per run and something to restart the work, which is another product.
+
 ### The testing helpers
 
-`pure-effect/testing` holds `assertStep`, `assertCommand`, `answers` and `assertReproduced`, for tests only. It imports `'./index.js'`, as the flight recorder does, and its declarations are generated from its JSDoc.
+`pure-effect/testing` holds `assertStep`, `assertCommand`, `answers`, `everyRun` and `assertReproduced`, for tests only. It imports `'./index.js'`, as the flight recorder does, and its declarations are generated from its JSDoc.
 
 Why it exists. In the November 2026 DX experiments, four agents each built a project with the library from the package alone. All four wrote their own Resolvers, answering by Command name and handing out lists with `shift()`. Both TypeScript agents copied the README's `assertStep` and `assertCommand` into a helpers file. Three told `Parallel` branches apart with a regex over `step.path` or a label built into `meta.name`. Each copied a rule or a format the library owns, which is the bar for a helper (see [A helper ships only when users would otherwise copy a library rule](#a-helper-ships-only-when-users-would-otherwise-copy-a-library-rule)). With the helpers shipped, a second round of four agents wrote no Resolver from scratch, copied no helper and parsed no path.
 
@@ -882,6 +929,19 @@ Why it exists. In the November 2026 DX experiments, four agents each built a pro
 - **`assertReproduced` checks the four things a replay of a trace can get wrong at once:** a `TimeParadox` or `ReplayError` in its result, an `unreached` step, an outcome that changed, and no outcome to compare. Every incident test the outcome experiments wrote repeated those checks by hand, and forgetting one passes silently, as `changed ?? null` did (see [A trace can record how the run ended](#a-trace-can-record-how-the-run-ended)). It tells a fault by `name`, as the README tells a test to, since the marks are internal.
 
 `branches` is on every step a Resolver gets, not only in `answers`, since the path's format belongs to the core. `branchesOf` reads it, beside `stepInfo`, which hands the same list to `onStep`, and `runParallel`, which writes the `p` segments, names it and `nodesAlong`.
+
+#### `everyRun` checks a rule over every run
+
+It came from asking what this library should have in place of runtime contracts (see [No contract API](#no-contract-api)). The rule worth checking is about a whole run, such as "a failed run refunds what it charged", which no single step can assert, and a flow that runs with no I/O can be run every way it can go. A December 2026 prototype over the failures guide's booking flow caught four planted bugs, and found that `chargeWithRetry` skips the refund when a charge that timed out is declined on the retry, so the guide now states the gateway rule that example relies on.
+
+- **It ships because users would otherwise copy library rules:** how to answer an undo's start, which the prototype got wrong at first, how to tell a stopped replay from the flow's own failure, and how to find every run without missing one.
+- **`outcomes`, not a table as `answers` takes.** A list there means in turn, and here it means any of these, so it sits under a key of its own.
+- **Fewest departures first.** Each run branches from an earlier one by changing one outcome, and the queue is first in, first out, so the first run to break the rule is one of the simplest that do.
+- **Nothing passes unchecked.** More runs than `maxRuns` fails rather than checking a part. The count is checked as each Command is asked for, since a loop whose first outcome never ends it would otherwise never end the run. A name no run asked for fails, since a misspelt one would leave its outcomes untried. A `check` that returns a boolean is refused, since `({ result }) => result.type === 'Success'` would pass every flow.
+- **A flow must do the same thing again.** A run is found by the outcomes that lead to it, so one that asks for a different Command after the same answers would leave runs untried, and it is refused.
+- **`check` gets a copy of `asked`,** since later runs are compared with the original.
+- **One finishing order for a `Parallel`.** Refusing a `Parallel` would lose useful checks, and trying every order multiplies the runs again, so the limit is documented instead. Random inputs are left to a property-testing library, which can call `everyRun`, and no rule ships ready-made.
+- **The cap of 10,000** came from measuring: a flow of eight steps with two retries each has 9,841 runs, which took 1.6 seconds on a laptop.
 
 ## Settled decisions
 
@@ -910,7 +970,7 @@ The earlier decision rested mostly on surprises. A decision written inline is re
 
 ### No catch
 
-An `Attempt` node was designed and rejected. Catch brings non-local control flow into a design whose point is explicit data flow. And every motivating case but one was already expressible, as the README's `Which Errors Are Data` section shows: an outcome the flow handles is data that a `next` branches on, and `Failure` means abort.
+An `Attempt` node was designed and rejected. Catch brings non-local control flow into a design whose point is explicit data flow. And every motivating case but one was already expressible, as the `Which Errors Are Data` section of `guides/failures.md` shows: an outcome the flow handles is data that a `next` branches on, and `Failure` means abort.
 
 The exception, recovering from `Retry` exhaustion inside the flow, became `Retry`'s per-use `onExhausted`, for three reasons:
 
@@ -942,7 +1002,9 @@ It was dropped for what it does to the design:
 - What `next` receives would depend on how its Command was built, so a reader would have to look elsewhere to know whether it gets a result or an outcome.
 - Catching inside the Command's function is still needed to retry some errors and handle others as data, so it would be a second way to handle an I/O error, not a replacement.
 
-An I/O error the flow handles is caught inside the Command's function and returned as data, as the README's `Which Errors Are Data` shows.
+An I/O error the flow handles is caught inside the Command's function and returned as data, as `Which Errors Are Data` in `guides/failures.md` shows.
+
+A flow that has to try something else after a whole flow ended in a `Failure` runs that flow as the only branch of a settled `Parallel`, whose `next` gets the outcome as a value. It needs nothing new, but in two DX rounds an agent had to work it out, so `guides/failures.md` teaches it in Trying something else after a `Failure`. It is not a catch: the branch is a boundary, so its undos have run by then, and the decision sits in the step that reads the outcome.
 
 Since November 2026 `retryIf` covers the third reason's case, retrying some errors and handling others, without a catch in the function. The first two reasons still keep the settled Command out: `retryIf` is written on the `Retry`, where a reader looking for how a failure is handled already looks, and `next` still receives a result and nothing else.
 
@@ -964,14 +1026,19 @@ The maintainer's choice, made in December 2026. `settled` decided for every fail
 
 How it works:
 
-- `stopIf(error, index)` is asked about each branch that fails, with what a `next` returned or what a Command threw, and the branch's index. `true` stops the batch exactly as a `Parallel` without `settled` stops, and `false` collects the failure. So a stop adds no new behaviour to learn: the others are cancelled, `next` is skipped, the undos are handed on, and an I/O fault is retried by an enclosing `Retry`.
-- It needs `settled: true`, refused when the `Parallel` is built otherwise, since without `settled` every failure already stops the batch. In TypeScript the overloads with a `stopIf` add the branches' errors to the `Parallel`'s error, which a settled one without it leaves out.
+- `stopIf(error, index)` is asked about each branch that fails, with what a `next` returned or what a Command threw, and the branch's index. `true` cancels the others, `false` lets them go on, and either way `next` gets every outcome. So `settled` has one rule, that `next` decides what a failure means, and `stopIf` only decides when to stop starting work.
+- It needs `settled: true`, refused when the `Parallel` is built otherwise, since without `settled` every failure already stops the batch. In TypeScript one pair of overloads types a settled `Parallel` with or without it, since both leave the branches' errors out of the `Parallel`'s error.
 - It is not asked about a branch that fails after the batch was cancelled, whose failure is usually the cancellation itself.
 - A throw from it, or an answer that is neither `true` nor `false`, rejects the run, as with `retryIf`. It is held as that branch's throw, so the other branches are cancelled and settle before the rejection, as with any throw in a branch.
-- A replay asks it too, unlike the timing it otherwise replaces, since it decides what the flow does. A recorded stop it no longer agrees with, and a recorded collected failure it now stops on, are each a `TimeParadox`. Handed back as recorded, the first would replay as the run's `Failure` and hide a flow that now carries on. It gets the error as the trace holds it, so one that decides by class is a sharp edge, as `retryIf`'s is.
+- A replay asks it too, unlike the timing it otherwise replaces, since it decides what the flow does. A recorded stop it no longer agrees with, and a recorded collected failure it now stops on, are each a `TimeParadox`. Handed back as recorded, the first would replay branches as cancelled that would now run. It gets the error as the trace holds it, so one that decides by class is a sharp edge, as `retryIf`'s is.
+- The decision holds `asked`, the branches it was asked about in order, and a replay asks about the same ones in that order, once every branch has settled. A replay used to ask about the stopping branch alone, so a `stopIf` that stopped on the second failure counted one and ended in a `TimeParadox`; an agent found it in December 2026. For a batch that collected every failure it asked in the replay's own order, which a rule such as two of the same error in a row could tell apart.
+- Asking about every failure also catches a `stopIf` that would now stop earlier than the run did, a `TimeParadox` that used to be missed. A failure the run did not have is asked about last. A decision without `asked`, or with a list that does not end at the branch that stopped the batch, is checked as before.
+- Passing `stopIf` the failures so far was put off until someone needs it: it adds to the API, and rests on `asked` to replay. A count kept outside the flow still carries over between runs, which the docs say.
 - A throw from your own code in a branch still rejects a settled batch, since `settled` collects outcomes, not mistakes.
 
 It is named `stopIf`, not the `stopOn` the agents proposed, because it is the counterpart of `retryIf`: a predicate on an error that decides what a node does next. Two alternatives were rejected. Teaching the check-first pattern in the docs leaves the branches already running going. Letting `settled` take a function would cost the typing that reads `settled: true` as a literal to type what `next` receives.
+
+In 0.26.0 a stop ended the `Parallel` as one without `settled` ends: `next` was skipped and the stopping `Failure` was the result. The maintainer changed it later in December 2026. Four DX agents in three rounds lost the results of the branches that had finished: two rebuilt their report from the database, one wrote a loop over chunks instead, and one left the option out for a hand-written breaker. Its costs were weighed and accepted. A flow that relied on the stop to end it now carries on unless its `next` checks, with nothing to report the change; but that `next` already has to handle failures, and the stopping one is among them. And an enclosing `Retry` no longer tries a stopped batch again, since the batch succeeded; a `Retry` inside each branch does. Rejected: a separate `onStop(error, outcomes)`, which breaks nobody but adds a callback and keeps two rules for `settled`, and outcomes on the `Failure`, which carries only its error.
 
 The fuzz test gives every other settled `Parallel` a `stopIf`, chosen by its id rather than by a draw, so every seed still builds the flow it did.
 
@@ -1058,7 +1125,7 @@ The guide's branch section now wraps each branch in `Undo`, with an undo that re
 
 The awkward part of the local join, an argument trailing far from its function, is answered by naming the join as a step, as the README's `withCustomer` does. A lookup written in place joins in its Command's own `next`.
 
-Two other shapes were rejected too. A builder that accumulates named results (`bind`, as fp-ts and Effect-TS do it) is the accumulator the README warns against. And direct style, written as an async function with `await run(name, fn)` steps, gives up the guarantee that a replay does no I/O, since a stray `await` would run for real.
+Two other shapes were rejected too. A builder that accumulates named results (`bind`, as fp-ts and Effect-TS do it) is the accumulator `guides/writing-flows.md` warns against. And direct style, written as an async function with `await run(name, fn)` steps, gives up the guarantee that a replay does no I/O, since a stray `await` would run for real.
 
 ### No flows written as one function
 
@@ -1072,7 +1139,7 @@ It was dropped because its syntax hides how it runs:
 - It copied every answer on every run, which took a 5,000-step loop of object answers to 7.8 s, against about 1 ms through `next`.
 - It lost the error union in TypeScript, hid the data a flow is, which is what the README teaches, and left two styles for the docs to carry.
 
-Newcomers from `async`/`await` get the README's `Coming from async/await` section instead, which maps what they would write to the flow that does the same.
+Newcomers from `async`/`await` get the `Coming from async/await` section of `guides/writing-flows.md` instead, which maps what they would write to the flow that does the same.
 
 `effectGen` is the generator form this section's spike lacked. It advances its body live, so code in it runs once per run rather than once per step; it copies no answers, keeping them as a shared list; and it keeps the error union in TypeScript. It also keeps the two habits `flow(fn)` needed guards against loud: an `async function*` is refused, and a `catch` that recovers rejects the run.
 
@@ -1080,7 +1147,7 @@ Newcomers from `async`/`await` get the README's `Coming from async/await` sectio
 
 `Loop(start, pass)`, whose pass returned `Again(state)` to go round again or took a separate `while` condition, was proposed and dropped before it was built. It removed the self-call from a loop whose passes need each other's answers. But it read no more like the loop a newcomer from `async`/`await` would write than the recursion it replaced, and `Again` would have been a seventh node type for `chain` and the interpreter to carry.
 
-The README teaches a loop as a generator flow's `for` loop with `yield*`, the loop a reader coming from `async`/`await` already writes; each pass gets its own path in the trace. It once led with a pipeline's two parts, a step that gets the list and then `Parallel(list.map(f), { limit: 1 })`, and showed the `for` loop after; leading with the `for` loop made the section shorter as well as closer to that code.
+`guides/writing-flows.md` teaches a loop as a generator flow's `for` loop with `yield*`, the loop a reader coming from `async`/`await` already writes; each pass gets its own path in the trace. It once led with a pipeline's two parts, a step that gets the list and then `Parallel(list.map(f), { limit: 1 })`, and showed the `for` loop after; leading with the `for` loop made the section shorter as well as closer to that code.
 
 - The `Parallel` stays, for a pipeline and for what a `for` loop cannot do: running items at the same time, and keeping going past a failure, since a `catch` in a generator body cannot recover.
 - Cursor paging is a generator `do`/`while` loop, one page per step, so the trace records each page, a `Retry` repeats only the page that failed, and a flow test walks the pages. Before, that loop stayed an ordinary `async` function called from one Command, at the cost of one trace step holding the whole list, a `Retry` that started again from the first page, and a loop no flow test could see. A long paging loop holds little memory since a run an execution owns keeps no earlier answers ([Generator flows, judged by least surprise](#generator-flows-judged-by-least-surprise)).
@@ -1097,6 +1164,18 @@ Given `initialInput` and the recorded results, the flow runs the same way again,
 - A guardrail vetoes on the context or on `meta`, which `onBeforeCommand` receives.
 - A cache hook reads `meta`, which `onStep` gets in `step`, not recorded arguments.
 - Recording arguments would double a trace's PII surface for no replay benefit, since arguments are usually the sensitive half of a call.
+
+A Command's `meta` is recorded, since December 2026, and is not an argument: it is what the author chose to say about the step. See [An entry says when it started and what its Command said of itself](#an-entry-says-when-it-started-and-what-its-command-said-of-itself).
+
+### An entry says when it started and what its Command said of itself
+
+The maintainer's choice, made in December 2026, before 1.0. Agents in every DX round that month asked for start times or `meta` on an entry: a trace could not be lined up with a log, and several reads of one cache under one name could not be told apart.
+
+- `startedAt` is an ISO string, as the journal's `at` is, on each entry, an undo's decision included, and on the trace, where it is when its recorder was built, since each run has its own. `durationMs` stays measured with `performance.now()`, which a clock change cannot bend.
+- `meta` is stored without `name`, which the entry holds as `command`, and not at all when nothing else is in it. `timeTravel` prints it after the Command's name.
+- It is on by default, as `recordOutcome` is, since an option would be found after the incident that needed it. The cost is that a `redact` written before it does not know its kind, and people do put IDs and amounts in `meta`, so the changelog calls it breaking.
+- It has a kind of its own, `'meta'`, where the outcome has only a name. An outcome is a result or an error, so a `redact` for those covers it. A `meta` has neither's shape, and a `redact` that trims `cmdFetchWork`'s result by name would be handed its `meta` too.
+- One that cannot be copied, or that `redact` throws on or returns `undefined` for, is left out with no mark (`recordMeta`). `unrecorded` stops a replay, and a replay reads neither field, so a mark would cost a replay for a label. Returning `undefined` is also how a `redact` keeps `meta` out.
 
 ### A trace keeps data, not objects
 
@@ -1157,6 +1236,10 @@ Saving lines is not enough: `pair`, `Loop`, `flow(fn)`, `tap` and `observe` each
 `commandName` passed, since a test checking which Command a step is had to restate the identity rule, and a copy drifts from the one traces use.
 
 `assertStep` and `assertCommand`, the README's TypeScript walking helpers, stay a snippet readers copy. Shipped, it would have to throw its own error rather than use `node:assert`, since the library is not Node-only, and it would make the library part of how tests are written.
+
+### No contract API
+
+No precondition, postcondition or invariant option, weighed in December 2026. A check on a value is a step: a returned `Failure` for a case the flow expects, a plain `assert` for one that means a bug, which rejects the run. An option would be a second way to write that step, and users would have to learn which kind of failure it is. An invariant guards an object that changes over time, and a flow has none. Checks that can be turned off in production would let a replay do something the recorded run did not. A rule about a whole run is checked in a test, with [`everyRun`](#everyrun-checks-a-rule-over-every-run).
 
 ### The conveniences stay
 
@@ -1232,7 +1315,7 @@ Two alternatives were weighed. Dropping the input only from a settled `Parallel`
 
 ### Sharp edges are documented, not guarded
 
-Nine sharp edges are pinned by the `Documented sharp edges` suite, and each has a README Limitations entry:
+Nine sharp edges are pinned by the `Documented sharp edges` suite, and each has a Limitations entry in `REFERENCE.md`:
 
 - `Retry` repeating its whole wrapped tree.
 - A `Parallel` branch whose Command ignores its signal running to completion.
@@ -1244,7 +1327,7 @@ Nine sharp edges are pinned by the `Documented sharp edges` suite, and each has 
 - An undo that decides by an error's class, which decides differently in a replay, since a trace keeps an error as data, as `retryIf`'s edge does.
 - A step before a flow's first Command that changes its input, which a trace then records as changed. Those steps run as the flow is built, before `recordEffect` or the reference wiring copies the input. An October 2026 DX experiment found it with a generator body that ran `input.count++`; `effectPipe`'s first step does the same. Copying the input as every flow is built was weighed and dropped: every `effectPipe` and `effectGen` call records an input, nested ones included, so a `Parallel` over 5,000 items would copy 5,000 inputs whether or not the run is recorded, and `onRun` would have to be handed the copy rather than the caller's object. Copying only when a recorder is installed was dropped too, since `recordEffect` is handed a flow already built and the library cannot tell a recorder from any other hook, so the two ways of recording would hold different inputs.
 
-The suite also pins two pieces of `Undo` guidance that are not edges of the library: one `Undo` per step duplicating stock where the undos depend on each other, and a rejected run left to the guide's recovery job.
+The suite also pins a piece of `Undo` guidance that is not an edge of the library: one `Undo` per step duplicating stock where the undos depend on each other. A rejected run left to a recovery job is pinned by the suite of `examples/recovery-job.js`.
 
 A guard would have to ban legitimate trees, since the hazard is not visible in the data. Replay's refusal of `onMissing: 'execute'` on a capped trace is consistent with this: the trace records its own cap, so that guard bans nothing legitimate.
 
@@ -1294,7 +1377,7 @@ README snippets are code readers copy, and the `README examples` suite runs them
 
 How it runs them:
 
-- Every `js` block is extracted and executed as one program, with the Quick Start's definitions in scope, and everything outside the library stubbed, so every `assert` the README prints is live.
+- Every `js` block is extracted and executed as one program, with the Quick Start's definitions in scope, and everything outside the library stubbed, so every `assert` the README, a guide or `REFERENCE.md` prints is live.
 - Each block sees what the blocks above it in its section defined. Its scope sits inside the previous one's rather than sharing it, since two independent examples in one section both declare `result`.
 - It checks that blocks are found at all, since a regex that stopped matching would turn every check into a pass over nothing. It also checks that each block parses, and that every name imported from `'pure-effect'` is exported.
 
@@ -1309,7 +1392,7 @@ What a test can see: a tree walk checks which Command comes next, and a step's `
 Two shape rules keep documented pipelines honest, and the Quick Start follows both:
 
 - Every step accepts and returns the piped value. The email guard's `next` returns `Success(input)` rather than `Success(true)`, so `saveUser` receives the registration data. A guard that is already a Command threads the value at no cost, which is why no combinator is needed for it.
-- Prefer threading the value over `() => f(outer)`, without presenting it as a rule. Closing over an outer variable works in JavaScript, and the README says so. The cost is TypeScript's: a step that ignores its parameter constrains nothing about what produced it, so a changed upstream type raises no error. JavaScript examples have no type check at all, which is how the `Success(true)` bug shipped; the equivalent TypeScript is rejected with `'boolean' is not assignable to 'User'`.
+- Prefer threading the value over `() => f(outer)`, without presenting it as a rule. Closing over an outer variable works in JavaScript, and `REFERENCE.md` says so. The cost is TypeScript's: a step that ignores its parameter constrains nothing about what produced it, so a changed upstream type raises no error. JavaScript examples have no type check at all, which is how the `Success(true)` bug shipped; the equivalent TypeScript is rejected with `'boolean' is not assignable to 'User'`.
 
 ## Tooling and house rules
 
@@ -1344,7 +1427,11 @@ Its survivors are not a to-do list:
 
 Before calling a survivor new, apply the mutant by hand to the old code and the new and run the suite. A flip between runs is noise, and a mutant that survives both is an old gap rather than a regression. A survivor outside those classes is a behaviour no test pins, which is what the run is for.
 
-### `RULES.md` is generated from the README
+### `RULES.md` holds the rules, and its index is generated
+
+In December 2026 the rules moved out of the README, which became short (see [The README introduces](#the-readme-introduces-and-the-guides-teach)). `RULES.md` is now where they are written, between its markers, and `scripts/rules-file.js` writes only the task index around them. What follows is how it stood before, and why the file exists.
+
+The thirteenth rule, to keep the record a recovery job looks for outside the flow, was added later that month. Two of four DX agents saved that record in the flow's first step and gave each step its own `Undo`, so when one undo failed the next deleted the record. Both had read the guide, and one's `everyRun` rule passed with the bug in place, since it checked that each release was asked for and not that it worked. The maintainer named the cause: the record, not the separate undos, which are right wherever neither depends on the other. One `Undo` around the unit is for work that has an order of its own, such as moving stock, which is what the guide's `everyRun` example checks.
 
 `RULES.md` holds the README's twelve rules for writing a flow and an index of which README section covers each task. It ships in the package, and the first line of `index.d.ts` names it. `scripts/rules-file.js` writes it from the list between the README's `rules:start` and `rules:end` markers, pointing each link at `README.md`, and from the task index the script holds. A test fails when the file and the script disagree, and when a link names a heading the README lacks.
 
@@ -1354,7 +1441,7 @@ The README stays the one source. A copy edited by hand drifts, so the file is ge
 
 ### The size figure lives in one place
 
-The README's feature bullet states the minified, gzipped size in prose. Re-measure it with the size command in `CLAUDE.md` after changing `index.js`, and reword it when the number moves.
+The README's introduction states the minified, gzipped size in prose. Re-measure it with the size command in `CLAUDE.md` after changing `index.js`, and reword it when the number moves.
 
 The README has no size badge. `img.shields.io/bundlejs/size/pure-effect` was used until October 2026: it measured the latest published version with esbuild, the same tool, so it corrected itself after a publish. It was replaced by the Node version badge, `img.shields.io/node/v/pure-effect`, which reads `engines` from `package.json`, because a bundle-size badge at the top of the README signalled a frontend library, and this one is mostly used on servers, where the size matters for what it says about dependencies and cold starts rather than download cost. The bullet says that, and between a merge and a publish it no longer disagrees with a badge still showing the last release.
 
@@ -1366,7 +1453,7 @@ A correction to the README, the JSDoc, `CLAUDE.md` or this file changes nothing 
 
 So a docs change that ships with a behaviour change goes unmentioned in both, and one that ships alone gets no changelog entry. A commit that changes only documentation still needs a message, and it says why the docs changed.
 
-A new file the package ships is the exception, an October 2026 choice of the maintainer's made for `RULES.md`. A user can act on it, by pointing a coding agent at it or copying it into the agent's instructions, and the changelog is how someone upgrading learns it is there. A rewrite of a file that already shipped still gets no entry.
+There is no exception for a new documentation file the package ships. From October to December 2026 there was one, made for `RULES.md`, on the grounds that a user could act on such a file. The maintainer ended it in December 2026, from 0.27.0 on. Earlier sections keep their documentation entries, since a published section stays as it was released.
 
 ### The library is Pure Effect in prose
 
@@ -1382,6 +1469,8 @@ Someone upgrading reads each section from the top and may stop before its end, s
 
 Among breaking changes, one that fails silently comes first. A break the compiler or a runtime error reports announces itself the first time the reader builds or runs their code, so missing its entry costs them little. A silent one only shows as wrong behaviour, so its entry is the only warning they get. In 0.22.0, moving `flowName` out of the context left a JavaScript run unnamed with no error, so it comes before `Error` joining the result's error type, which reaches more users but fails to compile. The new `onRun` order is reported too: an old hook's `op()` call throws a `TypeError`, since `op` now holds the run's name. Within each group, the change more users meet comes first. A published section stays as it was released, since readers and tools may already link to its entries.
 
+The sections follow the same idea, the maintainer's choice of December 2026, from 0.27.0 on: a release with a breaking change puts `Changed` before `Added`, since someone upgrading needs what might break before what is new. Any other release puts `Added` first. Keep a Changelog sets no order.
+
 ### Changelog entries are short and plain
 
 The maintainer's choice, made in October 2026. Entries had grown into paragraphs that retold each fix, and the longest in 0.20.0 ran to six sentences. Someone upgrading scans for what changed and what they must do, so an entry is a plain sentence and at most one more; why the code changed belongs in this file. Every entry had opened with a bold sentence, and bold on every line marks nothing, so only a label such as `Breaking:` is bold, beside the Added, Changed and Fixed headings. Earlier sections were left as published, and the rule holds from 0.20.1 on.
@@ -1390,7 +1479,7 @@ The maintainer's choice, made in October 2026. Entries had grown into paragraphs
 
 Write each paragraph and list item as one line, and let the editor wrap it, since hard breaks turn a one-word edit into a reflowed paragraph. `proseWrap: never` unwraps anything that arrives wrapped, but write it unwrapped in the first place. Code blocks and table rows are untouched.
 
-### No jargon in the README or `REFERENCE.md`
+### No jargon in the README, the guides or `REFERENCE.md`
 
 A reader meets the library there, and should not need vocabulary from functional programming, from the interpreter's internals, or from `CLAUDE.md` and this file.
 
@@ -1408,15 +1497,23 @@ The names the library exports are not jargon (`Command`, `Retry`, `Parallel`, `R
 - No catch, not no catch combinator.
 - Runs at the same time, not concurrently, wherever nothing turns on the distinction.
 
-`grep -rniE "thunk|combinator|monad|kleisli|effect tree|fan-in|fan-out|short-circuit|cooperative|imperative shell|arity|stamp" README.md REFERENCE.md` should print nothing.
+`grep -rniE "thunk|combinator|monad|kleisli|effect tree|fan-in|fan-out|short-circuit|cooperative|imperative shell|arity|stamp" README.md REFERENCE.md guides/` should print nothing.
 
 Abort is kept out because JavaScript gives it a meaning of its own, `AbortSignal` cancelling; all four agents that built from the published package with no instructions flagged the README's "a `Failure` means abort" as clashing with it. `CLAUDE.md` and this file keep it for the kind of failure, where it is defined. The same study found "walk" used for two things and defined for neither, so a term the README coins is defined where it first appears, and means one thing.
 
-A precise term may stay if the plain words follow it in the same breath, as `idempotent (safe to run more than once)` does in the Retry section. A term that needs a gloss every time it appears is one the README should not use. The precise words are fine everywhere else: `CLAUDE.md`, this file, JSDoc, code comments and test names.
+A precise term may stay if the plain words follow it in the same breath, as `idempotent (safe to run more than once)` does. A term that needs a gloss every time it appears is one the README should not use. The precise words are fine everywhere else: `CLAUDE.md`, this file, JSDoc, code comments and test names.
 
-### The README teaches, and `REFERENCE.md` holds the rules
+### The README introduces, and the guides teach
 
-`README.md` teaches each feature: how it works, what to do, one example, and a closing link to its rules. `REFERENCE.md` holds the API and every exact rule, edge case and "what happens when", by feature. A rule's full statement lives there once. Three kinds of short restatement stay, each with its own job and each linking to the full statement: the twelve Rules for Writing a Flow (and so `RULES.md`), a Limitations entry, and a guide's advice on what to do, such as "wrap only the Command that fails". What leaves a guide is the precise detail behind the advice: exactly which functions get the signal, how a fallback is typed, how each kind of entry is recorded. Both files ship, and `REFERENCE.md` keeps the API entries' headings, so their anchors survived the move.
+The maintainer's choice, made in December 2026. The README was 993 lines and 73,043 bytes, after five guides had already moved out. It listed four of the building blocks in one sentence, explained pipelines and generators side by side in five sections, and repeated the same warnings in several places. It is now one example, a card per building block, six common workflows, the hazards that cost money or data, and links.
+
+- `guides/writing-flows.md` took Coming from async/await, generators and pipelines, the context, `Parallel`, composing and loops. `guides/testing.md` took testing. `guides/failures.md` took `Retry`, and already covered what the README said about `Undo`. Limitations went to `REFERENCE.md`.
+- The README's examples are pipelines, with one `effectGen` card as the alternative, and `guides/writing-flows.md` teaches generator flows. A draft led with generators; the maintainer found them ugly, since `yield* step(...)` repeats on every line, and the earlier decision to keep the Quick Start a pipeline stands.
+- Two later sections describe the README before this change: Five guides, and the orientation sections.
+
+### `REFERENCE.md` holds the rules
+
+A guide teaches each feature: how it works, what to do, one example, and a closing link to its rules. (The README did until December 2026.) `REFERENCE.md` holds the API and every exact rule, edge case and "what happens when", by feature. A rule's full statement lives there once. Three kinds of short restatement stay, each with its own job and each linking to the full statement: the thirteen Rules for Writing a Flow (in `RULES.md`), a Limitations entry, and a guide's advice on what to do, such as "wrap only the Command that fails". What leaves a guide is the precise detail behind the advice: exactly which functions get the signal, how a fallback is typed, how each kind of entry is recorded. Both files ship, and `REFERENCE.md` keeps the API entries' headings, so their anchors survived the move.
 
 The split reversed the rule below, in October 2026. The maintainer, trying to understand how a feature worked, kept meeting reference-level detail in the middle of its explanation, such as three paragraphs on exactly which Command functions receive the `AbortSignal` straight after cancellation is explained. Both DX rounds that month named the README's size, 129,329 bytes, as their top complaint. A survey found about 18 KB of reference prose outside the API Reference, about 7 KB of it inside guide sections, and four rules stated three times each, in a guide, the API Reference and Limitations: the signal rule, naming Commands, a trace keeping data rather than objects, and `Retry` repeating what it wraps. With nothing saying which statement was the authoritative one, a reader could not tell where to look.
 
@@ -1425,6 +1522,12 @@ The rule it replaced, as it stood until then:
 Each entry gives the signature, what it returns, and one line per option, parameter or rule. Where a guide section already teaches something, the entry links to it rather than teaching it again. Explanations live in the guide sections, and reasons in this file.
 
 The entries had grown into prose that re-taught the guides, a quarter of the README, which a cold DX evaluation called accurate throughout but dense. Rewritten this way, they lost a sixth of their words, and a rule such as one of `onStep`'s became a line a reader can find. A new option gets one line in its entry, and whatever more it needs goes in the section that teaches it.
+
+### No block over about 50 words
+
+The maintainer's choice, made in December 2026. After the README became short, a DX round still scored the docs 7.5, and all four agents called the guides or `REFERENCE.md` long or dense; none named the README. `REFERENCE.md` had 102 paragraphs, bullets and table cells over 50 words, the longest 164, since each new rule had been added to the end of an existing bullet.
+
+So a paragraph, bullet or table cell in the README, `RULES.md`, the guides and `REFERENCE.md` holds about 50 words at most. A bullet that needs more becomes a nested list with one rule per item, and an object's fields get a line each. The limit is a guide for the writer, and no test enforces it. A sentence cut to fit must keep its condition: a shorter rule that is wrong is worse than a long one.
 
 ### Five guides hold what the README moved out
 
@@ -1436,7 +1539,7 @@ The maintainer's choice, made in November 2026. All four agents in that month's 
 - `RULES.md` links a task to the guide when both a guide and the README have the heading, since the guide is where it is taught.
 - The guides ship in the package, since an agent or a reader who has only `node_modules` follows the README's links there.
 - The failure guide was moved to gather a subject, not to shrink the README. What to do when a Command may fail was spread over Rule 1, Rule 6 and two sections, with the undo pattern a third, under `Parallel`, and an agent in the first round shipped a stock leak for not connecting the undo pattern to its case. A second round, after the first four guides, left the docs score where it was in all four reports, so size was not what readers were missing. The README keeps the short form, the Quick Start's third step and the rules, each linking to the guide.
-- The other sections on building flows stay in the README, with Getting started, since every task in both rounds needed them.
+- The other sections on building flows stayed in the README until December 2026, with Getting started, since every task in both rounds needed them.
 - The Quick Start stays a pipeline, and gained one sentence pointing a TypeScript reader to the section on types, since both TypeScript agents reported hunting for it. Leading with generator flows was weighed and declined.
 
 ### The README's orientation sections stay short

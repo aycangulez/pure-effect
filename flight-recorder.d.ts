@@ -14,6 +14,15 @@ export function recordingHooks(options?: RecordingOptions): EffectConfiguration;
  * @param {RecordingOptions} [options]
  */
 export function enableRecording(options?: RecordingOptions): () => void;
+/**
+ * Reads back what `journal` was handed and rebuilds each run that never ended, oldest first: the trace of the steps it
+ * finished, and the steps it was in the middle of. A run still going in a live process looks the same as one that died.
+ *
+ * @param {Iterable<string | JournalEvent>} events - The journal's lines, or the events themselves. A line that is not
+ *        a journal event, such as one cut short as the process died, is skipped.
+ * @returns {UnfinishedRun[]}
+ */
+export function unfinishedRuns(events: Iterable<string | JournalEvent>): UnfinishedRun[];
 export type RecordingOptions = {
     /**
      * - Receives each kept trace, to
@@ -62,17 +71,24 @@ export type RecordingOptions = {
      */
     sample?: SampleOptions | undefined;
     /**
-     * - Receives an error thrown by `keep` or
-     * `sink`. Defaults to `console.error`.
+     * - Receives each step of every run as it starts and
+     * as it ends, to append to a file, so a process that is killed leaves behind what its runs were doing. Read
+     * it back with `unfinishedRuns`. It must be synchronous, since a write still pending when the process dies
+     * is lost. Off by default.
      */
-    onSinkError?: ((error: unknown, flowName?: string) => void) | undefined;
+    journal?: ((event: JournalEvent) => void) | undefined;
+    /**
+     * - Receives an error thrown by `keep` or
+     * `sink`, and the first `journal` throws in a run, with the run it happened in. Defaults to `console.error`.
+     */
+    onSinkError?: ((error: unknown, run: ReportedRun) => void) | undefined;
     /**
      * - Receives the
-     * run's failed undos with their live errors, once per run that had any, kept or not. Defaults to
+     * run's failed undos with their live errors, and the run, once per run that had any, kept or not. Defaults to
      * `console.error`, which prints the errors as the trace keeps them, after `redact`. A throw from it goes to
      * `onSinkError`.
      */
-    onUndoFailed?: ((failures: UndoFailure[], flowName: string) => Promise<void> | void) | undefined;
+    onUndoFailed?: ((failures: UndoFailure[], run: ReportedRun) => Promise<void> | void) | undefined;
     /**
      * - Receives a warning, once per flow, about a
      * kept trace that will not replay as recorded: it has no input, `maxEntries` cut it short, some of its values
@@ -106,6 +122,64 @@ export type RecordedRun = {
     kind: RunKind;
     entries: TraceEntry[];
     undoFailed: UndoFailure[];
+};
+/**
+ * Which run a report is about: its `flowName`, `''` for a run with none, and the context it ran with, the live object
+ * rather than the copy a trace keeps, so it has not been through `redact`.
+ */
+export type ReportedRun = {
+    flowName: string;
+    context: any;
+};
+/**
+ * What `journal` is handed, each with the `run` it belongs to, an ID of its own, and the time as an ISO string: a run
+ * starting, with its trace so far, a step starting, a step or a decision to undo recorded, one `maxEntries` left out,
+ * an undo that failed, and a run that ended, its trace stored if it was kept. All of it has been through `redact`.
+ */
+export type JournalEvent = {
+    run: string;
+    at: string;
+} & (
+    | {
+          event: 'run';
+          trace: TraceLog;
+      }
+    | {
+          event: 'start';
+          command: string;
+          path: string;
+          meta?: unknown;
+      }
+    | {
+          event: 'entry';
+          entry: TraceEntry;
+      }
+    | {
+          event: 'dropped';
+          path: string;
+      }
+    | {
+          event: 'undoFailed';
+          failure: NonNullable<TraceLog['undoFailed']>[number];
+      }
+    | {
+          event: 'end';
+      }
+);
+/**
+ * A run the journal holds no end for: its ID, when it started, the trace of what it finished, and the steps that had
+ * started and not ended. Such a step may or may not have taken effect.
+ */
+export type UnfinishedRun = {
+    run: string;
+    startedAt: string;
+    trace: TraceLog;
+    inFlight: {
+        command: string;
+        path: string;
+        meta?: unknown;
+        startedAt: string;
+    }[];
 };
 /**
  * The share of each kind of run to keep, from 0 to 1, a baseline of successful runs, and a cap. Every run is one kind: `undoFailed` if an undo in it failed, else
@@ -150,6 +224,19 @@ export type SampleOptions = SampleRates & {
     flows?: Record<string, SampleRates> | undefined;
 };
 export type RunKind = 'undoFailed' | 'threw' | 'failed' | 'succeeded';
+/**
+ * An event before the run and the time are added, for each kind of event on its own.
+ */
+export type Unstamped<E> = E extends unknown ? Omit<E, 'run' | 'at'> : never;
+/**
+ * What the hooks tell a run's journal.
+ */
+export type RunJournal = {
+    write: (event: Unstamped<JournalEvent>) => void;
+    started: (command: string, path: string, meta: unknown) => void;
+    deciding: (path: string) => void;
+    ended: (path: string) => void;
+};
 import type { EffectConfiguration } from './index.js';
 import type { TraceLog } from './index.js';
 import type { RecorderOptions } from './index.js';

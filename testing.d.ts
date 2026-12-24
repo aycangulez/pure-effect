@@ -67,6 +67,28 @@ export function assertReproduced<T, E>(replay: Replay<T, E>): Replay<T, E>['resu
  */
 export function answers(table: Readonly<Record<string, Answer>>): AnswerResolver;
 /**
+ * Replays a flow once for every combination of the outcomes its Commands can have, with no I/O, and calls `check`
+ * with each run. Runs come in order of how many outcomes differ from the first one listed, so the first to break the
+ * rule is a simple one. Throws an `AssertionError` naming the steps of a run whose check threw, that rejected, or that
+ * needed an answer or a context it was not given; for a flow with more than `maxRuns` runs; and for a Command in
+ * `outcomes` no run asked for. It tries the outcomes listed, not the orders a Parallel's branches can finish in.
+ * @template T, E, Ctx
+ * @param {Effect<T, E, Ctx>} effect
+ * @param {EveryRunOptions<T, E, CheckedContext<Ctx>> & (unknown extends Ctx ? {} : { context: CheckedContext<Ctx> })} options
+ * @returns {Promise<{ runs: number }>} How many runs were checked
+ */
+export function everyRun<T, E, Ctx>(
+    effect: Effect<T, E, Ctx>,
+    options: EveryRunOptions<T, E, CheckedContext<Ctx>> &
+        (unknown extends Ctx
+            ? {}
+            : {
+                  context: CheckedContext<Ctx>;
+              })
+): Promise<{
+    runs: number;
+}>;
+/**
  * An answer in an `answers` table: an outcome given every time the Command is asked, a list of outcomes given in
  * turn, or a function that gets the step and returns an outcome, or `undefined` for one it has no answer for.
  */
@@ -84,7 +106,46 @@ export type AnswerResolver = Resolver & {
     }[];
     names: () => string[];
 };
+/**
+ * One run `everyRun` made: how it ended, and every Command it asked for with the outcome each was given, in order,
+ * undo steps included. Inside a Parallel that order is the order steps finished in.
+ */
+export type EveryRun<T, E> = {
+    result: Replay<T, E>['result'];
+    asked: {
+        name: string;
+        path: string;
+        outcome: ReplayOutcome;
+    }[];
+};
+/**
+ * A context checked against the one the flow reads, and never inferred from, as `index.d.ts` declares its own.
+ */
+export type CheckedContext<T> = [T][T extends any ? 0 : never];
+/**
+ * What `everyRun` takes: each Command's outcomes, and the rule every run must keep.
+ */
+export type EveryRunOptions<T, E, Ctx> = {
+    /**
+     * - Each Command's possible outcomes, by name.
+     * A list means any of these, where a list given to `answers` means these in turn.
+     */
+    outcomes: Readonly<Record<string, readonly ReplayOutcome[]>>;
+    /**
+     * - Throws when a run breaks the rule.
+     */
+    check: (run: EveryRun<T, E>) => void | Promise<void>;
+    /**
+     * - Context for `Ask`.
+     */
+    context?: Ctx | undefined;
+    /**
+     * - Fails a flow that has more runs than this. 10000 by default.
+     */
+    maxRuns?: number | undefined;
+};
 import type { Replay } from './index.js';
+import type { Effect } from './index.js';
 import type { ReplayOutcome } from './index.js';
 import type { ReplayStep } from './index.js';
 import type { Resolver } from './index.js';
