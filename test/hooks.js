@@ -414,7 +414,8 @@ describe('What onStep is told about a step', function () {
                 attempts: [],
                 branches: [],
                 meta: undefined,
-                context: {}
+                context: {},
+                flowName: ''
             },
             'cmdPlain@0p0/0': {
                 name: 'cmdPlain',
@@ -423,7 +424,8 @@ describe('What onStep is told about a step', function () {
                 attempts: [],
                 branches: [0],
                 meta: undefined,
-                context: {}
+                context: {},
+                flowName: ''
             },
             'cmdFlaky@0p1/0r0/0': {
                 name: 'cmdFlaky',
@@ -432,7 +434,8 @@ describe('What onStep is told about a step', function () {
                 attempts: [0],
                 branches: [1],
                 meta: flakyMeta,
-                context: {}
+                context: {},
+                flowName: ''
             },
             'cmdFlaky@0p1/0r1/0': {
                 name: 'cmdFlaky',
@@ -441,7 +444,8 @@ describe('What onStep is told about a step', function () {
                 attempts: [1],
                 branches: [1],
                 meta: flakyMeta,
-                context: {}
+                context: {},
+                flowName: ''
             },
             'cmdFlaky@0p1/0r2/0': {
                 name: 'cmdFlaky',
@@ -450,7 +454,8 @@ describe('What onStep is told about a step', function () {
                 attempts: [2],
                 branches: [1],
                 meta: flakyMeta,
-                context: {}
+                context: {},
+                flowName: ''
             }
         });
     });
@@ -538,7 +543,8 @@ describe('What onStep is told about a step', function () {
             attempts: [0],
             branches: [1],
             meta: { name: 'y' },
-            context: {}
+            context: {},
+            flowName: ''
         });
     });
 
@@ -568,8 +574,35 @@ describe('What onStep is told about a step', function () {
                 attempts: [],
                 branches: [],
                 meta: { tenant: 't1' },
-                context: {}
+                context: {},
+                flowName: ''
             });
+    });
+
+    it("should hand every step, veto check and Parallel the run's flowName, and a replay's the trace's", async function () {
+        const named = (/** @type {string} */ name) => Command(() => Promise.resolve(name), { name });
+        const flow = effectPipe(
+            () => Undo(Parallel([named('hold')]), () => named('release')),
+            () => Failure('refused')
+        );
+        /** @type {string[]} */
+        const seen = [];
+        configureEffect({
+            onStep: async (op, step) => (seen.push(`step ${step.name} ${step.flowName}`), await op()),
+            onBeforeCommand: (command, step) => void seen.push(`before ${step.name} ${step.flowName}`)
+        });
+        const expected = [
+            'step Parallel book',
+            'before hold book',
+            'step hold book',
+            'before release book',
+            'step release book'
+        ];
+        const { trace } = await recordEffect(flow(1), { flowName: 'book' });
+        assert.deepEqual(seen, expected);
+        seen.length = 0;
+        await replayEffect(flow(1), trace, { hooks: true });
+        assert.deepEqual(seen, expected);
     });
 
     it("should hand every step the run's own context, in a branch, a retry and an undo", async function () {
@@ -1285,6 +1318,45 @@ describe('observer', function () {
         const [[slow, end]] = heard;
         assert.deepEqual([slow.context, slow.meta.key], [{ requestId: 'r1' }, 'k']);
         assert.ok(end.durationMs >= 10 && end.durationMs < 1000, `took ${end.durationMs}ms`);
+    });
+
+    it('should tell onStepStart of each step before it runs, though not of one a hook vetoed', async function () {
+        /** @type {string[]} */
+        const log = [];
+        configureEffect(
+            observer({
+                onStepStart: (step) => void log.push(`start ${step.name} ${step.path} ${step.context.requestId}`),
+                onStepEnd: (step) => void log.push(`end ${step.name}`),
+                onError: boom
+            }),
+            {
+                onBeforeCommand: ({ meta }) => {
+                    if (meta?.name === 'b') throw new Error('no');
+                }
+            }
+        );
+        const cmd = (/** @type {string} */ name) => Command(() => void log.push(`run ${name}`), undefined, { name });
+        const flow = Parallel([cmd('a'), cmd('b')], { limit: 1, settled: true });
+        await runEffect(flow, { requestId: 'r1' });
+        assert.deepEqual(log, ['start Parallel 0p r1', 'start a 0p0/0 r1', 'run a', 'end a', 'end Parallel']);
+    });
+
+    it('should run the step, and tell onError, when onStepStart throws or rejects', async function () {
+        for (const onStepStart of [boom, async () => boom()]) {
+            /** @type {any[]} */
+            const heard = [];
+            configureEffect();
+            configureEffect(observer({ onStepStart, onError: (error, source) => void heard.push([error, source]) }));
+            const { flow, ran } = checkout();
+            assert.deepEqual(await runEffect(flow(1), { requestId: 'r1' }), Success('saved'));
+            await settle();
+            assert.deepEqual(ran, ['charge', 'save']);
+            const source = { listener: 'onStepStart', context: { requestId: 'r1' } };
+            assert.deepEqual(heard, [
+                [new Error('disk full'), source],
+                [new Error('disk full'), source]
+            ]);
+        }
     });
 
     it('should tell onRunEnd how each run ended, one that rejected included', async function () {

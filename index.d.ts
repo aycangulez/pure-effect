@@ -1393,6 +1393,8 @@ export type StepInfo = {
     meta: CommandMeta | undefined;
     /** The run's context, as `Ask` reads it and `{}` for a run given none, so a hook can tell which request a step is in. */
     context: any;
+    /** The run's `flowName`, or `''` when it has none. */
+    flowName: string;
     /** `true` for a step run as part of an undo, and absent for every other step. */
     undo?: true | undefined;
 };
@@ -1487,6 +1489,8 @@ export type WatchedEnd<R = unknown> =
     | { threw: true; error: unknown; result?: undefined; durationMs: number };
 
 export interface ObserverListeners {
+    /** Told of each Command and each `Parallel` just before it runs. Not awaited. */
+    onStepStart?: ((step: StepInfo) => unknown) | undefined;
     /** Told of each Command and each `Parallel` as it ends. Not awaited. */
     onStepEnd?: ((step: StepInfo, end: WatchedEnd) => unknown) | undefined;
     /** Told of each run as it ends. `threw` means it rejected; a `Failure` is a `result`. Not awaited. */
@@ -1494,7 +1498,10 @@ export interface ObserverListeners {
     /** Told of each undo that ended in a Failure, and awaited, so an alert is sent before the run returns. */
     onUndoFailed?: ((failure: UndoFailure, context: any) => unknown) | undefined;
     /** Told what another listener threw or rejected with, which one, and the run's context. */
-    onError: (error: unknown, source: { listener: 'onStepEnd' | 'onRunEnd' | 'onUndoFailed'; context: any }) => unknown;
+    onError: (
+        error: unknown,
+        source: { listener: 'onStepStart' | 'onStepEnd' | 'onRunEnd' | 'onUndoFailed'; context: any }
+    ) => unknown;
 }
 
 /**

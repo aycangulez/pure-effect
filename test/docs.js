@@ -254,7 +254,8 @@ describe('README examples', function () {
         mkdirSync: () => {},
         appendFileSync: () => {},
         unlinkSync: () => {},
-        readdirSync: () => ['r1.ndjson'],
+        renameSync: () => {},
+        readdirSync: () => [`${process.pid}-r1.ndjson`],
         readFileSync: () =>
             [
                 { event: 'run', run: 'r1', at: '2026-12-22T09:00:00.000Z', trace: { flowName: 'checkout', trace: [] } },

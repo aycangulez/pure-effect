@@ -702,7 +702,8 @@ describe('Undo: hooks', function () {
             attempts: [],
             branches: [],
             meta: { name: 'a' },
-            context: {}
+            context: {},
+            flowName: ''
         });
         assert.deepEqual(seen[1], seen[0]);
     });

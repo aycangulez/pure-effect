@@ -1241,8 +1241,8 @@ const effectGen = (body) => {
 
 /**
  * What a step hook is told about its step: its name and type, its path in the Effect tree, the attempt at each Retry
- * and the branch at each Parallel on that path, outermost first, a Command's `meta`, the run's context, and
- * `undo: true` for a step run as part of an undo.
+ * and the branch at each Parallel on that path, outermost first, a Command's `meta`, the run's context and `flowName`,
+ * and `undo: true` for a step run as part of an undo.
  * @typedef {{
  *   name: string,
  *   type: 'Command' | 'Parallel',
@@ -1251,6 +1251,7 @@ const effectGen = (body) => {
  *   branches: number[],
  *   meta: any,
  *   context: any,
+ *   flowName: string,
  *   undo?: true
  * }} StepInfo
  */
@@ -1419,6 +1420,7 @@ const configureEffect = (...configs) => {
 
 /**
  * @typedef {Object} ObserverListeners
+ * @property {(step: StepInfo) => unknown} [onStepStart] - Told of each Command and Parallel just before it runs
  * @property {(step: StepInfo, end: WatchedEnd) => unknown} [onStepEnd] - Told of each Command and Parallel as it ends
  * @property {(run: RunInfo, end: WatchedEnd) => unknown} [onRunEnd] - Told of each run as it ends
  * @property {(failure: UndoFailure, context: any) => unknown} [onUndoFailed] - Told of each undo that failed, and
@@ -1437,12 +1439,13 @@ const configureEffect = (...configs) => {
  */
 const observer = (listeners) => {
     checkOptions(listeners, 'observer', {
+        onStepStart: [isFunction, 'a function'],
         onStepEnd: [isFunction, 'a function'],
         onRunEnd: [isFunction, 'a function'],
         onUndoFailed: [isFunction, 'a function'],
         onError: [isFunction, 'a function']
     });
-    const { onStepEnd, onRunEnd, onUndoFailed, onError } = listeners ?? {};
+    const { onStepStart, onStepEnd, onRunEnd, onUndoFailed, onError } = listeners ?? {};
     if (onError === undefined) {
         throw new TypeError(
             'observer needs onError, a function given what a listener throws, since the run goes on without a sign of it.'
@@ -1484,8 +1487,12 @@ const observer = (listeners) => {
     };
     return {
         onStep:
-            onStepEnd &&
-            ((op, step) => watched(op, (end) => void tell('onStepEnd', step.context, () => onStepEnd(step, end)))),
+            (onStepStart || onStepEnd) &&
+            ((op, step) => {
+                if (onStepStart) void tell('onStepStart', step.context, () => onStepStart(step));
+                if (!onStepEnd) return op();
+                return watched(op, (end) => void tell('onStepEnd', step.context, () => onStepEnd(step, end)));
+            }),
         onRun:
             onRunEnd &&
             ((op, run) => watched(op, (end) => void tell('onRunEnd', run.context, () => onRunEnd(run, end)))),
@@ -1791,16 +1798,16 @@ const insideUndo = (path) => segmentsOf(path).some((segment) => segment.kind ===
 /**
  * What a step hook is told about the step at `path`: its name and type, the path, the attempt at each Retry along it,
  * outermost first and 0 for a first try, from the `r` segments `runRetry` opens, the branches, the Command's `meta`,
- * the run's context, so a hook can tell which request a step belongs to, and `undo: true` inside an undo (the key is
- * absent otherwise).
+ * the run's context and `flowName`, so a hook can tell which request and flow a step belongs to, and `undo: true` inside
+ * an undo (the key is absent otherwise).
+ * @param {Runtime} runtime
  * @param {string} name
  * @param {'Command' | 'Parallel'} type
  * @param {string} path
- * @param {any} context
  * @param {any} [meta]
  * @returns {StepInfo}
  */
-const stepInfo = (name, type, path, context, meta) => {
+const stepInfo = ({ context, flowName }, name, type, path, meta) => {
     const info = {
         name,
         type,
@@ -1808,7 +1815,8 @@ const stepInfo = (name, type, path, context, meta) => {
         attempts: numbersAlong(path, 'Attempt'),
         branches: branchesOf(path),
         meta,
-        context
+        context,
+        flowName
     };
     return insideUndo(path) ? { ...info, undo: true } : info;
 };
@@ -1875,6 +1883,7 @@ const callAfter = (fn, ms) => {
  * live run, and `runBranches` in a replay, from the decision of a batch `stopIf` stopped.
  * @typedef {{
  *   context: any,
+ *   flowName: string,
  *   fastRetry: boolean,
  *   noContext: (() => Error) | undefined,
  *   unnamed: ((path: string) => Error) | undefined,
@@ -1931,6 +1940,7 @@ const interpret = async (
     /** @type {Runtime} */
     const runtime = {
         context,
+        flowName,
         fastRetry,
         noContext,
         unnamed,
@@ -2358,7 +2368,7 @@ const runParallel = async (runtime, parallel, signal, stepPath, undos) => {
         return branchRun.decision;
     };
     try {
-        await runtime.onStep(op, stepInfo('Parallel', 'Parallel', branchPath, runtime.context));
+        await runtime.onStep(op, stepInfo(runtime, 'Parallel', 'Parallel', branchPath));
     } catch (e) {
         // A cut from `fromTrace`: production had already stopped the branch this Parallel is in, so it skipped this
         // Parallel, and `stopSkipped` tells the flows built in its branches, as production's cancellation did.
@@ -2656,7 +2666,7 @@ const runCommand = async (runtime, command, signal, cmdPath) => {
     const takesSignal = signal !== undefined && cmd.length > 0;
     const calls = trackCalls(() => (takesSignal ? cmd(signal) : cmd()));
     noteUndoStep(runtime, cmdPath, cmdName, 'started');
-    const step = stepInfo(cmdName, 'Command', cmdPath, runtime.context, command.meta);
+    const step = stepInfo(runtime, cmdName, 'Command', cmdPath, command.meta);
     try {
         await runtime.onBeforeCommand(command, step);
     } catch (e) {

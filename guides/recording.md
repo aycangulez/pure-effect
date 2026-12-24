@@ -131,26 +131,43 @@ Exact rules: [the flight recorder](../REFERENCE.md#pure-effectflight-recorder).
 The flight recorder stores a trace once its run has ended. So a process that is killed, by a deploy, by running out of memory or by a crash, takes the traces of the runs it was in the middle of with it. `journal` writes each step down as it happens, and `unfinishedRuns` reads back the runs that never ended:
 
 ```js
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { enableRecording, unfinishedRuns } from 'pure-effect/flight-recorder';
 
-// One file per run, deleted when the run ends, so a file left behind is a run that never did.
+// One file per run, named after its process and deleted when the run ends. So a file left behind by a process that is
+// gone is a run that never ended.
 const folder = 'journal';
-const fileOf = (name) => `${folder}/${name}`;
-
-// At startup, before this process journals runs of its own: what was the last process doing when it died?
+const reported = 'journal-reported';
 mkdirSync(folder, { recursive: true });
-const lines = readdirSync(folder).flatMap((name) => readFileSync(fileOf(name), 'utf8').split('\n'));
-for (const { trace, startedAt, inFlight } of unfinishedRuns(lines)) {
-    const steps = inFlight.map((step) => `${step.command} ${JSON.stringify(step.meta ?? {})}`).join(', ');
-    console.error(`${trace.flowName}, started ${startedAt}, never ended. In flight: ${steps || 'nothing'}`);
+mkdirSync(reported, { recursive: true });
+
+const isRunning = (pid) => {
+    try {
+        process.kill(pid, 0); // signal 0 only asks whether the process exists
+        return true;
+    } catch (error) {
+        return error.code === 'EPERM'; // it exists and belongs to another user
+    }
+};
+
+// At startup, before this process runs any flow: what were the processes that died doing?
+for (const name of readdirSync(folder)) {
+    const pid = Number(name.split('-')[0]);
+    // This process has no runs yet, so a file with its own ID was left by an earlier one.
+    if (pid !== process.pid && isRunning(pid)) continue;
+    const lines = readFileSync(`${folder}/${name}`, 'utf8').split('\n');
+    for (const { trace, startedAt, inFlight } of unfinishedRuns(lines)) {
+        const steps = inFlight.map((step) => `${step.command} ${JSON.stringify(step.meta ?? {})}`).join(', ');
+        console.error(`${trace.flowName}, started ${startedAt}, never ended. In flight: ${steps || 'nothing'}`);
+    }
+    renameSync(`${folder}/${name}`, `${reported}/${name}`); // so the next start doesn't report it again
 }
 
 enableRecording({
     sink, // your function that stores a trace, as in Recording in Production
     redact, // the journal holds only what it lets through
     journal: (event) => {
-        const file = fileOf(`${event.run}.ndjson`);
+        const file = `${folder}/${process.pid}-${event.run}.ndjson`;
         if (event.event === 'end') unlinkSync(file);
         else appendFileSync(file, JSON.stringify(event) + '\n');
     }
@@ -172,8 +189,9 @@ What to know:
 
 - **A step in flight may or may not have happened.** The process died between starting the charge and hearing back, so the journal can't say whether the card was charged. Ask the service, or undo it with an undo that is safe when there is nothing to undo.
 - **It shows what happened and doesn't finish the run.** Leave that to a [recovery job](failures.md#a-recovery-job-for-runs-that-rejected). Don't replay the trace with `onMissing: 'execute'` to carry on from it: that runs the step in flight again, and hands later steps the values `redact` masked, so a charge could go out with a card number of `***`.
-- **Move or delete each file once you have read it,** or the next start reports the same run again.
-- **Give each process its own folder.** A run still going in another process looks the same as one that died. The disk has to outlive the process too, which a container's own often does not.
+- **Don't share the folder between machines or containers.** The check for a running process sees only its own, so another one's live runs would be reported as crashed. The disk has to outlive the process too, which a container's own often does not.
+- **Keep the process ID in the file's name.** A run still going in another process looks the same as one that died, and the ID is what tells them apart. If another program has since been given a dead process's ID, that run is reported at a later start.
+- **Clear out `journal-reported` in time,** since nothing else deletes those files.
 - **The write must be synchronous,** as `appendFileSync` is, since one still waiting when the process dies is lost. So a slow disk holds up the whole process. Each step writes two lines, and every run is written, kept or not.
 - **It survives a killed process, not always a power cut,** since the operating system may still hold the last lines in memory.
 

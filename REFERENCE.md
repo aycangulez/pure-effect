@@ -164,7 +164,7 @@ Returns `{ type: 'Undo', effect, undo, next }`: a step, and the step that undoes
 #### When undos run
 
 - A run that ends in a `Failure` runs its undos, latest first, one at a time, each to its end whatever the others do, and then returns the `Failure` unchanged. A run that succeeds drops them.
-- Any `Failure` after an `Undo` in the run sets its undo off, not only its own step's: a `Failure` a step returned, a Command that threw, a `Retry` that gave up, an `onBeforeCommand` veto, or a sibling branch. So a step after the point of no return must not fail the run: give it an `onExhausted` that returns a `Success`, or run it in a second `runEffect`.
+- Any `Failure` after an `Undo` in the run sets its undo off, not only its own step's: a `Failure` a step returned, a Command that threw, a `Retry` that gave up, an `onBeforeCommand` veto, or a sibling branch. So a step after the point of no return would undo the work before it if it failed. Wrap that work in [`Final`](#finaleffect), give the step an `onExhausted` that returns a `Success`, or run it in a second `runEffect`.
 - An `Undo` registers its undo before its step runs, so the undo also runs when that step fails, a call that took effect and then timed out included. Every undo must be safe to run when there is nothing to undo.
 - A run that rejects undoes nothing more: a bug in a step or an undo, a malformed flow, a hook bug or a replay fault stops the rollback where it is, as a crash does. Undo such a run from a recovery job; see [A recovery job for runs that rejected](guides/failures.md#a-recovery-job-for-runs-that-rejected).
 - What is inside an `Undo` is the tree it wraps, including any `next` in it that continues the flow, as with `Retry`. `Undo(Command(cmdHoldSeat, (seat) => holdRoom(seat)), undo)` puts the room inside the seat's unit, so once that unit succeeds, a later failure runs only the seat's undo.
@@ -177,7 +177,7 @@ A boundary is a part of the flow that is undone as a whole when it ends in a `Fa
 - An `Undo`'s step that succeeds drops the undos inside it and hands on its own undo in their place, so the unit is undone as a unit. One that fails runs the undos inside it, then its own. So [`Final(unit)`](#finaleffect), which is `Undo(unit, () => Success(null))`, makes a unit final once it has succeeded.
 - An undo is a boundary of its own: if it fails, the undos it registered run; if it succeeds, they are dropped, never handed on.
 - In a `Parallel`, an `Undo` that fails inside a branch undoes its unit at once, in the branch. A branch that failed under `settled: true`, or that `stopIf` cancelled, is undone before `next`, branch by branch in array order. Every other branch, finished or cancelled, hands its undos on, in array order.
-- A cancelled branch starts no undo. An undo already running finishes, and the rest are handed on to the boundary around the `Parallel`. Once a branch has thrown, no further undo starts in that `Parallel`, since the run is about to reject.
+- A cancelled branch starts no undo itself. An undo already running finishes, and the rest are handed on: to the `Parallel` when `stopIf` cancelled the branch, which runs them before `next`, and otherwise to the boundary around the `Parallel`. Once a branch has thrown, no further undo starts in that `Parallel`, since the run is about to reject.
 - Each time a boundary starts an undo or hands it on unstarted, it tells `onUndoStart`, and a recorder keeps that decision, so a replay makes the same one; see [`configureEffect`](#configureeffectconfigs).
 - A generator flow's `finally` runs as the body stops, before the boundary around the flow runs its undos.
 
@@ -364,10 +364,10 @@ Adds a layer of hooks for the whole process and returns a function that removes 
 - Throws a `TypeError`, before installing anything, for a configuration that is not an object, a key other than the five below (`retry` included), a hook that is not a function (`null` included), or an `onRun`, `onStep` or `onBeforeCommand` that declares more than two parameters.
 - `onRun(op, run)`: wraps the whole run once, retries included. It must `await op()` and return its result; anything but a `Success` or `Failure` rejects the run with a `TypeError`. `run` is `{ flowName, initialInput, context }`. `flowName` is the run's `callConfig.flowName`, or `''`. `initialInput` is what the flow was called with when `effectPipe` or `effectGen` built it, and `undefined` otherwise. `context` is what `Ask` reads, `{}` when the run was given none. Pass `run` on to any hook it calls.
 - `onStep(op, step)`: wraps each Command, and each `Parallel`. It must `await op()` and return its result, and pass `step` on to any hook it calls, since a replay matches steps on `step.path`.
-    - `step` is `{ name, type, path, attempts, branches, meta, context }`. `name` is the Command's [name](#commandnamecommand), or `'Parallel'`. `type` is `'Command'` or `'Parallel'`. `path` is the step's position in the flow, as in `0p1/0r2/0`; see [Paths](#paths). `attempts` is the attempt at each `Retry` around the step, outermost first, `0` for a first try; a fallback adds none. `branches` is the branch at each `Parallel` around it, outermost first. `meta` is the Command's `meta`, and `undefined` for a Command without one and for a `Parallel`. `context` is the run's context, the object `Ask` reads, and `{}` for a run given none; a replay's is the trace's unless `replayEffect` is given one. `undo` is `true` for a step run as part of an undo, and absent for every other step.
+    - `step` is `{ name, type, path, attempts, branches, meta, context, flowName }`. `name` is the Command's [name](#commandnamecommand), or `'Parallel'`. `type` is `'Command'` or `'Parallel'`. `path` is the step's position in the flow, as in `0p1/0r2/0`; see [Paths](#paths). `attempts` is the attempt at each `Retry` around the step, outermost first, `0` for a first try; a fallback adds none. `branches` is the branch at each `Parallel` around it, outermost first. `meta` is the Command's `meta`, and `undefined` for a Command without one and for a `Parallel`. `context` is the run's context, the object `Ask` reads, and `{}` for a run given none; a replay's is the trace's unless `replayEffect` is given one. `flowName` is the run's, or `''`; a replay's is the trace's. `undo` is `true` for a step run as part of an undo, and absent for every other step.
     - For a Command, `op()` returns a promise, even for a synchronous function. Returning a value without calling `op()` answers for the Command, which is how replay works, and throwing without calling it counts as the Command failing.
     - A throw after `op()` succeeded, or `undefined` in place of its value (a forgotten `return` or `await`), is a bug in the hook: the run rejects, undoing nothing, and `Retry` does not run the Command again. For a hook that only watches, use [`observer`](#observerlisteners).
-    - For a `Parallel`, `op()` runs the branches, so a hook must call it or the run rejects with a `TypeError`. It returns which branch, if any, cancelled the others, and how many branches there were and whether it was settled, as in `{ cancelled: true, branch: 0, branches: 2, settled: false }`. A branch that threw adds `threw: true`. A settled `Parallel` that collected a `Failure` adds `failed`, its failed branches in array order, as in `{ cancelled: false, branches: 3, settled: true, failed: [0, 2] }`; a replay does not check it.
+    - For a `Parallel`, `op()` runs the branches, so a hook must call it or the run rejects with a `TypeError`. It returns which branch, if any, cancelled the others, and how many branches there were and whether it was settled, as in `{ cancelled: true, branch: 0, branches: 2, settled: false }`. A branch that threw adds `threw: true`. A settled `Parallel` that collected a `Failure` adds `failed`, its failed branches in array order, as in `{ cancelled: false, branches: 3, settled: true, failed: [0, 2] }`; a replay does not check it. One that `stopIf` stopped can also add `cut`, the paths where its cancelled branches stopped, and a replay stops them there.
 - `onBeforeCommand(command, step)`: runs before each Command. `step` is what `onStep` gets for the same Command, so a hook reads the run's context as `step.context`, and one that vetoes can let an undo through by checking `step.undo`; pass it on to any hook it calls. A throw vetoes the Command: the run returns a `Failure` carrying the thrown error, and `Retry` does not retry it. A vetoed Command leaves no entry in a trace, so a replay of that run fails where it was vetoed; see [Errors no branch returned](#errors-no-branch-returned).
 - `onUndoFailed(failure, context)`: called once for each undo that ends in a `Failure`, as it happens; see [When an undo fails](#when-an-undo-fails). `failure` is `{ name, path, error }`: the Command that failed in the undo, its latest failure if several did and one a later retry recovered not counted, or else the last Command the undo ran, or `'undo'` for one that failed with no Command; the undo's path, which tells two failures of one Command apart, and the error it ended with. `context` is what `Ask` reads. It has no default, and every layer's hook is called, earliest first, as `onBeforeCommand` hooks are. A throw from it rejects the run, unless [`observer`](#observerlisteners) built it. A replay calls it only with `hooks: true`.
 - `onUndoStart(start, context)`: called once each time a boundary decides whether to start an undo, after it decides and before a started undo begins; see [Boundaries](#boundaries). `start` is `{ path, started }`: a path that names the decision, which a trace keeps, and whether the undo started or was handed on. A refused undo is decided again by each boundary around it, each under a path of its own. It only observes: nothing awaits it and what it returns is ignored, so it cannot delay or change a start. It must be synchronous: one that returns a promise or other thenable rejects the run with a `TypeError`, and a throw from it rejects the run. Every layer's listener is called, earliest first. `recorder()` returns one, which keeps each decision for a replay. A replay calls it only with `hooks: true`.
@@ -376,7 +376,8 @@ Adds a layer of hooks for the whole process and returns a function that removes 
 
 Builds hooks for logging, metrics and alerts, to pass to `configureEffect` or as `runEffect`'s third argument. They cannot change how a run ends. See [Logging, metrics and alerts](guides/hooks.md#logging-metrics-and-alerts).
 
-- `onStepEnd(step, end)`: called as each Command and each `Parallel` ends. `step` is what `onStep` gets. A Command that `onBeforeCommand` vetoed never started, so it is not called for one.
+- `onStepStart(step)`: called just before each Command and each `Parallel` runs, with what `onStep` gets as `step`.
+- `onStepEnd(step, end)`: called as each Command and each `Parallel` ends. `step` is what `onStep` gets. A Command that `onBeforeCommand` vetoed never started, so neither `onStepStart` nor `onStepEnd` is called for one.
 - `onRunEnd(run, end)`: called as each run ends. `run` is what `onRun` gets.
 - `end` is `{ threw: false, result, durationMs }`, or `{ threw: true, error, durationMs }` for a Command that threw or a run that rejected. A run that ended in a `Failure` has it as `result`. A `Parallel`'s `result` is its decision, as `onStep`'s `op()` returns it.
 - `onUndoFailed(failure, context)`: called for each undo that ends in a `Failure`, with what the hook of that name gets.
@@ -419,7 +420,8 @@ Returns `{ hooks, entries, toTrace }`: `hooks` records every step of a run, pass
 { command: 'Parallel', path, result: { cancelled, branch, branches, settled }, ... }
                                                                          which branch, if any, cancelled the others, how many
                                                                          branches there were, and whether it was settled;
-                                                                         and 'threw: true' in 'result' when a branch threw
+                                                                         and 'threw: true' in 'result' when a branch threw. A settled
+                                                                         one can add 'failed' and 'cut'; see 'onStep'
 { command: 'Undo', path, result: 'started' | 'refused', ... }            whether a boundary started an undo or handed it on
 { command, path, unrecorded, ... }                                       a Command whose result or error could not be recorded,
                                                                          because 'redact' threw on it or the 'copy' failed
@@ -432,7 +434,7 @@ Returns `{ hooks, entries, toTrace }`: `hooks` records every step of a run, pass
 - An older entry with `error` and no `threw` still counts as a throw.
 - `toTrace(meta)`: the entries as a trace, with `meta`'s `initialInput`, `context`, `flowName` and `version`, its `outcome` when given, `startedAt`, when the recorder was built, and the run's failed undos as `undoFailed` when there were any, copied into the form JSON stores when it is called. If a Command can change the input or the context, as an ORM save that adds an id does, call it before the run as well, as `recordEffect` does.
 - `options.redact(value, name, kind)`: returns what the trace stores in place of `value`. `kind` is `'result'`, `'error'`, `'meta'`, `'initialInput'` or `'context'`, and `name` is the Command's name, or the kind for the last two. Return `undefined` for a `'meta'` to keep it out of the trace. How the run ended comes as a `'result'` or an `'error'` named `'outcome'`, and a failed undo's error as an `'error'` named after the Command that failed in the undo, else the last Command it ran, else `'undo'`. See [Keeping secrets out of a trace](guides/recording.md#keeping-secrets-out-of-a-trace).
-- `options.maxEntries`: the most entries a trace keeps; the rest are counted in `dropped`, and a replay stops at the first step the trace lacks.
+- `options.maxEntries`: the most entries a trace keeps, with no limit by default; the rest are counted in `dropped`, and a replay stops at the first step the trace lacks.
 - `options.stack`: record stack traces for thrown errors (off by default).
 - A value `redact` throws on or returns `undefined` for, or one JSON cannot hold, is left out and marked `unrecorded`: on its entry, or for the input, context and outcome in the trace's `unrecorded`, as in `{ context: 'copy' }`. A replay stops there with a `ReplayError` rather than hand the flow a stand-in. An error `redact` returns `undefined` for is recorded as a throw with nothing to show. See [What a trace keeps](#what-a-trace-keeps) for what a copy keeps.
 
@@ -471,7 +473,7 @@ Runs a flow with each Command answered from a trace instead of run, and returns 
 
 #### What ends a replay
 
-A step the trace lacks ends the replay in a `Failure` holding a `ReplayError`. A trace lacks a step that comes after the end of the recording, one a hook vetoed in production, and one the recorder dropped under `maxEntries`. An empty `unreached` catches a removed step only when it is the last one the flow reaches. Remove a step from the middle and every later step moves to a different path, so the replay stops at a `TimeParadox`, and `unreached` lists the steps it never got to.
+A step the trace lacks ends the replay in a `Failure` holding a `ReplayError`. A trace lacks a step that comes after the end of the recording, one a hook vetoed in production, one the recorder dropped under `maxEntries`, and one in flight when the run's process was killed. An empty `unreached` catches a removed step only when it is the last one the flow reaches. Remove a step from the middle and every later step moves to a different path, so the replay stops at a `TimeParadox`, and `unreached` lists the steps it never got to.
 
 #### How errors come back
 
@@ -511,9 +513,9 @@ Options, each optional:
 - `recordOutcome` (default `true`): stores how each run ended in its trace, as `recordEffect`'s does, so a replay can say whether it ends the same way; `false` leaves it out.
 - `version`: a commit or build id attached to each trace, so `timeTravel` warns when it replays a trace against another build.
 - `journal(event)`: receives each step of every run as it starts and as it ends, to append to a file, so a process that is killed leaves behind what its runs were doing. Off by default. See [The journal](#the-journal).
-- `onSinkError(error, run)`: receives an error thrown by `keep` or `sink`, and the first one `journal` throws in a run. `run` is `{ flowName, context }`: the run's name, `''` for one with none, and the context it ran with, to find the request by. That context is the live object, not the trace's copy, so `redact` has not seen it. Defaults to `console.error`.
+- `onSinkError(error, run)`: receives an error thrown by `keep`, `sink` or `onUndoFailed`, and the first one `journal` throws in a run. `run` is `{ flowName, context }`: the run's name, `''` for one with none, and the context it ran with, to find the request by. That context is the live object, not the trace's copy, so `redact` has not seen it. Defaults to `console.error`.
 - `onUndoFailed(failures, run)`: receives a run's failed undos, as `{ name, path, error }`, and the run, as `onSinkError` gets it, once for each run that had any, whether its trace is kept or not. Defaults to `console.error`, which prints the errors as the trace keeps them, after `redact`, rather than the live ones this hook receives. A throw from it goes to `onSinkError`.
-- `onWarning`: receives a warning, once per flow, about a kept trace that will not replay as recorded, and once about a run with no `flowName`. Defaults to `console.warn`.
+- `onWarning`: receives a warning, once per flow, about a kept trace that will not replay as recorded, about a `journal` that returns a Promise, and once about a run with no `flowName`. Defaults to `console.warn`.
 
 What the flight recorder does with each run:
 
@@ -568,14 +570,14 @@ The sink gets a trace once its run has ended, so a run whose process was killed,
 
 A value is copied into the form JSON stores when it is recorded, and again each time a replay hands it to the flow, so neither a later step nor a replay can change what the trace says, and a replay from memory gets what a replay from storage gets. The copy keeps values but not classes:
 
-| Recorded                            | Replayed as                                         |
-| ----------------------------------- | --------------------------------------------------- |
-| a money object or a database entity | a plain object, without its methods                 |
-| a `Date`                            | a string                                            |
-| a `Map` or a `Set`                  | `{}`                                                |
-| a `Buffer`                          | `{ type: 'Buffer', data }`                          |
-| `undefined` in an array             | `null`                                              |
-| an error returned inside a result   | its own fields, such as `code`, without its message |
+| Recorded                            | Replayed as                                                        |
+| ----------------------------------- | ------------------------------------------------------------------ |
+| a money object or a database entity | a plain object, without its methods                                |
+| a `Date`                            | a string                                                           |
+| a `Map` or a `Set`                  | `{}`                                                               |
+| a `Buffer`                          | `{ type: 'Buffer', data }`                                         |
+| `undefined` in an array             | `null`                                                             |
+| an error returned inside a result   | a plain `Error` with its message and own fields, without its stack |
 
 A trace keeps each decision to start or refuse an undo as an entry, `{ command: 'Undo', path, result: 'started' | 'refused' }`, which a replay follows. It holds none of your values, so `redact` never sees it, and it counts toward `maxEntries`. A decision is recorded wherever a boundary rolls back, so a run that rolls back nothing records none, and a run that ends in a `Success` records one for each `Retry` attempt or settled branch that rolled back.
 

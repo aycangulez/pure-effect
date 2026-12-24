@@ -2,17 +2,18 @@
 
 All notable changes to Pure Effect are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and from 1.0.0 the project follows [Semantic Versioning](https://semver.org/). Before 1.0.0 a minor version could change behaviour; each such change is marked below.
 
-## [Unreleased]
+## [0.27.0] - 2026-12-24
 
 ### Changed
 
 - Breaking: a trace stores each Command's `meta`, apart from its `name`, and `timeTravel` prints it. If your `meta` holds personal data, mask it in `redact`, which gets it with the new kind `'meta'`, or return `undefined` for that kind to store none.
-- Breaking: the flight recorder's `onUndoFailed` and `onSinkError` get the run, `{ flowName, context }`, as their second argument in place of `flowName`. Read `run.flowName` there.
 - Breaking: a batch `stopIf` stops hands `next` every branch's outcome instead of ending the flow with the `Failure` that stopped it. To end the flow there, return that `Failure` from `next`.
+- Breaking: the flight recorder's `onUndoFailed` and `onSinkError` get the run, `{ flowName, context }`, as their second argument in place of `flowName`. Read `run.flowName` there.
 - A trace and each of its entries hold `startedAt`, an ISO time.
 
 ### Added
 
+- `step`, which `onStep` and `onBeforeCommand` get, holds the run's `flowName`. In TypeScript, a test that builds a `StepInfo` by hand has to add it.
 - `observer` builds hooks for logging, metrics and alerts that cannot change a run: what a listener throws goes to its `onError`. Move logging out of a plain `onStep` hook, where a throw rejects the run and leaves its undos unrun.
 - `everyRun(flow, { outcomes, check })` in `pure-effect/testing` replays a flow for every combination of the outcomes its Commands can have, and fails on the first run that breaks the rule in `check`.
 - The flight recorder takes `journal`, which is handed each step as it starts and as it ends, and `unfinishedRuns` rebuilds from it the runs a killed process never finished, with the steps they were in the middle of and each one's `meta`. `timeTravel` replays such a run up to where it stopped and says which steps were in flight.
@@ -439,6 +440,7 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 
 - Initial release: `Success`, `Failure`, `Command`, `effectPipe`, and `runEffect`.
 
+[0.27.0]: https://github.com/aycangulez/pure-effect/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/aycangulez/pure-effect/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/aycangulez/pure-effect/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/aycangulez/pure-effect/compare/v0.23.0...v0.24.0

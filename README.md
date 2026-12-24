@@ -21,6 +21,8 @@
 
 The sections under Getting started are enough to write and test a flow in an afternoon, and you can come back to the rest when a flow needs it. The one exception is undo: before a flow that charges a card or books something goes live, read [Undoing Work When a Flow Fails](#undoing-work-when-a-flow-fails), because its rules decide what a failed run leaves behind.
 
+If everything a flow writes is in one database, you may not need undo at all: make the writes in one Command, as a single database transaction. The database then undoes them together if one fails, even after a crash, which `Undo` can't do. `Undo` is for work spread over several services.
+
 ## Installation
 
 ```
@@ -589,7 +591,7 @@ Since the function works out every wait, giving `backoff` beside it throws. It i
 
 ## Undoing Work When a Flow Fails
 
-A flow that holds a seat and then fails to charge the card has to release the seat. To make that happen, wrap the hold in `Undo`, together with the step that undoes it.
+A flow that holds a seat and then fails to charge the card has to release the seat. To make that happen, wrap the hold in `Undo`, together with the step that undoes it. (When every write goes to one database, a transaction inside one Command is simpler and safer, because it also survives a crash.)
 
 Two rules decide when an undo runs:
 
@@ -782,7 +784,7 @@ Watch out for a function passed by name, since it gets the signal too. Inside a 
 
 A `Parallel` cancels only its own branches. To stop a whole run when its request is cancelled, see [Cancelling a Run](guides/hooks.md#cancelling-a-run).
 
-Branches built by the same function share their Commands' names. Recording and replay still work, because a trace tells branches apart by their path, but a test that answers Commands by name gives every branch the same answer. To answer each branch differently, give each Command its own `meta.name`, or answer by `path`. With no `next`, `meta` can come second: `Command(cmdQuote, { name: 'cmdQuote:ups' })`.
+Branches built by the same function share their Commands' names. Recording and replay still work, because a trace tells branches apart by their path, but a test that answers Commands by name gives every branch the same answer. To answer each branch differently, read `step.branches` in a function entry, as in [Testing a whole flow](#testing-a-whole-flow), or give each Command its own `meta.name`. With no `next`, `meta` can come second: `Command(cmdQuote, { name: 'cmdQuote:ups' })`.
 
 When one branch fails after another has already done something, such as charging a card, wrap that branch's step in `Undo`; see [Undoing Work When a Flow Fails](#undoing-work-when-a-flow-fails).
 
@@ -970,7 +972,7 @@ Exact rules: [loops](REFERENCE.md#loops).
 
 ## Why Pure Effect
 
-**vs. Temporal and durable execution (Restate, Inngest):** These are the closest relatives, built on the same idea of recording what every step returned and replaying it. The difference is that those engines store the history on a server and resume workflows automatically after a crash, while Pure Effect leaves storage and restarts to your application, so there is no infrastructure to run.
+**vs. Temporal and durable execution (Restate, Inngest):** These are the closest relatives, built on the same idea of recording what every step returned and replaying it. The difference is that those engines store the history on a server and resume workflows automatically after a crash, while Pure Effect replays a run to test or debug it, not to finish it: a run a crash stopped stays stopped, and storing traces is up to your application. In return, there is no infrastructure to run. If a workflow has to survive a crash and carry on, use one of those engines.
 
 **vs. Effect-TS (and fp-ts):** Effect-TS is a full ecosystem with fibers, streaming, schema validation, structured concurrency, and more, but it comes with a steep learning curve and its own vocabulary. Pure Effect takes only the idea of describing side effects as data and deliberately does less: testable pipelines, context injection, retry, parallel execution, and replayable traces. If you need fibers or streaming, use Effect-TS.
 
@@ -982,7 +984,7 @@ Exact rules: [loops](REFERENCE.md#loops).
 - **Cancelling a `Parallel` branch cannot stop a call already running.** A cancelled branch starts no new Commands, but a function that ignores its `AbortSignal`, or is never given one, runs to the end. See [cancellation and the signal](REFERENCE.md#cancellation-and-the-signal).
 - **Inside a `Parallel`, a Command's function that takes a parameter without a default value gets the `AbortSignal` in it.** So `Command(listUsers)`, where `listUsers(page)` treats `page` as optional, gets the signal as its page inside a `Parallel` and nothing outside one. Wrap such a function, as in `Command(() => listUsers())`; see [cancellation and the signal](REFERENCE.md#cancellation-and-the-signal).
 - **`redact` covers a trace, not a result.** A `Failure` holds the full error, and an error can quote what a Command sent, as a database's duplicate-key error quotes the key. Keeping it out of your logs is up to you.
-- **An undo runs when anything later in the run fails, not only its own step.** A step after the point of no return, such as publishing an event once a booking is saved, undoes the booking if it fails the run. Give it an `onExhausted` that returns a `Success`, or run it in a second `runEffect`; see [when undos run](REFERENCE.md#when-undos-run).
+- **An undo runs when anything later in the run fails, not only its own step.** A step after the point of no return, such as publishing an event once a booking is saved, undoes the booking if it fails the run. Wrap the work up to that point in `Final`, give the later step an `onExhausted` that returns a `Success`, or run it in a second `runEffect`; see [when undos run](REFERENCE.md#when-undos-run).
 - **A run that rejects, or that a crash stopped, undoes nothing more.** A bug in a step or an undo rejects the run and stops the rollback where it is, so a saved booking stands. Undo such runs from a recovery job, with the same undo steps; see [A recovery job for runs that rejected](guides/failures.md#a-recovery-job-for-runs-that-rejected).
 - **Replay checks the path, not the values.** Every result comes from the recording, so a replay cannot check a fix that changes what a flow computes. See [What a replay cannot check](guides/time-travel.md#what-a-replay-cannot-check).
 - **A trace keeps data, not objects.** A replayed value is what JSON stores: a class instance loses its methods, a `Date` becomes a string, and a thrown error comes back as a plain `Error`, so check `error.name` rather than `instanceof`. A `retryIf` that decides by class gives up in a replay where the run tried again, a `stopIf` that decides by class stops a replay with a `TimeParadox` where the run stopped its batch, and an undo that decides by class can ask in a replay for a step the run skipped. See [what a trace keeps](REFERENCE.md#what-a-trace-keeps).

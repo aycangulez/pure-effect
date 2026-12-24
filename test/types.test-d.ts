@@ -1466,9 +1466,16 @@ const killSwitch: CommandInterceptor = (command, step) => {
     if (command.meta?.payment && !step.undo) throw new Error('payments are off');
 };
 const releaseStep = { name: 'cmdRelease', type: 'Command', path: '0' } as const;
-killSwitch(releaseSeatCmd, { ...releaseStep, attempts: [], branches: [], meta: undefined, context: { tenant: 't' } });
+killSwitch(releaseSeatCmd, {
+    ...releaseStep,
+    attempts: [],
+    branches: [],
+    meta: undefined,
+    context: { tenant: 't' },
+    flowName: ''
+});
 // @ts-expect-error a test that builds the step itself names it and gives its type and path, as the runtime does
-killSwitch(releaseSeatCmd, { attempts: [], branches: [], meta: undefined, context: {} });
+killSwitch(releaseSeatCmd, { attempts: [], branches: [], meta: undefined, context: {}, flowName: '' });
 // @ts-expect-error code that calls a hook itself passes step on, or a veto would stop every undo
 killSwitch(releaseSeatCmd);
 
@@ -1583,6 +1590,10 @@ import { observer } from '../index.js';
 import type { WatchedEnd } from '../index.js';
 expectType<EffectConfiguration>(
     observer({
+        onStepStart: async (step) => {
+            expectType<StepInfo>(step);
+            expectType<string>(step.flowName);
+        },
         onStepEnd: (step, { threw, result, error, durationMs }) => {
             expectType<StepInfo>(step);
             expectType<number>(durationMs);
@@ -1595,7 +1606,7 @@ expectType<EffectConfiguration>(
         onUndoFailed: undefined,
         onError: (error, source) => {
             expectType<unknown>(error);
-            expectType<'onStepEnd' | 'onRunEnd' | 'onUndoFailed'>(source.listener);
+            expectType<'onStepStart' | 'onStepEnd' | 'onRunEnd' | 'onUndoFailed'>(source.listener);
         }
     })
 );

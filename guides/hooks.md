@@ -59,7 +59,7 @@ Exact rules: [per-call hooks](../REFERENCE.md#per-call-hooks).
 
 ## Logging, metrics and alerts
 
-To watch runs without affecting them, build the hooks with `observer`. It tells `onStepEnd` about each step as it ends, `onRunEnd` about each run, and `onUndoFailed` about each undo that failed. Each gets the run's context, so put the request's ID in the context where you call `runEffect`, and every log line can carry it:
+To watch runs without affecting them, build the hooks with `observer`. It tells `onStepStart` about each step just before it runs, `onStepEnd` as it ends, `onRunEnd` about each run, and `onUndoFailed` about each undo that failed. Each gets the run's context, so put the request's ID in the context where you call `runEffect`, and every log line can carry it:
 
 ```js
 import { observer } from 'pure-effect';
@@ -73,7 +73,14 @@ const removeLogging = configureEffect(
             const { requestId } = step.context;
             // The attempt at the nearest Retry: 0 for a first try, and for a step no Retry wraps.
             const attempt = step.attempts.at(-1) ?? 0;
-            log({ requestId, step: step.name, attempt, ms: durationMs, ...(threw && { error: String(error) }) });
+            log({
+                requestId,
+                flow: step.flowName,
+                step: step.name,
+                attempt,
+                ms: durationMs,
+                ...(threw && { error: String(error) })
+            });
         },
         onRunEnd: (run, { threw, result, durationMs }) => {
             const ended = threw ? 'rejected' : result.type;
@@ -100,6 +107,7 @@ removeLogging();
 
 What to know:
 
+- **Add `onStepStart` for calls that can hang.** `onStepEnd` hears of a step only once it has ended, so a step that hangs, or was running when the process was killed, leaves no line. To get back what a killed run was doing, use the flight recorder's [journal](recording.md#seeing-what-a-crashed-run-was-doing).
 - **`onError` is required,** because nothing else says that a listener failed. Its second argument says which one and gives the run's context, as `{ listener, context }`.
 - **A run that ends in a `Failure` has not thrown.** `onRunEnd` gets it as `result`. `threw` is `true` only for a run that rejected, which is a bug.
 - **A `Parallel` is a step too.** Under `settled: true` its failures don't fail the run, so a log of how runs ended doesn't show them. The `Parallel`'s own `result` lists the branches that failed, as `failed`, and each Command that threw has a line of its own.
