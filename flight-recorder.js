@@ -149,6 +149,57 @@ const describe = (value) => {
     return typeof value === 'string' ? JSON.stringify(value) : `the ${typeof value} ${String(value)}`;
 };
 
+/** What an option that is a function has to pass, and the words for it. @type {[(value: unknown) => boolean, string]} */
+const functionRule = [(value) => typeof value === 'function', 'a function'];
+/** @type {[(value: unknown) => boolean, string]} */
+const booleanRule = [(value) => typeof value === 'boolean', 'true or false'];
+
+/**
+ * Every option `recordingHooks` reads, with the test its value has to pass. `null` for one checked elsewhere or that
+ * takes any value.
+ * @type {Record<string, [(value: any) => boolean, string] | null>}
+ */
+const optionRules = {
+    sink: functionRule,
+    redact: functionRule,
+    maxEntries: [
+        (value) => value === Infinity || (Number.isInteger(value) && value >= 1),
+        'a positive integer or Infinity'
+    ],
+    stack: booleanRule,
+    recordOutcome: booleanRule,
+    version: null,
+    sample: null,
+    keep: functionRule,
+    journal: functionRule,
+    onSinkError: functionRule,
+    onUndoFailed: functionRule,
+    onWarning: functionRule
+};
+
+/**
+ * Refuses options that are not an object, a name `recordingHooks` does not read, and a value it cannot use, since a
+ * misspelt `redact` would store every value unmasked. An option set to `undefined` keeps its default. It stands in for
+ * the core's `checkOptions`, which `index.js` does not export.
+ * @param {any} options
+ */
+const checkRecordingOptions = (options) => {
+    if (typeof options !== 'object' || Array.isArray(options)) {
+        throw new TypeError(`recordingHooks' options must be an object, got ${describe(options)}.`);
+    }
+    const known = Object.keys(optionRules);
+    const unknown = Object.keys(options).find((name) => !known.includes(name));
+    if (unknown !== undefined) {
+        const list = `${known.slice(0, -1).join(', ')} and ${known[known.length - 1]}`;
+        throw new TypeError(`recordingHooks has no option named '${unknown}'; its options are ${list}.`);
+    }
+    for (const [name, rule] of Object.entries(optionRules)) {
+        const value = options[name];
+        if (rule === null || value === undefined || rule[0](value)) continue;
+        throw new TypeError(`recordingHooks' ${name} must be ${rule[1]}, got ${describe(value)}.`);
+    }
+};
+
 /**
  * Refuses rates that are not an object, a key they do not have, a share outside 0 to 1, and a cap that is not a
  * positive integer. A key set to `undefined` keeps its default.
@@ -255,7 +306,9 @@ const sampler = (sample) => {
  * @param {RecordingOptions} [options]
  * @returns {EffectConfiguration}
  */
-export function recordingHooks(options = {}) {
+export function recordingHooks(options) {
+    const given = options ?? {};
+    checkRecordingOptions(given);
     const {
         sink = async () => {},
         redact,
@@ -269,23 +322,20 @@ export function recordingHooks(options = {}) {
         onSinkError = (error, run) => console.error(`Recording failed for '${run.flowName || 'flow'}':`, error),
         onUndoFailed,
         onWarning = (message) => console.warn(message)
-    } = options;
+    } = given;
     // `keep` is called with two arguments, so a third parameter, as one written for its older shape declares, would
     // always be undefined.
-    if (typeof keep === 'function' && keep.length > 2) {
+    if (keep !== undefined && keep.length > 2) {
         throw new TypeError(
             `recordingHooks' keep declares ${keep.length} parameters, and it is called with two: (result, run), and ` +
                 'run holds its flowName, kind, entries and undoFailed.'
         );
     }
-    if (sample !== undefined && options.keep !== undefined) {
+    if (sample !== undefined && keep !== undefined) {
         throw new TypeError(
             'recordingHooks takes sample or keep, not both: sample keeps a share of each kind of run, and keep ' +
                 'decides each run itself.'
         );
-    }
-    if (journal !== undefined && typeof journal !== 'function') {
-        throw new TypeError(`recordingHooks' journal must be a function, got ${describe(journal)}.`);
     }
     // Without either, `sample`'s defaults decide. A keep written by hand decides alone, and keeps no baseline.
     const decide =

@@ -2826,6 +2826,40 @@ describe('pure-effect/flight-recorder', function () {
         }
     });
 
+    it('should refuse an option it does not read or cannot use as the hooks are built', function () {
+        // A misspelt redact was ignored, so every trace stored its values unmasked and nothing said so.
+        const refused = (/** @type {any} */ options, /** @type {RegExp} */ message) => {
+            assert.throws(() => recordingHooks(options), { name: 'TypeError', message });
+            assert.throws(() => enableRecording(options), { name: 'TypeError', message });
+        };
+        refused(
+            { redcat: () => '***' },
+            /^recordingHooks has no option named 'redcat'; its options are sink, redact, maxEntries, stack, recordOutcome, version, sample, keep, journal, onSinkError, onUndoFailed and onWarning\.$/
+        );
+        refused(() => {}, /^recordingHooks' options must be an object, got a function\.$/);
+        refused([], /^recordingHooks' options must be an object, got an array\.$/);
+        for (const name of ['sink', 'redact', 'keep', 'journal', 'onSinkError', 'onUndoFailed', 'onWarning']) {
+            refused({ [name]: 'x' }, new RegExp(`^recordingHooks' ${name} must be a function, got "x"\\.$`));
+            refused({ [name]: null }, new RegExp(`^recordingHooks' ${name} must be a function, got null\\.$`));
+        }
+        for (const maxEntries of [0, 1.5, NaN, '500', null]) {
+            refused({ maxEntries }, /^recordingHooks' maxEntries must be a positive integer or Infinity, got /);
+        }
+        for (const name of ['stack', 'recordOutcome']) {
+            refused({ [name]: 'no' }, new RegExp(`^recordingHooks' ${name} must be true or false, got "no"\\.$`));
+        }
+    });
+
+    it('should take null for no options, and undefined for an option left out', function () {
+        const names = ['sink', 'redact', 'maxEntries', 'stack', 'recordOutcome', 'version', 'sample', 'keep'];
+        const unset = Object.fromEntries(
+            [...names, 'journal', 'onSinkError', 'onUndoFailed', 'onWarning'].map((name) => [name, undefined])
+        );
+        for (const options of /** @type {any[]} */ ([undefined, null, {}, unset, { maxEntries: Infinity }])) {
+            assert.doesNotThrow(() => recordingHooks(options));
+        }
+    });
+
     it('should refuse a sample it cannot use as the hooks are built, naming the key', function () {
         const refused = (/** @type {any} */ options, /** @type {RegExp} */ message) =>
             assert.throws(() => recordingHooks(options), { name: 'TypeError', message });

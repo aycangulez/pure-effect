@@ -870,6 +870,10 @@ The maintainer's choice, made in December 2026, before 1.0, with [The wrapping h
 - `kind` is the run's kind as `sample` counts it, which `sink` already got. The rule now reads a settled `Parallel`'s decisions, so a `keep` without it would copy a library rule.
 - `recordingHooks` refuses a `keep` declaring more than two parameters, as `checkConfiguration` refuses such a wrapping hook: one written for the older shape would read `run` as its entries and throw on every run, each throw reported to `onSinkError`.
 
+### The flight recorder refuses an option it does not read
+
+`recordingHooks` took its options apart and ignored the rest, so `{ redcat }` recorded every value unmasked and said nothing, though `REFERENCE.md` said every options argument refuses a name it does not read. An agent in a December 2026 DX round found it by probing. A `redact` that was not a function was worse placed still: the recorder inside refused it as each run started, which rejected the run. Both are now refused as the hooks are built, by `checkRecordingOptions`, a small copy of the core's `checkOptions`, which `index.js` does not export. A new option gets a rule in `optionRules`, or the hooks refuse it.
+
 ### A report says which run it is about
 
 The maintainer's choice, made in December 2026, before 1.0. `onUndoFailed` was `(failures, flowName)` and `onSinkError` `(error, flowName)`, and in that month's third DX round two agents of four had a failed-refund alert they could not trace to a request. Both take the run second, as `keep` does: `{ flowName, context }`, so the next thing they need is a field.
