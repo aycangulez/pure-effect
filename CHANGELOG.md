@@ -9,6 +9,7 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 - Breaking: a trace stores each Command's `meta`, apart from its `name`, and `timeTravel` prints it. If your `meta` holds personal data, mask it in `redact`, which gets it with the new kind `'meta'`, or return `undefined` for that kind to store none.
 - Breaking: a batch `stopIf` stops hands `next` every branch's outcome instead of ending the flow with the `Failure` that stopped it. To end the flow there, return that `Failure` from `next`.
 - Breaking: the flight recorder's `onUndoFailed` and `onSinkError` get the run, `{ flowName, context }`, as their second argument in place of `flowName`. Read `run.flowName` there.
+- Breaking: a trace leaves out a Command's result that holds `NaN` or `Infinity`, and a replay stops there, where it used to hand the flow `null` instead. Return a value JSON can hold from that Command.
 - `recordingHooks` and `enableRecording` throw a `TypeError` for an option they do not read or a value they cannot use, where a misspelt `redact` stored every value unmasked.
 - A replay asks `stopIf` about the same failures as the run did, in the same order, so one that keeps a count no longer ends its replay in a `TimeParadox`.
 - A trace and each of its entries hold `startedAt`, an ISO time.

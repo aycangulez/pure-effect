@@ -3057,38 +3057,53 @@ const recordPart = (cause, compute) => {
  * Copies a value through JSON, the one form a trace has, on its way into a trace and on its way out in a replay, so a
  * replay from memory hands the flow what one from storage does. An Error anywhere in the value is carried as
  * `serializeError` carries a thrown one, and `revived` turns it back. Throws on a value JSON cannot encode, such as a
- * BigInt; `undefined` and a function come back as `undefined`.
+ * BigInt; `undefined` and a function come back as `undefined`. Under `finite` it also throws on a NaN or an Infinity,
+ * which JSON would turn into `null`.
  *
  * @param {any} value
+ * @param {boolean} [finite]
  * @returns {any}
  */
-const snapshot = (value) => {
+const snapshot = (value, finite = false) => {
     let json;
     try {
         // Tried first, since it is several times quicker. It gives the same text for a value with no loop, the only
-        // kind it accepts, unless the value holds an Error, whose fields JSON leaves out.
+        // kind it accepts, unless the value holds an Error, whose fields JSON leaves out, or a number it refuses.
         json = JSON.stringify(value);
-        if (json !== undefined && holdsError(value)) json = stringifyForTrace(value);
+        if (json !== undefined && needsReplacer(value, finite)) json = stringifyForTrace(value, finite);
     } catch {
-        json = stringifyForTrace(value);
+        json = stringifyForTrace(value, finite);
     }
     return json === undefined ? undefined : JSON.parse(json);
 };
 
 /**
- * Whether a value JSON has just encoded holds an Error, along the keys `JSON.stringify` reads. Called only after it
- * succeeded, so the value has no loop along them, and it stops at an object with its own `toJSON`.
+ * Whether a value is a number JSON has no form for: NaN or an Infinity.
  * @param {any} value
  * @returns {boolean}
  */
-const holdsError = (value) => {
+const isNotFinite = (value) => typeof value === 'number' && !Number.isFinite(value);
+
+/**
+ * Whether a value JSON has just encoded holds what only `stringifyForTrace` handles: an Error or, under `finite`, a
+ * NaN or an Infinity. It looks along the keys `JSON.stringify` reads. Called only after that succeeded, so the value
+ * has no loop along them, and it stops at an object with its own `toJSON`.
+ * @param {any} value
+ * @param {boolean} finite
+ * @returns {boolean}
+ */
+const needsReplacer = (value, finite) => {
+    if (finite && isNotFinite(value)) return true;
     const pending = isObject(value) ? [value] : [];
     while (pending.length > 0) {
         const item = pending.pop();
         if (item instanceof Error) return true;
         // Indexed loops, and one read of each key: the walk runs on every result a trace stores.
         const children = Array.isArray(item) ? item : typeof item.toJSON === 'function' ? [] : Object.values(item);
-        for (let i = 0; i < children.length; i++) if (isObject(children[i])) pending.push(children[i]);
+        for (let i = 0; i < children.length; i++) {
+            if (isObject(children[i])) pending.push(children[i]);
+            else if (finite && isNotFinite(children[i])) return true;
+        }
     }
     return false;
 };
@@ -3096,15 +3111,18 @@ const holdsError = (value) => {
 /**
  * `JSON.stringify` that carries each Error as `serializeError` does, without its stack, and cuts a reference back to
  * an enclosing object, so a request and a response that point at each other can still be recorded. An object shared
- * without a loop is kept. Throws on what JSON cannot encode for another reason, as `JSON.stringify` does.
+ * without a loop is kept. Throws on what JSON cannot encode for another reason, as `JSON.stringify` does, and under
+ * `finite` on a NaN or an Infinity.
  * @param {any} value
+ * @param {boolean} finite
  * @returns {string | undefined}
  */
-const stringifyForTrace = (value) => {
+const stringifyForTrace = (value, finite) => {
     // Each object being encoded, with what it was encoded as: an Error's serialized copy is what holds its fields.
     /** @type {{ original: object, copy: object }[]} */
     const ancestors = [];
     return JSON.stringify(value, function (key, item) {
+        if (finite && isNotFinite(item)) throw new TypeError(`JSON has no form for ${item}.`);
         if (!isObject(item)) return item;
         // `this` is the object holding `item`, so popping back to it leaves only `item`'s ancestors.
         while (ancestors.length > 0 && ancestors[ancestors.length - 1].copy !== this) ancestors.pop();
@@ -3129,9 +3147,11 @@ const noRedact = (value) => value;
  * @param {any} copy - A value `snapshot` returned
  * @param {string} name
  * @param {string} kind
+ * @param {boolean} [finite] - As `snapshot` takes it
  * @returns {any}
  */
-const redactCopy = (redact, copy, name, kind) => (redact === noRedact ? copy : snapshot(redact(copy, name, kind)));
+const redactCopy = (redact, copy, name, kind, finite) =>
+    redact === noRedact ? copy : snapshot(redact(copy, name, kind), finite);
 
 /**
  * Builds the hooks that record a run, `onStep` for every Command's result or error and every Parallel's decision and
@@ -3220,7 +3240,8 @@ const isoNow = () => new Date().toISOString();
 
 /**
  * The trace entry for one step: its result or error, copied and redacted, or why it holds neither. A Parallel's
- * decision holds no user data and must survive intact for a replay, so it is not redacted.
+ * decision holds no user data and must survive intact for a replay, so it is not redacted. A result holding a NaN or
+ * an Infinity is not recorded, since a replay would hand the flow `null` in its place.
  * @param {RecorderSettings} settings
  * @param {{ name: string, type: string, path: string | undefined, meta?: any, startedAt: string, durationMs: number }} step
  * @param {boolean} threw
@@ -3232,7 +3253,7 @@ const traceEntry = (settings, { name, type, path, meta, startedAt, durationMs },
         ? recordError(settings, outcome, name)
         : type === 'Parallel'
           ? recordPart('copy', () => snapshot(outcome))
-          : copyAndRedact(settings, outcome, name, 'result');
+          : copyAndRedact(settings, outcome, name, 'result', true);
     /** @type {TraceEntry} */
     const entry = { command: name, path, startedAt };
     const recordedMeta = recordMeta(settings, meta, name);
@@ -3248,12 +3269,13 @@ const traceEntry = (settings, { name, type, path, meta, startedAt, durationMs },
  * @param {any} value
  * @param {string} name
  * @param {string} kind
+ * @param {boolean} [finite] - As `snapshot` takes it
  * @returns {Recorded}
  */
-const copyAndRedact = (settings, value, name, kind) => {
-    const copied = recordPart('copy', () => snapshot(value));
+const copyAndRedact = (settings, value, name, kind, finite) => {
+    const copied = recordPart('copy', () => snapshot(value, finite));
     if ('unrecorded' in copied) return copied;
-    const redacted = recordPart('redact', () => redactCopy(settings.redact, copied.value, name, kind));
+    const redacted = recordPart('redact', () => redactCopy(settings.redact, copied.value, name, kind, finite));
     return droppedByRedact(copied.value, redacted) ? { unrecorded: 'redact' } : redacted;
 };
 
@@ -3945,7 +3967,13 @@ const unrecordedReasons = new Map([
             'make redact handle every value it is given, null included, and return a value for each'
         ]
     ],
-    ['copy', ['it could not be copied, as when it holds a BigInt or a getter that throws', 'keep it to plain data']]
+    [
+        'copy',
+        [
+            'it could not be copied, as when it holds NaN, Infinity, a BigInt or a getter that throws',
+            'keep it to plain data'
+        ]
+    ]
 ]);
 
 /**

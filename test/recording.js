@@ -618,7 +618,7 @@ describe('Recording', function () {
         const { result: replayed } = await replayEffect(flow(), trace, { onMissing: 'execute' });
         assert.match(
             /** @type {any} */ (errorOf(replayed)).message,
-            /no outcome for 'cmdCharge' at path '0r0\/0': it could not be copied, as when it holds a BigInt or a getter that throws/
+            /no outcome for 'cmdCharge' at path '0r0\/0': it could not be copied, as when it holds NaN, Infinity, a BigInt or a getter that throws/
         );
         assert.equal(charges, 2, 'the replay charged nothing');
 
@@ -639,6 +639,62 @@ describe('Recording', function () {
         assert.equal(loaded.type, 'Success');
         const [{ durationMs, startedAt, ...entry }] = loadedTrace.trace;
         assert.deepEqual(entry, { command: 'cmdLoad', path: '0', unrecorded: 'copy' });
+    });
+
+    it('should leave out a result holding NaN or Infinity, which JSON turns into null', async function () {
+        const loop = /** @type {any} */ ({ score: NaN });
+        loop.self = loop;
+        for (const value of [NaN, Infinity, -Infinity, { rows: [{ score: Infinity }] }, loop]) {
+            let calls = 0;
+            const flow = () =>
+                Command(
+                    function cmdScore() {
+                        calls++;
+                        return value;
+                    },
+                    (score) => Success(score > 10 ? 'big' : 'small')
+                );
+            const { trace } = await recordEffect(flow());
+            assert.equal(trace.trace[0].unrecorded, 'copy');
+            assert.ok(!('result' in trace.trace[0]));
+            const { result } = await replayEffect(flow(), JSON.parse(JSON.stringify(trace)), { onMissing: 'execute' });
+            assert.match(
+                /** @type {any} */ (errorOf(result)).message,
+                /could not be copied, as when it holds NaN, Infinity/
+            );
+            assert.equal(calls, 1, 'the replay ran nothing');
+        }
+    });
+
+    it('should record a null, and NaN or Infinity anywhere but in a result', async function () {
+        const { trace } = await recordEffect(
+            effectPipe(
+                () => Command(() => ({ note: null, rows: [null, 0] }), { name: 'cmdLoad', limit: Infinity }),
+                () =>
+                    Command(
+                        () => {
+                            throw Object.assign(new Error('timed out'), { config: { maxBodyLength: Infinity } });
+                        },
+                        { name: 'cmdSend' }
+                    )
+            )({ limit: Infinity }),
+            { context: { timeout: Infinity } }
+        );
+        const [load, send] = trace.trace;
+        assert.deepEqual(load.result, { note: null, rows: [null, 0] });
+        assert.deepEqual(load.meta, { limit: null });
+        assert.equal(/** @type {any} */ (send.error).message, 'timed out');
+        assert.deepEqual(trace.initialInput, { limit: null });
+        assert.deepEqual(trace.context, { timeout: null });
+        assert.equal(trace.unrecorded, undefined);
+    });
+
+    it('should mark a result redact turns into NaN, since a replay would get null', async function () {
+        const { trace } = await recordEffect(
+            Command(() => 5, { name: 'cmdScore' }),
+            { redact: (value, name, kind) => (kind === 'result' && name === 'cmdScore' ? NaN : value) }
+        );
+        assert.equal(trace.trace[0].unrecorded, 'redact');
     });
 
     it('should never let recording a thrown value replace it or lose its entry', async function () {
@@ -1392,7 +1448,7 @@ describe('Recorded values are snapshots', function () {
         // With no redact a value is copied once, and a caller's redact has its return copied again. Both leave the
         // form JSON stores, for a value with a loop and for one without.
         /** @type {any} */
-        const order = { id: 7, placedAt: new Date(0), seen: new Map([[1, 2]]), ratio: NaN, lines: [undefined, 1] };
+        const order = { id: 7, placedAt: new Date(0), seen: new Map([[1, 2]]), lines: [undefined, 1] };
         order.self = order;
         const flow = (/** @type {any} */ input) =>
             effectPipe(
@@ -1420,7 +1476,6 @@ describe('Recorded values are snapshots', function () {
             id: 7,
             placedAt: '1970-01-01T00:00:00.000Z',
             seen: {},
-            ratio: null,
             lines: [null, 1]
         });
         assert.notEqual(plain.trace[0].result, order, 'the trace holds a copy, not the value the flow got');

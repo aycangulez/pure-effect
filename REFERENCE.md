@@ -851,14 +851,15 @@ A value is copied into the form JSON stores when it is recorded, and again each 
 
 The copy keeps values but not classes:
 
-| Recorded                            | Replayed as                                                        |
-| ----------------------------------- | ------------------------------------------------------------------ |
-| a money object or a database entity | a plain object, without its methods                                |
-| a `Date`                            | a string                                                           |
-| a `Map` or a `Set`                  | `{}`                                                               |
-| a `Buffer`                          | `{ type: 'Buffer', data }`                                         |
-| `undefined` in an array             | `null`                                                             |
-| an error returned inside a result   | a plain `Error` with its message and own fields, without its stack |
+| Recorded                                 | Replayed as                                                        |
+| ---------------------------------------- | ------------------------------------------------------------------ |
+| a money object or a database entity      | a plain object, without its methods                                |
+| a `Date`                                 | a string                                                           |
+| a `Map` or a `Set`                       | `{}`                                                               |
+| a `Buffer`                               | `{ type: 'Buffer', data }`                                         |
+| `undefined` in an array                  | `null`                                                             |
+| `NaN` or `Infinity`, but not in a result | `null`                                                             |
+| an error returned inside a result        | a plain `Error` with its message and own fields, without its stack |
 
 A trace keeps each decision to start or refuse an undo as an entry, `{ command: 'Undo', path, result: 'started' | 'refused' }`, which a replay follows. It holds none of your values, so `redact` never sees it, and it counts toward `maxEntries`.
 
@@ -869,6 +870,8 @@ A trace also keeps the run's failed undos, when there were any, as `undoFailed`:
 A reference back to an object the value is inside of, as between an HTTP client's request and response, is cut.
 
 A value JSON cannot hold at all, such as a `BigInt` or an object whose getter throws, is left out of the trace and marked `unrecorded` before `redact` sees it. So a context holding a lazy client is left out whole.
+
+A Command's result that holds `NaN` or `Infinity` anywhere is left out the same way, because JSON would turn it into `null` and the flow could decide differently. A replay stops at that Command. To keep the rest of a large result, return only the fields the flow needs.
 
 ## Testing
 
