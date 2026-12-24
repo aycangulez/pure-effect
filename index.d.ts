@@ -1417,6 +1417,8 @@ export type ParallelDecision =
           settled?: boolean | undefined;
           /** The branches of a settled `Parallel` that collected a `Failure`, in array order; absent when none did. */
           failed?: readonly number[] | undefined;
+          /** The branches `stopIf` was asked about, in the order it was; a replay asks in that order too. */
+          asked?: readonly number[] | undefined;
       }
     | {
           cancelled: true;
@@ -1426,6 +1428,8 @@ export type ParallelDecision =
           threw?: true | undefined;
           /** The branches of a batch `stopIf` stopped that ended in a `Failure`, cancelled ones included. */
           failed?: readonly number[] | undefined;
+          /** The branches `stopIf` was asked about, in the order it was; a replay asks in that order too. */
+          asked?: readonly number[] | undefined;
           /** The path of each step that stop kept from starting, which a replay stops at too. */
           cut?: readonly string[] | undefined;
       };

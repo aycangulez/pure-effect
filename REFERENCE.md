@@ -117,6 +117,9 @@ It works only beside `settled: true`. Without it, building the `Parallel` throws
 - **`true`** cancels the other branches. `next` then gets every outcome as usual, so return the `Failure` from `next` to end the flow.
 - **`false`** lets the others go on.
 - **A throw, or any other answer,** rejects the run once every branch has settled.
+- **A `stopIf` that keeps a count,** such as one that stops on the third failure, replays as it ran.
+    - The trace records which failures it was asked about, and a replay asks about them in the same order.
+    - Create the count in the step that builds the `Parallel`. Kept outside the flow, it carries over from one run to the next.
 
 A cancelled branch's outcome is a `Failure` whose error is named `ParallelCancelled`. The exception is a branch whose last Command was already running: its outcome is what that Command returned or threw.
 
@@ -550,6 +553,7 @@ For a `Parallel`, `op()` runs the branches, so a hook must call it or the run re
 - `settled`: whether the `Parallel` was settled.
 - `threw`: `true` when a branch threw.
 - `failed`: the failed branches of a settled `Parallel` that collected a `Failure`, in array order, as in `[0, 2]`. A replay does not check it.
+- `asked`: the branches `stopIf` was asked about, in the order it was. A replay asks in that order too. It is absent when `stopIf` was asked about none.
 - `cut`: the paths where the cancelled branches stopped, for a `Parallel` that `stopIf` stopped. A replay stops them there.
 
 ### `observer(listeners)`

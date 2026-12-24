@@ -639,7 +639,7 @@ describe('Parallel decision failed', function () {
         );
         assert.deepEqual(
             stopped.decisions,
-            [{ cancelled: true, branch: 1, branches: 2, settled: true, failed: [0, 1], cut: [] }],
+            [{ cancelled: true, branch: 1, branches: 2, settled: true, failed: [0, 1], asked: [0, 1], cut: [] }],
             'and list them for a batch stopIf stopped, since next gets them'
         );
     });
@@ -989,6 +989,7 @@ describe('Parallel stopIf', function () {
             branches: 3,
             settled: true,
             failed: [0, 1, 2],
+            asked: [0, 1],
             cut: ['0p2/0']
         });
         const during = calls;

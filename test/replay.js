@@ -1115,6 +1115,173 @@ describe('Replay', function () {
             }
         });
 
+        describe('a stopIf that keeps a count', function () {
+            /**
+             * A batch whose branches fail with their error after their wait, or succeed with none, under a `stopIf`
+             * built with the batch, so each run starts it fresh.
+             * @param {{ error?: string, ms: number }[]} branches
+             * @param {() => (error: any, index: number) => boolean} makeStopIf
+             * @param {number} [limit]
+             */
+            const batch = (branches, makeStopIf, limit) =>
+                effectPipe(() =>
+                    Parallel(
+                        branches.map(({ error, ms }, i) =>
+                            Command(
+                                () => new Promise((resolve) => setTimeout(resolve, ms, i)),
+                                (value) => (error === undefined ? Success(value) : Failure(error)),
+                                { name: `cmd${i}` }
+                            )
+                        ),
+                        { limit, settled: true, stopIf: makeStopIf() }
+                    )
+                );
+            const after = (/** @type {number} */ most) => () => {
+                let failures = 0;
+                return () => ++failures >= most;
+            };
+            const twiceInARow = () => {
+                /** @type {any} */
+                let last;
+                return (/** @type {any} */ error) => {
+                    const again = error === last;
+                    last = error;
+                    return again;
+                };
+            };
+            const stored = (/** @type {any} */ trace) => JSON.parse(JSON.stringify(trace));
+            const decisionOf = (/** @type {any} */ trace) =>
+                trace.trace.find((/** @type {any} */ entry) => entry.path === '0p').result;
+
+            it('should replay the stop, asking about the failures the run asked about, in the same order', async function () {
+                // The replay asked only about branch 0, so the count was one short and it ended in a TimeParadox.
+                const branches = [{ error: 'x', ms: 20 }, { error: 'x', ms: 1 }, { ms: 40 }];
+                /** @type {number[][]} */
+                const asked = [];
+                const counting = () => {
+                    /** @type {number[]} */
+                    const mine = [];
+                    asked.push(mine);
+                    return (/** @type {any} */ _error, /** @type {number} */ index) => mine.push(index) >= 2;
+                };
+                const flow = batch(branches, counting);
+                const { result, trace } = await recordEffect(flow('in'));
+                assert.deepEqual(decisionOf(trace).asked, [1, 0]);
+                const replay = await replayEffect(flow('in'), stored(trace));
+                assert.deepEqual(replay.result, result);
+                assert.equal(replay.changed, null);
+                assert.deepEqual(asked, [
+                    [1, 0],
+                    [1, 0]
+                ]);
+            });
+
+            it('should replay a batch that collected every failure in the order the run asked', async function () {
+                // By array order the two 'a' failures come together, and the replay would stop where the run did not.
+                const branches = [
+                    { error: 'a', ms: 1 },
+                    { error: 'a', ms: 40 },
+                    { error: 'b', ms: 20 }
+                ];
+                const flow = batch(branches, twiceInARow);
+                const { result, trace } = await recordEffect(flow('in'));
+                assert.deepEqual(decisionOf(trace).asked, [0, 2, 1]);
+                const replay = await replayEffect(flow('in'), stored(trace));
+                assert.deepEqual(replay.result, result);
+                assert.equal(replay.changed, null);
+            });
+
+            it('should raise a TimeParadox when stopIf now stops before the branch that stopped the batch', async function () {
+                const branches = [{ error: 'x', ms: 20 }, { error: 'x', ms: 1 }, { ms: 40 }];
+                const { trace } = await recordEffect(batch(branches, after(2))('in'));
+                const { result } = await replayEffect(batch(branches, after(1))('in'), stored(trace));
+                assert.equal(/** @type {any} */ (result).error.name, 'TimeParadox');
+                assert.match(
+                    /** @type {any} */ (result).error.message,
+                    /at path '0p': the recorded run was stopped by branch 0, and this Parallel's stopIf now stops on branch 1's failure, which came first\.$/
+                );
+            });
+
+            it('should still stop when a batch collected every failure and stopIf now stops', async function () {
+                const branches = [
+                    { error: 'x', ms: 1 },
+                    { error: 'x', ms: 10 }
+                ];
+                const { trace } = await recordEffect(batch(branches, after(3))('in'));
+                const { result } = await replayEffect(batch(branches, after(2))('in'), stored(trace));
+                assert.match(
+                    /** @type {any} */ (result).error.message,
+                    /the recorded run collected every failure, and this Parallel's stopIf now stops on branch 1's\.$/
+                );
+            });
+
+            it('should ask as before for a trace that does not say what it asked, or says it wrongly', async function () {
+                const branches = [{ error: 'x', ms: 20 }, { error: 'x', ms: 1 }, { ms: 40 }];
+                const flow = batch(branches, () => (_error, index) => index === 0);
+                const { result, trace } = await recordEffect(flow('in'));
+                for (const asked of [undefined, 'x', [1], [7, 0], [0, 1], []]) {
+                    const old = stored(trace);
+                    decisionOf(old).asked = asked;
+                    const replay = await replayEffect(flow('in'), old);
+                    assert.deepEqual(replay.result, result, `asked: ${JSON.stringify(asked)}`);
+                }
+            });
+
+            it('should ask last about a failure the recorded run did not have', async function () {
+                const before = [{ error: 'x', ms: 1 }, { ms: 1 }];
+                const now = [
+                    { error: 'x', ms: 1 },
+                    { error: 'x', ms: 1 }
+                ];
+                const { trace } = await recordEffect(batch(before, after(2))('in'));
+                const { result } = await replayEffect(batch(now, after(2))('in'), stored(trace));
+                assert.match(/** @type {any} */ (result).error.message, /stopIf now stops on branch 1's\.$/);
+            });
+
+            it('should ask only about branches that failed, and leave asked out when none did', async function () {
+                const failed = [
+                    { error: 'x', ms: 1 },
+                    { error: 'x', ms: 20 }
+                ];
+                const now = [{ ms: 1 }, { error: 'x', ms: 20 }];
+                /** @type {number[]} */
+                const asked = [];
+                const last = () => (/** @type {any} */ _error, /** @type {number} */ index) => {
+                    asked.push(index);
+                    return index === 1;
+                };
+                const { trace } = await recordEffect(batch(failed, last)('in'));
+                asked.length = 0;
+                await replayEffect(batch(now, last)('in'), stored(trace));
+                assert.deepEqual(asked, [1], 'branch 0 succeeds in the replay, so it has no error to ask about');
+                const fine = await recordEffect(batch([{ ms: 1 }], last)('in'));
+                assert.equal('asked' in decisionOf(fine.trace), false);
+            });
+
+            it('should replay every random batch as it ran', async function () {
+                let seed = 7;
+                const random = (/** @type {number} */ n) => (seed = (seed * 48271) % 2147483647) % n;
+                const batches = Array.from({ length: 60 }, () => ({
+                    branches: Array.from({ length: 2 + random(5) }, () => ({
+                        error: [undefined, 'a', 'b'][random(3)],
+                        ms: random(12)
+                    })),
+                    makeStopIf: [after(2), after(3), twiceInARow][random(3)],
+                    limit: [undefined, 1, 2, 3][random(4)]
+                }));
+                await Promise.all(
+                    batches.map(async ({ branches, makeStopIf, limit }) => {
+                        const flow = batch(branches, makeStopIf, limit);
+                        const { result, trace } = await recordEffect(flow('in'));
+                        const replay = await replayEffect(flow('in'), stored(trace));
+                        const shape = JSON.stringify({ branches, limit, decision: decisionOf(trace) });
+                        assert.deepEqual(replay.result, result, shape);
+                        assert.deepEqual(replay.unreached, [], shape);
+                    })
+                );
+            });
+        });
+
         describe('a settled Parallel whose stopIf changed', function () {
             const failing = (/** @type {string} */ name, /** @type {string} */ code) =>
                 Command(

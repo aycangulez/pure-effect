@@ -1588,9 +1588,10 @@ const cancelledBranch = () =>
  * throw came. `failed` lists, in array order, the branches of a settled Parallel whose Failure `next` gets, so a hook
  * or the flight recorder sees a batch whose items failed; it is absent when none did, and a replay does not check it. `cut`, on a batch `stopIf` stopped, holds the
  * path of each step the stop kept from starting, since `next` gets those branches' outcomes, and one that would have run
- * no Command leaves a trace nothing to tell a replay it was cancelled.
- * @typedef {{ cancelled: false, branches: number, settled?: boolean, failed?: number[] }
- *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true, failed?: number[], cut?: string[] }
+ * no Command leaves a trace nothing to tell a replay it was cancelled. `asked` lists the branches `stopIf` was asked
+ * about, in the order it was, so a replay asks in that order and one that keeps a count reaches the same answer.
+ * @typedef {{ cancelled: false, branches: number, settled?: boolean, failed?: number[], asked?: number[] }
+ *   | { cancelled: true, branch: number | null, branches: number, settled?: boolean, threw?: true, failed?: number[], asked?: number[], cut?: string[] }
  * } ParallelDecision
  */
 
@@ -1626,14 +1627,17 @@ const branchCount = (count) => (count === 1 ? '1 branch' : `${count} branches`);
  */
 const asDecision = (value, branches) => {
     if (!isObject(value)) return undefined;
-    if (value.cancelled === false) return { cancelled: false, branches };
+    const { asked, branch } = value;
+    const asksKnown = Array.isArray(asked) && asked.every((i) => isBranchIndex(i, branches));
+    if (value.cancelled === false) return { cancelled: false, branches, ...(asksKnown && { asked }) };
     if (value.cancelled !== true) return undefined;
-    const { branch } = value;
     if (branch !== null && !isBranchIndex(branch, branches)) return undefined;
     /** @type {ParallelDecision} */
     const decision = { cancelled: true, branch, branches };
     if (value.threw === true) decision.threw = true;
     if (Array.isArray(value.cut)) decision.cut = value.cut;
+    // The branch that stopped the batch is the last one asked about, so a list that ends elsewhere is not one.
+    if (asksKnown && asked[asked.length - 1] === branch) decision.asked = asked;
     return decision;
 };
 
@@ -2457,6 +2461,15 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
     const forced = asDecision(recorded, effects.length);
     const reproducing = forced !== undefined && forced.cancelled;
     if (reproducing) forced.cut?.forEach((path) => runtime.cuts.add(path));
+    // The branches `stopIf` has been asked about, in order.
+    /** @type {number[]} */
+    const asked = [];
+    const stopsOn = (/** @type {any} */ result, /** @type {number} */ i) => {
+        asked.push(i);
+        return stopsBatch(stopIf, result.error, i);
+    };
+    // A replay that knows the order the run asked in asks once every branch has settled, since its own differs.
+    const asksLater = forced?.asked !== undefined;
     // Live, a throw cancels the others, and so does a failure, under `settled` only one `stopIf` stops on and that a
     // cancellation did not cause. Reproducing, nothing does, since the recording already says where each branch stops.
     const { results, thrown, trigger, cancelled } = await settleBranches(
@@ -2468,8 +2481,7 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
         reproducing
             ? () => false
             : (threw, result, i, aborted) =>
-                  threw ||
-                  (result.type !== 'Success' && (!settled || (!aborted && stopsBatch(stopIf, result.error, i)))),
+                  threw || (result.type !== 'Success' && (!settled || (!asksLater && !aborted && stopsOn(result, i)))),
         reproducing ? forced : undefined,
         branchUndos
     );
@@ -2486,7 +2498,19 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
         // A settled Parallel cancelled by its own branch with no throw was stopped by `stopIf`, which must still stop.
         const { branch } = forced;
         const recordedStop = settled && !thrown && !forced.threw && branch !== null;
-        if (recordedStop && !stopsBatch(stopIf, /** @type {any} */ (results[branch]).error, branch)) {
+        // A trace that does not say what the run asked is checked on the branch that stopped it alone.
+        const stoppedBy = recordedStop
+            ? (forced.asked ?? [branch]).find((i) => results[i].type !== 'Success' && stopsOn(results[i], i))
+            : undefined;
+        if (recordedStop && stoppedBy !== undefined && stoppedBy !== branch) {
+            throw timeParadoxAt(
+                `path '${branchPath}'`,
+                `the recorded run was stopped by branch ${branch}, and this Parallel's stopIf now stops on branch ` +
+                    `${stoppedBy}'s failure, which came first.`,
+                { path: branchPath, expected: branch, actual: stoppedBy }
+            );
+        }
+        if (recordedStop && stoppedBy === undefined) {
             throw timeParadoxAt(
                 `path '${branchPath}'`,
                 `the recorded run was stopped by branch ${branch}, whose failure this Parallel's stopIf no longer ` +
@@ -2496,12 +2520,19 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
         }
         return { results, decision: forced, thrown };
     }
-    // And a replay that stops a settled Parallel whose recording collected every failure.
-    if (forced !== undefined && settled && !thrown && trigger >= 0) {
+    // And a replay that stops a settled Parallel whose recording collected every failure. A failure the run did not
+    // have is asked about last. A throw or an enclosing Parallel cancelled the batch otherwise, and nothing is asked.
+    const recordedAsks = cancelled ? undefined : forced?.asked;
+    const newlyStopped = recordedAsks
+        ? ([...new Set([...recordedAsks, ...results.keys()])].find(
+              (i) => results[i].type !== 'Success' && stopsOn(results[i], i)
+          ) ?? -1)
+        : trigger;
+    if (forced !== undefined && settled && !thrown && newlyStopped >= 0) {
         throw timeParadoxAt(
             `path '${branchPath}'`,
-            `the recorded run collected every failure, and this Parallel's stopIf now stops on branch ${trigger}'s.`,
-            { path: branchPath, expected: null, actual: trigger }
+            `the recorded run collected every failure, and this Parallel's stopIf now stops on branch ${newlyStopped}'s.`,
+            { path: branchPath, expected: null, actual: newlyStopped }
         );
     }
     const branches = effects.length;
@@ -2520,6 +2551,7 @@ const runBranches = async (runtime, effects, options, signal, branchPath, record
     if (collects) {
         const failed = results.flatMap((result, i) => (result.type === 'Success' ? [] : [i]));
         if (failed.length > 0) decision.failed = failed;
+        if (stopIf && asked.length > 0) decision.asked = asked;
         if (decision.cancelled) decision.cut = [...runtime.cuts].filter((path) => path.startsWith(branchPath));
     }
     return { results, decision, thrown };

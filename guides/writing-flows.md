@@ -281,6 +281,8 @@ assert.deepEqual(profiles.next([Failure('not_found')]), Success([Failure('not_fo
 
 A Command whose function throws, such as on a network error, fails its branch too, so `stopIf` gets what it threw. Decide on the error's fields, such as `status` or `code`, rather than its class, because a replay hands `stopIf` the error as the trace stored it.
 
+`stopIf` can keep a count, for example to stop on the third failure. Create the count in the step that builds the `Parallel`, because one kept outside the flow carries over into the next run and into a replay.
+
 A throw from `stopIf` itself, or an answer other than `true` or `false`, rejects the run, as a bug in a step does.
 
 **Cancelling is a request, not a guarantee.** A cancelled branch starts no new Commands, but it doesn't interrupt the one already running. A three-step branch whose first step is running when a sibling fails finishes that step, then stops.
