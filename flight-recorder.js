@@ -488,8 +488,9 @@ export function recordingHooks(options = {}) {
                 'input',
                 flowName,
                 'the flow carries no input, so its traces hold none and timeTravel rebuilds it from undefined. ' +
-                    'If the flow takes an input, build its outermost flow with effectPipe, even as a one-step ' +
-                    'pipeline.'
+                    'If the flow takes an input, build its outermost flow with effectPipe or effectGen and call it with ' +
+                    'that input; one wrapped in a Final, Retry or Parallel records none. If it takes no input, ignore ' +
+                    'this.'
             );
         }
         if (dropped > 0) {

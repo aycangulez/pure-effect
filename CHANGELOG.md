@@ -17,6 +17,7 @@ All notable changes to Pure Effect are recorded here. The format follows [Keep a
 - `observer` builds hooks for logging, metrics and alerts that cannot change a run: what a listener throws goes to its `onError`. Move logging out of a plain `onStep` hook, where a throw rejects the run and leaves its undos unrun.
 - `everyRun(flow, { outcomes, check })` in `pure-effect/testing` replays a flow for every combination of the outcomes its Commands can have, and fails on the first run that breaks the rule in `check`.
 - The flight recorder takes `journal`, which is handed each step as it starts and as it ends, and `unfinishedRuns` rebuilds from it the runs a killed process never finished, with the steps they were in the middle of and each one's `meta`. `timeTravel` replays such a run up to where it stopped and says which steps were in flight.
+- The flight recorder's warning about a trace with no input names `effectGen` as well as `effectPipe`, and the wrappers that hide an input.
 
 ## [0.26.0] - 2026-12-20
 

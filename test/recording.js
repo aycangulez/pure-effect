@@ -2296,7 +2296,10 @@ describe('pure-effect/flight-recorder', function () {
         await runEffect(effectPipe(read)({ id: 1 }), undefined, { flowName: 'piped' });
         assert.equal(warnings.length, 1);
         assert.equal(warnings[0][1], 'bare');
-        assert.match(warnings[0][0], /If the flow takes an input, build its outermost flow with effectPipe/);
+        assert.match(
+            warnings[0][0],
+            /If the flow takes an input, build its outermost flow with effectPipe or effectGen/
+        );
     });
 
     it('should warn once per flow when it keeps a trace maxEntries cut short', async function () {
