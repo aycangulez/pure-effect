@@ -22,21 +22,35 @@ if (result.type === 'Failure') {
 }
 ```
 
-The annotations are optional. Without them, the union holds whatever each step can pass to `Failure`, each error kept exactly as written, whether a string or an object, so `Failure('invalid_email')` needs no `as const`, and errors of different shapes join into one union with no type argument. A step that cannot fail, such as a Command without a `next`, adds nothing.
+The annotations are optional. Without them, the union holds whatever each step can pass to `Failure`:
 
-If you do annotate a step, give the error type too. `Effect<User>` leaves the error as `unknown`, and `unknown` swallows the rest of the union, so the whole flow's error becomes `unknown`. That holds for a step written inline too, as in `(outcomes): Effect<Outcome> => ...`. For a step that cannot fail, write `Effect<Outcome, never>`. TypeScript also treats an annotated step as able to return any kind of Effect, so code that calls it directly checks `result.type === 'Failure'` before reading `result.error`; an `else` after a check for `'Success'` is not enough.
+- Each error is kept exactly as written, whether a string or an object, so `Failure('invalid_email')` needs no `as const`.
+- Errors of different shapes join into one union with no type argument.
+- A step that cannot fail, such as a Command without a `next`, adds nothing.
+
+If you do annotate a step, give the error type too. `Effect<User>` leaves the error as `unknown`, which swallows the rest of the union, so the whole flow's error becomes `unknown`. That holds for a step written inline too, as in `(outcomes): Effect<Outcome> => ...`.
+
+For a step that cannot fail, write `Effect<Outcome, never>`.
+
+TypeScript also treats an annotated step as able to return any kind of Effect. So code that calls it directly checks `result.type === 'Failure'` before reading `result.error`; an `else` after a check for `'Success'` is not enough.
 
 Annotating also makes hovers and error messages easier to read. Without it, they list every `Failure(...)` the flow can return. With it, they show the type you named, as `validate` and `submit` do above.
 
-**A result's error also holds `Error`, for what a Command's function threw.** A Command whose function throws, or that an `onBeforeCommand` hook vetoes, ends the run with a `Failure` holding what was thrown, so `result.error` is typed as your steps' union plus `Error`, and so is each outcome a settled `Parallel` hands `next`. Check for it first with `result.error instanceof Error` and treat it as a server error; what remains is the union your steps declare, and TypeScript refuses to read a field of it until the check is there. One check covers the whole flow: catch inside a Command's function only what the flow can handle, and let the rest throw, which is also what lets `Retry` act on it.
+**A result's error also holds `Error`, for what a Command's function threw.** A throw, or an `onBeforeCommand` veto, ends the run with a `Failure` holding what was thrown. So `result.error` is typed as your steps' union plus `Error`, and so is each outcome a settled `Parallel` hands `next`.
 
-Value types are checked through the pipeline too, so a step that reads a field the previous step does not return is a compile error. This only works while every step uses the value it receives. A step written as `() => doSomething(outer)` ignores it, and the types stop being checked at that point.
+Check for it first with `result.error instanceof Error`, and treat it as a server error. What remains is the union your steps declare, and TypeScript refuses to read a field of it until the check is there.
+
+One check covers the whole flow. Catch inside a Command's function only what the flow can handle, and let the rest throw, which is also what lets `Retry` act on it.
+
+Value types are checked through the pipeline too, so a step that reads a field the previous step does not return is a compile error.
+
+This only works while every step uses the value it receives. A step written as `() => doSomething(outer)` ignores it, so nothing checks the two steps against each other.
 
 Exact rules: [TypeScript](../REFERENCE.md#typescript).
 
 ## Handling every error
 
-A `switch` over a flow's error union can make TypeScript refuse a case you forgot. Check first for a thrown error with `instanceof Error`, and end the `switch` with a `never`, so a case added to the union later is a compile error until it is handled. TypeScript narrows a `switch` only over a union, so with a single error type, leave out the `default` and its `never`; the check for a thrown error stays the fallback:
+A `switch` over a flow's error union can make TypeScript refuse a case you forgot. Check first for a thrown error with `instanceof Error`, and end the `switch` with a `never`, so a case added to the union later is a compile error until it is handled:
 
 ```ts
 type BillingError = { type: 'NoSubscription' } | { type: 'CardDeclined'; code: string };
@@ -58,6 +72,8 @@ async function billAndReport(tenantId: string) {
     }
 }
 ```
+
+TypeScript narrows a `switch` only over a union. With a single error type, leave out the `default` and its `never`; the check for a thrown error stays the fallback.
 
 `billTenant` retries its charge, so its union also holds `RetryExhaustedError`, for a call that kept failing until the `Retry` gave up; its `retryExhausted` field tells it apart. When the union also holds strings, check `typeof result.error === 'object'` before the `in`, which TypeScript accepts only on an object.
 
@@ -98,7 +114,9 @@ Exact rules: [generator flows in TypeScript](../REFERENCE.md#generator-flows).
 
 ## A flow with no input
 
-A flow takes its input as one parameter. For one that needs none, such as a nightly job that gets everything from its Commands, type the parameter `void`, so the flow is called with no argument. In a pipeline, that is the first step's parameter. Without it, `nightlyReport()` fails to compile with "Expected 1 arguments, but got 0":
+A flow takes its input as one parameter. For one that needs none, such as a nightly job, type the parameter `void`, so the flow is called with no argument.
+
+In a pipeline, that is the first step's parameter. Without it, `nightlyReport()` fails to compile with "Expected 1 arguments, but got 0":
 
 ```ts
 const nightlyReport = effectGen(function* (_input: void) {
@@ -121,7 +139,15 @@ The flight recorder warns once that such a flow's traces hold no input. For a fl
 
 ## Testing a flow in TypeScript
 
-A flow is typed as any kind of step it could start with, since validation may already have returned a `Success` or a `Failure`. So `.cmd` and `.next` compile only after the test checks that the step is a Command. `node:assert`'s `assert(step.type === 'Command')` is such a check, and TypeScript follows it. Jest's and Vitest's `expect` is not. `pure-effect/testing` has two helpers that work with any test framework. `assertStep` checks the kind of step, and `assertCommand` checks a Command's name too. Each returns the step typed as what it checked. Otherwise each throws an `AssertionError` that names what it found, such as `Expected Command 'cmdSaveUser', got Failure("Email already in use.")`:
+A flow is typed as any kind of step it could start with, since validation may already have returned a `Success` or a `Failure`. So `.cmd` and `.next` compile only after the test checks that the step is a Command.
+
+`node:assert`'s `assert(step.type === 'Command')` is such a check. Jest's and Vitest's `expect` is not.
+
+`pure-effect/testing` has two helpers that work with any test framework. `assertStep` checks the kind of step, and `assertCommand` checks a Command's name too.
+
+Each returns the step typed as what it checked, or throws an `AssertionError` that names what it found, such as `Expected Command 'cmdSaveUser', got Failure("Email already in use.")`:
+
+In this example, `saveUserWithRetry` is the `Retry` around `saveUser` from the [README](../README.md#retry-try-a-failed-call-again):
 
 ```ts
 import { assertCommand, assertStep } from 'pure-effect/testing';

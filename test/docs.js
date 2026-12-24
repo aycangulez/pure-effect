@@ -82,7 +82,7 @@ describe('README examples', function () {
         // nothing, which is the failure this whole suite exists to rule out.
         const inReadme = sections.flat().length;
         const inReference = referenceSections.flat().length;
-        assert.ok(inReadme >= 20, `expected the README to hold examples, found ${inReadme}`);
+        assert.ok(inReadme >= 15, `expected the README to hold examples, found ${inReadme}`);
         assert.ok(inReference >= 3, `expected REFERENCE.md to hold examples, found ${inReference}`);
         // The TypeScript guide holds only ts blocks, which the suite below compiles.
         for (const { name, text } of guides) {
@@ -177,6 +177,12 @@ describe('README examples', function () {
         checkoutFlow: stubCommand,
         mySpans: [{ attributes: { 'effect.path': '0', output: {} } }],
         flags: { get: async () => false },
+        // What the building block cards and the workflows name and never call.
+        getProfile: stubCommand,
+        getOrders: stubCommand,
+        holdStock: stubCommand,
+        releaseStock: stubCommand,
+        cache: { get: async () => ({ amount: 1 }) },
         chargeCard: stubCommand,
         sendReceipt: stubCommand,
         validateOrder: stubCommand,
@@ -310,9 +316,14 @@ describe('README examples', function () {
     };
 
     it('should run every example, assertions included, without performing I/O', async function () {
-        // The Quick Start shows one flow written two ways, and they must stay the same flow.
+        // The docs say a generator over the Quick Start's steps is the same flow as its pipeline.
         const sameFlow = `
             for (const given of [input, { email: 'bad-email', password: 'password123' }]) {
+                const registerUserFlowGen = effectGen(function* (input) {
+                    yield* step(validateRegistration(input));
+                    yield* step(ensureEmailAvailable(input));
+                    return yield* step(saveUser(input));
+                });
                 const piped = await recordEffect(registerUserFlow(given));
                 const generated = await recordEffect(registerUserFlowGen(given));
                 assert.deepEqual(generated.result, piped.result);
@@ -1151,15 +1162,16 @@ describe('Declaration parity', function () {
 });
 
 describe('Rules file', function () {
-    // RULES.md ships so an agent that sees only node_modules finds the rules, and it is generated from the README so
-    // the two cannot drift. These pin that it is current, that the README keeps the rules where the generator reads
-    // them, and that every link in it lands on the heading it names.
+    // RULES.md ships so an agent that sees only node_modules finds the rules. Its rules are written by hand and its task
+    // index is generated. These pin that the index is current, that the rules stay where the generator reads them, and
+    // that every link in it lands on the heading it names.
     const readme = readFileSync('README.md', 'utf8');
+    const rulesText = readFileSync('RULES.md', 'utf8');
     const guides = Object.fromEntries(GUIDES.map((name) => [name, readFileSync(name, 'utf8')]));
 
     it('should hold exactly the RULES.md the generator writes', async function () {
         this.timeout(20000);
-        const generated = await rulesFile(readme, guides);
+        const generated = await rulesFile(rulesText, guides);
         assert.ok(
             readFileSync('RULES.md', 'utf8') === generated,
             'RULES.md differs from the generator: run npm run generate'
@@ -1167,13 +1179,14 @@ describe('Rules file', function () {
     });
 
     it('should keep the twelve rules as one numbered list between one pair of markers', function () {
-        const items = rulesSection(readme).split('\n');
+        const items = rulesSection(rulesText).split('\n');
         items.forEach((item, index) =>
             assert.ok(item.startsWith(`${index + 1}. **`), `rule ${index + 1} reads '${item}'`)
         );
-        // The section opens by counting them, so adding or removing a rule means changing that sentence too.
-        assert.equal(items.length, 12, 'the README says "Twelve rules": change it with the list');
-        assert.ok(readme.includes('Twelve rules cover most of what goes wrong.'));
+        // RULES.md and the README count them, so adding or removing a rule means changing those sentences too.
+        assert.equal(items.length, 12, 'RULES.md and the README say there are twelve rules: change both with the list');
+        assert.ok(rulesText.includes('Twelve rules cover most of what goes wrong'));
+        assert.ok(readme.includes('the twelve rules for writing a flow'));
     });
 
     it('should give headings the anchors GitHub gives them', function () {
@@ -1198,7 +1211,7 @@ describe('Rules file', function () {
             ...Object.fromEntries(GUIDES.map((name) => [name, new Set(headingAnchors(guides[name]))]))
         };
         const links = [...readFileSync('RULES.md', 'utf8').matchAll(/\]\(([^)]*)\)/g)].map((match) => match[1]);
-        assert.ok(links.length >= 20, `expected RULES.md to link to the README, found ${links.length} links`);
+        assert.ok(links.length >= 20, `expected RULES.md to link to the guides, found ${links.length} links`);
         links.forEach((link) => {
             const [file, anchor] = link.split('#');
             assert.ok(file in headings && anchor, `RULES.md links to '${link}', not to a heading in a shipped file`);
@@ -1229,7 +1242,9 @@ describe('Documentation links', function () {
     // README.md and the guides teach and REFERENCE.md holds the exact rules, and they link into each other, so a
     // heading renamed or moved in any of them breaks links nothing else would notice.
     const docs = /** @type {Record<string, string>} */ (
-        Object.fromEntries(['README.md', 'REFERENCE.md', ...GUIDES].map((name) => [name, readFileSync(name, 'utf8')]))
+        Object.fromEntries(
+            ['README.md', 'RULES.md', 'REFERENCE.md', ...GUIDES].map((name) => [name, readFileSync(name, 'utf8')])
+        )
     );
 
     it('should link only to headings that exist, each of them once', function () {
@@ -1255,10 +1270,12 @@ describe('Documentation links', function () {
         }
     });
 
-    it('should link the README to REFERENCE.md and each guide from its table of contents', function () {
-        const contents = docs['README.md'].split('## Installation')[0];
+    it('should link the README to RULES.md, REFERENCE.md and each guide from its last section', function () {
+        const contents = docs['README.md'].split('## Where to Go Next')[1];
+        assert.match(contents, /\]\(RULES\.md\)/);
         assert.match(contents, /\]\(REFERENCE\.md\)/);
-        for (const name of GUIDES) assert.ok(contents.includes(`](${name})`), `the contents do not link to ${name}`);
+        for (const name of GUIDES)
+            assert.ok(contents.includes(`](${name})`), `Where to Go Next does not link to ${name}`);
     });
 });
 

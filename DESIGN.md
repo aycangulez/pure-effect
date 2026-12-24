@@ -58,7 +58,7 @@ Everything is in `index.js`, and `index.d.ts` declares it.
 
 ### Composing without combinators
 
-The README's `Composing Larger Flows` section shows the patterns the primitives already support: branching into sub-pipelines, joining `Parallel` results, and small local joins, written as named steps, that carry a minimal value shaped for their purpose. That is why no combinators were added for them.
+The `Composing Larger Flows` section of `guides/writing-flows.md` shows the patterns the primitives already support: branching into sub-pipelines, joining `Parallel` results, and small local joins, written as named steps, that carry a minimal value shaped for their purpose. That is why no combinators were added for them.
 
 Its advice against a growing accumulator object is bug avoidance, not taste. An accumulator hides which step depends on what, lets stale fields outlive the steps that produced them, and widens what carries PII. Keep the examples threading minimal values.
 
@@ -74,7 +74,7 @@ A Command's identity is `commandName(eff)`: a non-empty string `meta.name`, else
 - `meta` is not checked. It belongs to the user, whose hooks read whatever keys they put on it, so a `meta.name` that is not a non-empty string is ignored, and the Command falls back to `cmd.name`, rather than refused. An October 2026 DX experiment flagged the silent fallback; the maintainer kept it, and the README states it.
 - `meta` can come second when a Command has no `next`: `Command(cmd, { name })`. `next` is a function, so an object in its place can only be `meta`. It went third only, after an `undefined`, and from September 2026 an object second was refused with a message naming that form, since a Command then ran and its run rejected with `effect.next is not a function`. Seven agents across three October 2026 DX rounds called `Command(cmd, undefined, { name })` awkward, mostly for `Parallel` branches built by one function. Accepting it changes no working code, since the form threw. The types take `CommandMeta` in `next`'s place rather than adding a third overload, so a mistake in `next` still reports two overloads. A Command given `meta` both second and third throws.
 
-The README shows two shorter forms where it first teaches a Command and the context: naming a Command where it is built, and reading the context once in a generator flow with `yield* step(Ask())`. Both already worked. In the November 2026 rounds every agent wrote the two-statement wrapper instead, 20 to 40 times each, and one wrote twelve `Ask` wrappers, since those were the forms the README's examples used. A `commands(service)` helper that builds a named Command per method was weighed in the same month and left for a separate decision: it removes the wrapper in a generator flow, and in a pipeline only if `Command` also takes a built Command and a `next`.
+The docs show two shorter forms where they first teach a Command and the context: naming a Command where it is built, and reading the context once in a generator flow with `yield* step(Ask())`. Both already worked. In the November 2026 rounds every agent wrote the two-statement wrapper instead, 20 to 40 times each, and one wrote twelve `Ask` wrappers, since those were the forms the README's examples used. A `commands(service)` helper that builds a named Command per method was weighed in the same month and left for a separate decision: it removes the wrapper in a generator flow, and in a pipeline only if `Command` also takes a built Command and a `next`.
 
 ## Composition and the flow's input
 
@@ -95,9 +95,9 @@ A `Failure` holds only its error, untrimmed, since a test and a developer both n
 
 - The key is a copy of the root. The last step can return an object other flows share, such as a `Failure` kept in a constant, and keying on that would hand one run's input to another run's recorder.
 - A nested pipeline's root is a new object, built by the outer `effectPipe`, so `onRun` gets the input of the flow that was called rather than a sub-pipeline's.
-- Only `effectPipe` and `effectGen` record an input. A flow whose root is a bare `Command`, `Ask`, `Retry` or `Parallel` has none, so neither a hook-based recorder nor `recordEffect` records one. The README says to wrap such a flow in a one-step pipeline, since nothing can recover an input that only a closure holds.
+- Only `effectPipe` and `effectGen` record an input. A flow whose root is a bare `Command`, `Ask`, `Retry` or `Parallel` has none, so neither a hook-based recorder nor `recordEffect` records one. Nor has one built by `effectGen` and then wrapped in a `Final`, `Retry` or `Parallel`, and the flight recorder's warning says so, since agents who saw it had used `effectGen` already. `REFERENCE.md` says to wrap such a flow in a one-step pipeline, since nothing can recover an input that only a closure holds.
 - Anything that wraps `onRun` passes `initialInput` and `context` on, as `chainHooks` does, or a recorder inside it stores neither.
-- A flow takes one input. `effectGen` refuses a generator function that declares more than one parameter, since only the first value is recorded and every run after the first builds the flow again from it, so a second parameter could only be `undefined`. In the second DX round, a webhook worker written as `function* (batch, { limit })` silently ran with the default `limit`, and took bisecting to diagnose. The check is on the definition, not the call: `list.map(flow)` passes an index and the list as well, and the loop recipe maps a list onto a flow, so refusing extra arguments at the call would break it. `effectPipe`'s steps are not checked the same way, since a step is often a helper shared with callers that pass an optional second argument; the README states the one-input rule instead. TypeScript already refuses a body with two parameters.
+- A flow takes one input. `effectGen` refuses a generator function that declares more than one parameter, since only the first value is recorded and every run after the first builds the flow again from it, so a second parameter could only be `undefined`. In the second DX round, a webhook worker written as `function* (batch, { limit })` silently ran with the default `limit`, and took bisecting to diagnose. The check is on the definition, not the call: `list.map(flow)` passes an index and the list as well, and the loop recipe maps a list onto a flow, so refusing extra arguments at the call would break it. `effectPipe`'s steps are not checked the same way, since a step is often a helper shared with callers that pass an optional second argument; `REFERENCE.md` states the one-input rule instead. TypeScript already refuses a body with two parameters.
 
 Every `Failure` used to carry the input; [A `Failure` carries only its error](#a-failure-carries-only-its-error) gives the case for moving it.
 
@@ -192,7 +192,7 @@ Outcomes:
 
 **Each attempt runs the entire wrapped tree again**, including Commands that already succeeded. A Command's `next` is part of that tree, so `Retry(Command(cmd, next))`, where `next` continues the flow, wraps everything downstream. A booking saga with two such nested retries charged a card nine times. The rule is that a retried Command keeps its default `next`, and the branching happens in a later pipeline step, as the README, the JSDoc and the second `Documented sharp edges` test say.
 
-Catching and retrying are alternatives. A miss caught inside the `cmd` function and returned as a value is an abort, so a `Retry` around it makes one call and never tries again. The README says to catch when the flow should handle the outcome as data, and to let it throw when `Retry` should act on it, which since November 2026 includes deciding with `retryIf` not to try it again.
+Catching and retrying are alternatives. A miss caught inside the `cmd` function and returned as a value is an abort, so a `Retry` around it makes one call and never tries again. `guides/failures.md` says to catch when the flow should handle the outcome as data, and to let it throw when `Retry` should act on it, which since November 2026 includes deciding with `retryIf` not to try it again.
 
 ### A `delay` function
 
@@ -230,7 +230,7 @@ How it works:
 Order:
 
 - Branches run through `runBounded`: `Promise.all` without a `limit`, and a pull-by-index worker pool with one, so results and paths follow array order either way.
-- Under `limit: 1` the pool is a sequential loop that stops at the first failure, unless `settled`. That is how the README's `Writing Loops` writes a `for` loop in a pipeline: a step that gets the list, then a `Parallel` that maps over it. A test therefore pins the order branches start in, as well as the order results return.
+- Under `limit: 1` the pool is a sequential loop that stops at the first failure, unless `settled`. That is how `Writing Loops`, in `guides/writing-flows.md`, writes a `for` loop in a pipeline: a step that gets the list, then a `Parallel` that maps over it. A test therefore pins the order branches start in, as well as the order results return.
 
 Failure:
 
@@ -964,7 +964,7 @@ The earlier decision rested mostly on surprises. A decision written inline is re
 
 ### No catch
 
-An `Attempt` node was designed and rejected. Catch brings non-local control flow into a design whose point is explicit data flow. And every motivating case but one was already expressible, as the README's `Which Errors Are Data` section shows: an outcome the flow handles is data that a `next` branches on, and `Failure` means abort.
+An `Attempt` node was designed and rejected. Catch brings non-local control flow into a design whose point is explicit data flow. And every motivating case but one was already expressible, as the `Which Errors Are Data` section of `guides/failures.md` shows: an outcome the flow handles is data that a `next` branches on, and `Failure` means abort.
 
 The exception, recovering from `Retry` exhaustion inside the flow, became `Retry`'s per-use `onExhausted`, for three reasons:
 
@@ -996,7 +996,9 @@ It was dropped for what it does to the design:
 - What `next` receives would depend on how its Command was built, so a reader would have to look elsewhere to know whether it gets a result or an outcome.
 - Catching inside the Command's function is still needed to retry some errors and handle others as data, so it would be a second way to handle an I/O error, not a replacement.
 
-An I/O error the flow handles is caught inside the Command's function and returned as data, as the README's `Which Errors Are Data` shows.
+An I/O error the flow handles is caught inside the Command's function and returned as data, as `Which Errors Are Data` in `guides/failures.md` shows.
+
+A flow that has to try something else after a whole flow ended in a `Failure` runs that flow as the only branch of a settled `Parallel`, whose `next` gets the outcome as a value. It needs nothing new, but in two DX rounds an agent had to work it out, so `guides/failures.md` teaches it in Trying something else after a `Failure`. It is not a catch: the branch is a boundary, so its undos have run by then, and the decision sits in the step that reads the outcome.
 
 Since November 2026 `retryIf` covers the third reason's case, retrying some errors and handling others, without a catch in the function. The first two reasons still keep the settled Command out: `retryIf` is written on the `Retry`, where a reader looking for how a failure is handled already looks, and `next` still receives a result and nothing else.
 
@@ -1114,7 +1116,7 @@ The guide's branch section now wraps each branch in `Undo`, with an undo that re
 
 The awkward part of the local join, an argument trailing far from its function, is answered by naming the join as a step, as the README's `withCustomer` does. A lookup written in place joins in its Command's own `next`.
 
-Two other shapes were rejected too. A builder that accumulates named results (`bind`, as fp-ts and Effect-TS do it) is the accumulator the README warns against. And direct style, written as an async function with `await run(name, fn)` steps, gives up the guarantee that a replay does no I/O, since a stray `await` would run for real.
+Two other shapes were rejected too. A builder that accumulates named results (`bind`, as fp-ts and Effect-TS do it) is the accumulator `guides/writing-flows.md` warns against. And direct style, written as an async function with `await run(name, fn)` steps, gives up the guarantee that a replay does no I/O, since a stray `await` would run for real.
 
 ### No flows written as one function
 
@@ -1128,7 +1130,7 @@ It was dropped because its syntax hides how it runs:
 - It copied every answer on every run, which took a 5,000-step loop of object answers to 7.8 s, against about 1 ms through `next`.
 - It lost the error union in TypeScript, hid the data a flow is, which is what the README teaches, and left two styles for the docs to carry.
 
-Newcomers from `async`/`await` get the README's `Coming from async/await` section instead, which maps what they would write to the flow that does the same.
+Newcomers from `async`/`await` get the `Coming from async/await` section of `guides/writing-flows.md` instead, which maps what they would write to the flow that does the same.
 
 `effectGen` is the generator form this section's spike lacked. It advances its body live, so code in it runs once per run rather than once per step; it copies no answers, keeping them as a shared list; and it keeps the error union in TypeScript. It also keeps the two habits `flow(fn)` needed guards against loud: an `async function*` is refused, and a `catch` that recovers rejects the run.
 
@@ -1136,7 +1138,7 @@ Newcomers from `async`/`await` get the README's `Coming from async/await` sectio
 
 `Loop(start, pass)`, whose pass returned `Again(state)` to go round again or took a separate `while` condition, was proposed and dropped before it was built. It removed the self-call from a loop whose passes need each other's answers. But it read no more like the loop a newcomer from `async`/`await` would write than the recursion it replaced, and `Again` would have been a seventh node type for `chain` and the interpreter to carry.
 
-The README teaches a loop as a generator flow's `for` loop with `yield*`, the loop a reader coming from `async`/`await` already writes; each pass gets its own path in the trace. It once led with a pipeline's two parts, a step that gets the list and then `Parallel(list.map(f), { limit: 1 })`, and showed the `for` loop after; leading with the `for` loop made the section shorter as well as closer to that code.
+`guides/writing-flows.md` teaches a loop as a generator flow's `for` loop with `yield*`, the loop a reader coming from `async`/`await` already writes; each pass gets its own path in the trace. It once led with a pipeline's two parts, a step that gets the list and then `Parallel(list.map(f), { limit: 1 })`, and showed the `for` loop after; leading with the `for` loop made the section shorter as well as closer to that code.
 
 - The `Parallel` stays, for a pipeline and for what a `for` loop cannot do: running items at the same time, and keeping going past a failure, since a `catch` in a generator body cannot recover.
 - Cursor paging is a generator `do`/`while` loop, one page per step, so the trace records each page, a `Retry` repeats only the page that failed, and a flow test walks the pages. Before, that loop stayed an ordinary `async` function called from one Command, at the cost of one trace step holding the whole list, a `Retry` that started again from the first page, and a loop no flow test could see. A long paging loop holds little memory since a run an execution owns keeps no earlier answers ([Generator flows, judged by least surprise](#generator-flows-judged-by-least-surprise)).
@@ -1304,7 +1306,7 @@ Two alternatives were weighed. Dropping the input only from a settled `Parallel`
 
 ### Sharp edges are documented, not guarded
 
-Nine sharp edges are pinned by the `Documented sharp edges` suite, and each has a README Limitations entry:
+Nine sharp edges are pinned by the `Documented sharp edges` suite, and each has a Limitations entry in `REFERENCE.md`:
 
 - `Retry` repeating its whole wrapped tree.
 - A `Parallel` branch whose Command ignores its signal running to completion.
@@ -1366,7 +1368,7 @@ README snippets are code readers copy, and the `README examples` suite runs them
 
 How it runs them:
 
-- Every `js` block is extracted and executed as one program, with the Quick Start's definitions in scope, and everything outside the library stubbed, so every `assert` the README prints is live.
+- Every `js` block is extracted and executed as one program, with the Quick Start's definitions in scope, and everything outside the library stubbed, so every `assert` the README, a guide or `REFERENCE.md` prints is live.
 - Each block sees what the blocks above it in its section defined. Its scope sits inside the previous one's rather than sharing it, since two independent examples in one section both declare `result`.
 - It checks that blocks are found at all, since a regex that stopped matching would turn every check into a pass over nothing. It also checks that each block parses, and that every name imported from `'pure-effect'` is exported.
 
@@ -1381,7 +1383,7 @@ What a test can see: a tree walk checks which Command comes next, and a step's `
 Two shape rules keep documented pipelines honest, and the Quick Start follows both:
 
 - Every step accepts and returns the piped value. The email guard's `next` returns `Success(input)` rather than `Success(true)`, so `saveUser` receives the registration data. A guard that is already a Command threads the value at no cost, which is why no combinator is needed for it.
-- Prefer threading the value over `() => f(outer)`, without presenting it as a rule. Closing over an outer variable works in JavaScript, and the README says so. The cost is TypeScript's: a step that ignores its parameter constrains nothing about what produced it, so a changed upstream type raises no error. JavaScript examples have no type check at all, which is how the `Success(true)` bug shipped; the equivalent TypeScript is rejected with `'boolean' is not assignable to 'User'`.
+- Prefer threading the value over `() => f(outer)`, without presenting it as a rule. Closing over an outer variable works in JavaScript, and `REFERENCE.md` says so. The cost is TypeScript's: a step that ignores its parameter constrains nothing about what produced it, so a changed upstream type raises no error. JavaScript examples have no type check at all, which is how the `Success(true)` bug shipped; the equivalent TypeScript is rejected with `'boolean' is not assignable to 'User'`.
 
 ## Tooling and house rules
 
@@ -1416,7 +1418,9 @@ Its survivors are not a to-do list:
 
 Before calling a survivor new, apply the mutant by hand to the old code and the new and run the suite. A flip between runs is noise, and a mutant that survives both is an old gap rather than a regression. A survivor outside those classes is a behaviour no test pins, which is what the run is for.
 
-### `RULES.md` is generated from the README
+### `RULES.md` holds the rules, and its index is generated
+
+In December 2026 the rules moved out of the README, which became short (see [The README introduces](#the-readme-introduces-and-the-guides-teach)). `RULES.md` is now where they are written, between its markers, and `scripts/rules-file.js` writes only the task index around them. What follows is how it stood before, and why the file exists.
 
 `RULES.md` holds the README's twelve rules for writing a flow and an index of which README section covers each task. It ships in the package, and the first line of `index.d.ts` names it. `scripts/rules-file.js` writes it from the list between the README's `rules:start` and `rules:end` markers, pointing each link at `README.md`, and from the task index the script holds. A test fails when the file and the script disagree, and when a link names a heading the README lacks.
 
@@ -1426,7 +1430,7 @@ The README stays the one source. A copy edited by hand drifts, so the file is ge
 
 ### The size figure lives in one place
 
-The README's feature bullet states the minified, gzipped size in prose. Re-measure it with the size command in `CLAUDE.md` after changing `index.js`, and reword it when the number moves.
+The README's introduction states the minified, gzipped size in prose. Re-measure it with the size command in `CLAUDE.md` after changing `index.js`, and reword it when the number moves.
 
 The README has no size badge. `img.shields.io/bundlejs/size/pure-effect` was used until October 2026: it measured the latest published version with esbuild, the same tool, so it corrected itself after a publish. It was replaced by the Node version badge, `img.shields.io/node/v/pure-effect`, which reads `engines` from `package.json`, because a bundle-size badge at the top of the README signalled a frontend library, and this one is mostly used on servers, where the size matters for what it says about dependencies and cold starts rather than download cost. The bullet says that, and between a merge and a publish it no longer disagrees with a badge still showing the last release.
 
@@ -1438,7 +1442,7 @@ A correction to the README, the JSDoc, `CLAUDE.md` or this file changes nothing 
 
 So a docs change that ships with a behaviour change goes unmentioned in both, and one that ships alone gets no changelog entry. A commit that changes only documentation still needs a message, and it says why the docs changed.
 
-A new file the package ships is the exception, an October 2026 choice of the maintainer's made for `RULES.md`. A user can act on it, by pointing a coding agent at it or copying it into the agent's instructions, and the changelog is how someone upgrading learns it is there. A rewrite of a file that already shipped still gets no entry.
+There is no exception for a new documentation file the package ships. From October to December 2026 there was one, made for `RULES.md`, on the grounds that a user could act on such a file. The maintainer ended it in December 2026, from 0.27.0 on. Earlier sections keep their documentation entries, since a published section stays as it was released.
 
 ### The library is Pure Effect in prose
 
@@ -1464,7 +1468,7 @@ The maintainer's choice, made in October 2026. Entries had grown into paragraphs
 
 Write each paragraph and list item as one line, and let the editor wrap it, since hard breaks turn a one-word edit into a reflowed paragraph. `proseWrap: never` unwraps anything that arrives wrapped, but write it unwrapped in the first place. Code blocks and table rows are untouched.
 
-### No jargon in the README or `REFERENCE.md`
+### No jargon in the README, the guides or `REFERENCE.md`
 
 A reader meets the library there, and should not need vocabulary from functional programming, from the interpreter's internals, or from `CLAUDE.md` and this file.
 
@@ -1482,15 +1486,23 @@ The names the library exports are not jargon (`Command`, `Retry`, `Parallel`, `R
 - No catch, not no catch combinator.
 - Runs at the same time, not concurrently, wherever nothing turns on the distinction.
 
-`grep -rniE "thunk|combinator|monad|kleisli|effect tree|fan-in|fan-out|short-circuit|cooperative|imperative shell|arity|stamp" README.md REFERENCE.md` should print nothing.
+`grep -rniE "thunk|combinator|monad|kleisli|effect tree|fan-in|fan-out|short-circuit|cooperative|imperative shell|arity|stamp" README.md REFERENCE.md guides/` should print nothing.
 
 Abort is kept out because JavaScript gives it a meaning of its own, `AbortSignal` cancelling; all four agents that built from the published package with no instructions flagged the README's "a `Failure` means abort" as clashing with it. `CLAUDE.md` and this file keep it for the kind of failure, where it is defined. The same study found "walk" used for two things and defined for neither, so a term the README coins is defined where it first appears, and means one thing.
 
-A precise term may stay if the plain words follow it in the same breath, as `idempotent (safe to run more than once)` does in the Retry section. A term that needs a gloss every time it appears is one the README should not use. The precise words are fine everywhere else: `CLAUDE.md`, this file, JSDoc, code comments and test names.
+A precise term may stay if the plain words follow it in the same breath, as `idempotent (safe to run more than once)` does. A term that needs a gloss every time it appears is one the README should not use. The precise words are fine everywhere else: `CLAUDE.md`, this file, JSDoc, code comments and test names.
 
-### The README teaches, and `REFERENCE.md` holds the rules
+### The README introduces, and the guides teach
 
-`README.md` teaches each feature: how it works, what to do, one example, and a closing link to its rules. `REFERENCE.md` holds the API and every exact rule, edge case and "what happens when", by feature. A rule's full statement lives there once. Three kinds of short restatement stay, each with its own job and each linking to the full statement: the twelve Rules for Writing a Flow (and so `RULES.md`), a Limitations entry, and a guide's advice on what to do, such as "wrap only the Command that fails". What leaves a guide is the precise detail behind the advice: exactly which functions get the signal, how a fallback is typed, how each kind of entry is recorded. Both files ship, and `REFERENCE.md` keeps the API entries' headings, so their anchors survived the move.
+The maintainer's choice, made in December 2026. The README was 993 lines and 73,043 bytes, after five guides had already moved out. It listed four of the building blocks in one sentence, explained pipelines and generators side by side in five sections, and repeated the same warnings in several places. It is now one example, a card per building block, six common workflows, the hazards that cost money or data, and links.
+
+- `guides/writing-flows.md` took Coming from async/await, generators and pipelines, the context, `Parallel`, composing and loops. `guides/testing.md` took testing. `guides/failures.md` took `Retry`, and already covered what the README said about `Undo`. Limitations went to `REFERENCE.md`.
+- The README's examples are pipelines, with one `effectGen` card as the alternative, and `guides/writing-flows.md` teaches generator flows. A draft led with generators; the maintainer found them ugly, since `yield* step(...)` repeats on every line, and the earlier decision to keep the Quick Start a pipeline stands.
+- Two later sections describe the README before this change: Five guides, and the orientation sections.
+
+### `REFERENCE.md` holds the rules
+
+A guide teaches each feature: how it works, what to do, one example, and a closing link to its rules. (The README did until December 2026.) `REFERENCE.md` holds the API and every exact rule, edge case and "what happens when", by feature. A rule's full statement lives there once. Three kinds of short restatement stay, each with its own job and each linking to the full statement: the twelve Rules for Writing a Flow (in `RULES.md`), a Limitations entry, and a guide's advice on what to do, such as "wrap only the Command that fails". What leaves a guide is the precise detail behind the advice: exactly which functions get the signal, how a fallback is typed, how each kind of entry is recorded. Both files ship, and `REFERENCE.md` keeps the API entries' headings, so their anchors survived the move.
 
 The split reversed the rule below, in October 2026. The maintainer, trying to understand how a feature worked, kept meeting reference-level detail in the middle of its explanation, such as three paragraphs on exactly which Command functions receive the `AbortSignal` straight after cancellation is explained. Both DX rounds that month named the README's size, 129,329 bytes, as their top complaint. A survey found about 18 KB of reference prose outside the API Reference, about 7 KB of it inside guide sections, and four rules stated three times each, in a guide, the API Reference and Limitations: the signal rule, naming Commands, a trace keeping data rather than objects, and `Retry` repeating what it wraps. With nothing saying which statement was the authoritative one, a reader could not tell where to look.
 
@@ -1499,6 +1511,12 @@ The rule it replaced, as it stood until then:
 Each entry gives the signature, what it returns, and one line per option, parameter or rule. Where a guide section already teaches something, the entry links to it rather than teaching it again. Explanations live in the guide sections, and reasons in this file.
 
 The entries had grown into prose that re-taught the guides, a quarter of the README, which a cold DX evaluation called accurate throughout but dense. Rewritten this way, they lost a sixth of their words, and a rule such as one of `onStep`'s became a line a reader can find. A new option gets one line in its entry, and whatever more it needs goes in the section that teaches it.
+
+### No block over about 50 words
+
+The maintainer's choice, made in December 2026. After the README became short, a DX round still scored the docs 7.5, and all four agents called the guides or `REFERENCE.md` long or dense; none named the README. `REFERENCE.md` had 102 paragraphs, bullets and table cells over 50 words, the longest 164, since each new rule had been added to the end of an existing bullet.
+
+So a paragraph, bullet or table cell in the README, `RULES.md`, the guides and `REFERENCE.md` holds about 50 words at most. A bullet that needs more becomes a nested list with one rule per item, and an object's fields get a line each. The limit is a guide for the writer, and no test enforces it. A sentence cut to fit must keep its condition: a shorter rule that is wrong is worse than a long one.
 
 ### Five guides hold what the README moved out
 
@@ -1510,7 +1528,7 @@ The maintainer's choice, made in November 2026. All four agents in that month's 
 - `RULES.md` links a task to the guide when both a guide and the README have the heading, since the guide is where it is taught.
 - The guides ship in the package, since an agent or a reader who has only `node_modules` follows the README's links there.
 - The failure guide was moved to gather a subject, not to shrink the README. What to do when a Command may fail was spread over Rule 1, Rule 6 and two sections, with the undo pattern a third, under `Parallel`, and an agent in the first round shipped a stock leak for not connecting the undo pattern to its case. A second round, after the first four guides, left the docs score where it was in all four reports, so size was not what readers were missing. The README keeps the short form, the Quick Start's third step and the rules, each linking to the guide.
-- The other sections on building flows stay in the README, with Getting started, since every task in both rounds needed them.
+- The other sections on building flows stayed in the README until December 2026, with Getting started, since every task in both rounds needed them.
 - The Quick Start stays a pipeline, and gained one sentence pointing a TypeScript reader to the section on types, since both TypeScript agents reported hunting for it. Leading with generator flows was weighed and declined.
 
 ### The README's orientation sections stay short

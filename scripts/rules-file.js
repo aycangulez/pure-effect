@@ -1,11 +1,10 @@
 // @ts-check
 
 /**
- * Generates RULES.md, the rules for writing a flow and an index of where the README and the guides cover each task,
- * which ships in the package so an agent that sees only node_modules finds them. The rules are copied from between
- * the markers in README.md, with each link pointed at README.md; the task index is the list below. Run
- * `npm run generate` after editing either; a test fails when RULES.md and this output differ, so RULES.md is never
- * edited by hand.
+ * Generates the task index in RULES.md, which ships in the package so an agent that sees only node_modules finds the
+ * rules for writing a flow and where the guides cover each task. The rules themselves are written by hand in RULES.md,
+ * between its markers, and kept as they are; the rest of the file comes from the list below. Run `npm run generate`
+ * after editing the list; a test fails when RULES.md and this output differ.
  */
 
 import { readFile, writeFile } from 'node:fs/promises';
@@ -15,11 +14,12 @@ import * as prettier from 'prettier';
 export const BEGIN = '<!-- rules:start -->';
 export const END = '<!-- rules:end -->';
 
-const readmePath = fileURLToPath(new URL('../README.md', import.meta.url));
 const rulesPath = fileURLToPath(new URL('../RULES.md', import.meta.url));
 
-/** The guides the README hands a subject to. A heading both hold is linked in the guide, which teaches it. */
+/** The guides, which teach what the README only introduces. */
 export const GUIDES = [
+    'guides/writing-flows.md',
+    'guides/testing.md',
     'guides/failures.md',
     'guides/typescript.md',
     'guides/time-travel.md',
@@ -27,14 +27,14 @@ export const GUIDES = [
     'guides/hooks.md'
 ];
 
-/** Each task, and the headings in the README or a guide that cover it, by their text as written. */
+/** Each task, and the headings in a guide that cover it, by their text as written. */
 const TASKS = /** @type {[string, string[]][]} */ ([
     ['Test a decision or a branch without mocks', ['Testing Without Mocks']],
     [
         'Run a whole flow in a test from a table of answers, a retry that fails and then succeeds included',
         ['Testing a whole flow']
     ],
-    ['Write a flow that reads like `async` code', ['Writing Flows as Generators']],
+    ['Write a flow that reads like `async` code', ['Generators and Pipelines']],
     ['Port an `async` function, `try`/`catch` included', ['Coming from async/await', 'Translating `try`/`catch`']],
     ['Read request values such as a tenant or a request ID', ['Passing Runtime Context']],
     ['Test what a Command sends, such as a URL or a query', ['Testing what a Command sends']],
@@ -42,6 +42,8 @@ const TASKS = /** @type {[string, string[]][]} */ ([
     ['Wait as long as a server asks before trying again', ['Waiting as long as the server asks']],
     ['Run steps at the same time, with a limit', ['Running Effects in Parallel']],
     ['Undo earlier steps when a later one fails', ['Undoing work when a flow fails']],
+    ['Check that an undo is safe', ['Is your undo safe?']],
+    ['Try something else when a flow ends in a `Failure`', ['Trying something else after a `Failure`']],
     ['Undo what succeeded when a branch fails', ['Undoing what succeeded when a branch fails']],
     ['Check a rule over every way a flow can fail', ['Checking every way a flow can fail']],
     ['Loop over a list', ['Writing Loops']],
@@ -72,7 +74,7 @@ export const githubAnchor = (heading) =>
         .replace(/ /g, '-');
 
 /**
- * Every anchor the README's headings get, skipping `#` lines inside fenced code. A repeated heading gets `-1`, `-2`
+ * Every anchor a file's headings get, skipping `#` lines inside fenced code. A repeated heading gets `-1`, `-2`
  * and so on, as on GitHub.
  * @param {string} markdown
  */
@@ -92,27 +94,29 @@ export const headingAnchors = (markdown) => {
 };
 
 /**
- * The rules list between the README's markers.
- * @param {string} readme
+ * The rules list between the markers in RULES.md.
+ * @param {string} text
  */
-export const rulesSection = (readme) => {
-    const start = readme.indexOf(BEGIN);
-    const end = readme.indexOf(END);
-    if (start === -1 || end < start || readme.indexOf(BEGIN, start + 1) !== -1 || readme.indexOf(END, end + 1) !== -1) {
-        throw new Error(`README.md needs exactly one '${BEGIN}' ... '${END}' block.`);
+export const rulesSection = (text) => {
+    const start = text.indexOf(BEGIN);
+    const end = text.indexOf(END);
+    if (start === -1 || end < start || text.indexOf(BEGIN, start + 1) !== -1 || text.indexOf(END, end + 1) !== -1) {
+        throw new Error(`RULES.md needs exactly one '${BEGIN}' ... '${END}' block.`);
     }
-    return readme.slice(start + BEGIN.length, end).trim();
+    return text.slice(start + BEGIN.length, end).trim();
 };
 
 /**
- * The text of RULES.md, built from the README and the guides.
- * @param {string} readme
+ * The text of RULES.md: the rules it holds, and the task index built from the guides.
+ * @param {string} current - RULES.md as it stands
  * @param {Record<string, string>} guides - Each guide's text, by its file name
  */
-export async function rulesFile(readme, guides) {
-    const rules = rulesSection(readme).replace(/\]\(#/g, '](README.md#');
-    const fileOf = (/** @type {string} */ anchor) =>
-        Object.keys(guides).find((name) => headingAnchors(guides[name]).includes(anchor)) ?? 'README.md';
+export async function rulesFile(current, guides) {
+    const fileOf = (/** @type {string} */ anchor) => {
+        const file = Object.keys(guides).find((name) => headingAnchors(guides[name]).includes(anchor));
+        if (file === undefined) throw new Error(`No guide has a heading with the anchor '${anchor}'.`);
+        return file;
+    };
     const link = (/** @type {string} */ heading) => {
         const anchor = githubAnchor(heading);
         return `[${heading}](${fileOf(anchor)}#${anchor})`;
@@ -120,10 +124,10 @@ export async function rulesFile(readme, guides) {
     const tasks = TASKS.map(([task, headings]) => `- ${task}: ${headings.map(link).join(', ')}`);
     const source = [
         '# Rules for Writing a Pure Effect Flow',
-        '<!-- Generated by scripts/rules-file.js from README.md: edit those, then run npm run generate. -->',
-        'The rules for writing a correct flow, and where the README and the guides cover each task.',
+        '<!-- Edit the rules here. The rest is written by scripts/rules-file.js: edit that, then run npm run generate. -->',
+        'Twelve rules cover most of what goes wrong when writing a flow. The index after them says which guide covers each task.',
         '## Rules',
-        rules,
+        `${BEGIN}\n\n${rulesSection(current)}\n\n${END}`,
         '## Find It by Task',
         tasks.join('\n')
     ].join('\n\n');
@@ -137,8 +141,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
             GUIDES.map(async (name) => [name, await readFile(new URL(`../${name}`, import.meta.url), 'utf8')])
         )
     );
-    const generated = await rulesFile(await readFile(readmePath, 'utf8'), guides);
-    const current = await readFile(rulesPath, 'utf8').catch(() => '');
+    const current = await readFile(rulesPath, 'utf8');
+    const generated = await rulesFile(current, guides);
     if (generated === current) {
         console.log('RULES.md: already up to date.');
     } else {
