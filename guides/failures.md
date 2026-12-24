@@ -655,15 +655,16 @@ An undo runs when something has already gone wrong, so its mistakes are easy to 
 1. **Does it do nothing when there is nothing to undo?** It also runs when its own step failed, perhaps before doing anything.
 2. **Does it cover every state the step can leave behind?** Say a flow saves a loan, and the save goes through but times out. The loan is now `active`, so an undo that cancels only `pending` loans misses it.
 3. **Does it use an ID the flow had before the call?** The step's value is `undefined` after a timeout.
-4. **Does it decide only from its own step's failure?** That is its second argument, `failure`. A later error, such as a locked database, says nothing about whether the card was charged.
-5. **Does it undo when it is not sure?** Skip it only for an error you know left nothing behind, such as a declined card. Under a `Retry` you see only the last error, and an earlier try may have gone through.
-6. **Does it end in a `Failure` when it did not work?** An answer such as `{ refunded: false }` counts as a success until a `next` turns it into a `Failure`.
-7. **Does it end in a `Success` when nothing was there?** Otherwise every declined card pages someone about a failed undo.
-8. **Can it run twice?** A [recovery job](#a-recovery-job-for-runs-that-rejected) may run it again.
-9. **Does a failed undo reach a person?** Until you wire `onUndoFailed`, it is at most a line in the flight recorder's `console.error`.
-10. **Is finished work wrapped in `Final`?** Otherwise a later step that fails undoes it.
-11. **Does it need another undo to have worked first?** It runs even when that one failed. Put both steps in [one `Undo`](#undoing-work-when-a-flow-fails).
-12. **Does it delete the record your recovery job looks for?** Keep that record [outside the flow](#a-recovery-job-for-runs-that-rejected), where no undo touches it.
+4. **Could another run be using the same ID?** Two runs that share one can undo each other's work, so the run that loses frees the slot the winner booked. Give each run its own ID, or [release only what this run claimed](writing-flows.md#ending-a-flow-early-without-an-error).
+5. **Does it decide only from its own step's failure?** That is its second argument, `failure`. A later error, such as a locked database, says nothing about whether the card was charged.
+6. **Does it undo when it is not sure?** Skip it only for an error you know left nothing behind, such as a declined card. Under a `Retry` you see only the last error, and an earlier try may have gone through.
+7. **Does it end in a `Failure` when it did not work?** An answer such as `{ refunded: false }` counts as a success until a `next` turns it into a `Failure`.
+8. **Does it end in a `Success` when nothing was there?** Otherwise every declined card pages someone about a failed undo.
+9. **Can it run twice?** A [recovery job](#a-recovery-job-for-runs-that-rejected) may run it again.
+10. **Does a failed undo reach a person?** Until you wire `onUndoFailed`, it is at most a line in the flight recorder's `console.error`.
+11. **Is finished work wrapped in `Final`?** Otherwise a later step that fails undoes it.
+12. **Does it need another undo to have worked first?** It runs even when that one failed. Put both steps in [one `Undo`](#undoing-work-when-a-flow-fails).
+13. **Does it delete the record your recovery job looks for?** Keep that record [outside the flow](#a-recovery-job-for-runs-that-rejected), where no undo touches it.
 
 [`everyRun`](#checking-every-way-a-flow-can-fail), next, checks a flow's undos against every way its Commands can answer.
 

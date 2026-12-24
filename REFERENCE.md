@@ -121,7 +121,9 @@ It works only beside `settled: true`. Without it, building the `Parallel` throws
     - The trace records which failures it was asked about, and a replay asks about them in the same order.
     - Create the count in the step that builds the `Parallel`. Kept outside the flow, it carries over from one run to the next.
 
-A cancelled branch's outcome is a `Failure` whose error is named `ParallelCancelled`. The exception is a branch whose last Command was already running: its outcome is what that Command returned or threw.
+A cancelled branch's outcome is a `Failure` whose error is named `ParallelCancelled`, with one exception. When the branch's last Command was already running, its outcome is what that Command returned or threw.
+
+Under a `Retry`, a running Command that throws with retries left gives `ParallelCancelled` instead, because the next try never starts. Its own error is lost, even if `retryIf` would have given up on it.
 
 A stopped batch doesn't fail by itself, so a `Retry` around it doesn't try it again. Put the `Retry` inside each branch.
 
