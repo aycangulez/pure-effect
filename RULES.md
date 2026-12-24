@@ -2,7 +2,7 @@
 
 <!-- Edit the rules here. The rest is written by scripts/rules-file.js: edit that, then run npm run generate. -->
 
-Twelve rules cover most of what goes wrong when writing a flow. The index after them says which guide covers each task.
+Thirteen rules cover most of what goes wrong when writing a flow. The index after them says which guide covers each task.
 
 ## Rules
 
@@ -20,6 +20,7 @@ Twelve rules cover most of what goes wrong when writing a flow. The index after 
 10. **Return plain data from Commands, and keep the context to plain values.** A trace stores JSON, so a `Date` comes back as a string. Reach a service from the Command's function, and pass the service to the function that builds the flow. See [Passing Runtime Context](guides/writing-flows.md#passing-runtime-context).
 11. **Clean up in a `try`/`finally` around `runEffect`, not inside the flow.** See [How a generator flow stops](REFERENCE.md#how-a-generator-flow-stops).
 12. **Check the replay of a recorded run with `assertReproduced`, from `pure-effect/testing`.** A changed flow also ends in a `Failure`, so expecting one is not enough. `assertReproduced` catches that, a recorded step never reached, and a changed outcome. See [Checking that a replay ends the same way](guides/time-travel.md#checking-that-a-replay-ends-the-same-way).
+13. **Keep the record your recovery job looks for outside the flow.** Undos all run, even after one fails, so an undo that deletes the record hides the failure. When one undo must wait for another, use one `Undo` around both steps. See [Undoing work when a flow fails](guides/failures.md#undoing-work-when-a-flow-fails).
 
 <!-- rules:end -->
 

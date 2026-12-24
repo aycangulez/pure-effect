@@ -389,10 +389,11 @@ Know these before a flow goes live:
 - **A `Command` whose `next` starts another Command** is the same trap: inside a `Retry`, both run again. Continue in a later step instead.
 - **A crash or a bug undoes nothing.** `Undo` runs only when the run ends in a `Failure`. For the rest you need a [recovery job](guides/failures.md#a-recovery-job-for-runs-that-rejected).
 - **Any later `Failure` sets off an `Undo`,** even one in a step that hardly matters, such as sending an event. Wrap the work before it in `Final`.
+- **Keep the record your recovery job looks for outside the flow.** An undo runs even when another one failed, so an undo that deletes that record hides what is left to undo. The [recovery job template](guides/failures.md#a-recovery-job-for-runs-that-rejected) shows where to keep it.
 - **`redact` cleans traces, not results.** An error in a `Failure` can still hold personal data, so check what you log.
 - **A replay takes every answer from the recording,** so it cannot show that a query is right or that a sum is now correct. Test those directly.
 
-[RULES.md](RULES.md) has the twelve rules for writing a flow, and [Limitations](REFERENCE.md#limitations) has the full list of limits.
+[RULES.md](RULES.md) has the thirteen rules for writing a flow, and [Limitations](REFERENCE.md#limitations) has the full list of limits.
 
 ## Where to Go Next
 

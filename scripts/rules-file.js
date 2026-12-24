@@ -125,7 +125,7 @@ export async function rulesFile(current, guides) {
     const source = [
         '# Rules for Writing a Pure Effect Flow',
         '<!-- Edit the rules here. The rest is written by scripts/rules-file.js: edit that, then run npm run generate. -->',
-        'Twelve rules cover most of what goes wrong when writing a flow. The index after them says which guide covers each task.',
+        'Thirteen rules cover most of what goes wrong when writing a flow. The index after them says which guide covers each task.',
         '## Rules',
         `${BEGIN}\n\n${rulesSection(current)}\n\n${END}`,
         '## Find It by Task',

@@ -488,6 +488,12 @@ assert.equal(commandName(moveStock(transfer).effect), 'cmdTakeFromSource');
 assert.equal(commandName(moveStock(transfer).undo(undefined, undefined)), 'cmdCancelPut');
 ```
 
+[Checking every way a flow can fail](#checking-every-way-a-flow-can-fail) has a test that catches separate undos here.
+
+**Keep the record a recovery job looks for outside the flow.** Say the first step saves a `pending` row, and its undo deletes that row. If a refund then fails, the row is deleted anyway, and nothing shows the customer is still charged.
+
+So let the code that calls `runEffect` write the record, and mark it finished only when `runEffect` returned a result and no undo failed. The [recovery job template](#a-recovery-job-for-runs-that-rejected) does this. Separate undos are then safe, because no undo touches the record.
+
 **`Retry` inside `Undo`, or `Undo` inside `Retry`.** A `Retry` attempt that fails is undone on its own, so the order decides when the undo runs:
 
 - **`Undo(Retry(step), undo)`** undoes once, after the `Retry` has given up or a later step failed. Use it for a call that is safe to repeat, as a charge keyed by the booking's ID is: nothing is refunded between attempts. `chargeWithRetry`, below, is written this way.
@@ -689,6 +695,8 @@ An undo runs when something has already gone wrong, so its mistakes are easy to 
 8. **Can it run twice?** A [recovery job](#a-recovery-job-for-runs-that-rejected) may run it again.
 9. **Does a failed undo reach a person?** Until you wire `onUndoFailed`, it is at most a line in the flight recorder's `console.error`.
 10. **Is finished work wrapped in `Final`?** Otherwise a later step that fails undoes it.
+11. **Does it need another undo to have worked first?** It runs even when that one failed. Put both steps in [one `Undo`](#undoing-work-when-a-flow-fails).
+12. **Does it delete the record your recovery job looks for?** Keep that record [outside the flow](#a-recovery-job-for-runs-that-rejected), where no undo touches it.
 
 [`everyRun`](#checking-every-way-a-flow-can-fail), next, checks a flow's undos against every way its Commands can answer.
 
@@ -776,6 +784,61 @@ await assert.rejects(
     everyRun(thenFails(payAndSave)(booking), { outcomes, check: keepsWhatItSaved }),
     /refunded a saved booking/
 );
+```
+
+**Checking undos that depend on each other.** This flow moves stock between two warehouses. The stock may go back into the source only once it is out of the destination, or it ends up in both. This version gives each step its own `Undo`:
+
+```js
+const take = (transfer) => {
+    const cmdTake = () => inventory.take(transfer.id, transfer.from);
+    return Command(cmdTake, () => Success(transfer));
+};
+const put = (transfer) => {
+    const cmdPut = () => inventory.put(transfer.id, transfer.to);
+    return Command(cmdPut, () => Success(transfer));
+};
+const cancelPut = (transfer) => {
+    const cmdCancelPut = () => inventory.cancelPut(transfer.id);
+    return Command(cmdCancelPut, () => Success(transfer));
+};
+const cancelTake = (transfer) => {
+    const cmdCancelTake = () => inventory.cancelTake(transfer.id);
+    return Command(cmdCancelTake, () => Success(transfer));
+};
+const takeOrCancel = (transfer) => Undo(take(transfer), () => cancelTake(transfer));
+const putOrCancel = (transfer) => Undo(put(transfer), () => cancelPut(transfer));
+const separateUndos = effectPipe(takeOrCancel, putOrCancel);
+
+const moves = {
+    cmdTake: [ok, timeout],
+    cmdPut: [ok, timeout],
+    cmdCancelPut: [ok, timeout],
+    cmdCancelTake: [ok, timeout]
+};
+
+// The rule: when the put could not be cancelled, the stock does not go back into the source.
+const neverInBoth = ({ asked }) => {
+    const putStands = asked.some((step) => step.name === 'cmdCancelPut' && step.outcome !== ok);
+    const wentBack = asked.some((step) => step.name === 'cmdCancelTake');
+    assert.ok(!(putStands && wentBack), 'the stock is in both warehouses');
+};
+
+const transfer = { id: 'tr_1', from: 'nyc-1', to: 'nyc-2' };
+await assert.rejects(
+    everyRun(separateUndos(transfer), { outcomes: moves, check: neverInBoth }),
+    /the stock is in both warehouses/
+);
+```
+
+A rule that checked only that both cancels were asked for would pass here. So check each undo's `outcome` too, not only its name.
+
+The fix is one `Undo` around both steps. Its undo is a pipeline, so it stops when the put cannot be cancelled:
+
+```js
+const moveStock = (transfer) =>
+    Undo(effectPipe(take, put)(transfer), () => effectPipe(cancelPut, cancelTake)(transfer));
+
+await everyRun(moveStock(transfer), { outcomes: moves, check: neverInBoth });
 ```
 
 Use `everyRun` for a flow where failing halfway costs something. It takes the place of the tests that each set up one failure and check the same cleanup. Keep a test or two with `answers` that show what the flow does.

@@ -1178,15 +1178,19 @@ describe('Rules file', function () {
         );
     });
 
-    it('should keep the twelve rules as one numbered list between one pair of markers', function () {
+    it('should keep the thirteen rules as one numbered list between one pair of markers', function () {
         const items = rulesSection(rulesText).split('\n');
         items.forEach((item, index) =>
             assert.ok(item.startsWith(`${index + 1}. **`), `rule ${index + 1} reads '${item}'`)
         );
         // RULES.md and the README count them, so adding or removing a rule means changing those sentences too.
-        assert.equal(items.length, 12, 'RULES.md and the README say there are twelve rules: change both with the list');
-        assert.ok(rulesText.includes('Twelve rules cover most of what goes wrong'));
-        assert.ok(readme.includes('the twelve rules for writing a flow'));
+        assert.equal(
+            items.length,
+            13,
+            'RULES.md and the README say there are thirteen rules: change both with the list'
+        );
+        assert.ok(rulesText.includes('Thirteen rules cover most of what goes wrong'));
+        assert.ok(readme.includes('the thirteen rules for writing a flow'));
     });
 
     it('should give headings the anchors GitHub gives them', function () {
