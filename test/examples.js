@@ -16,6 +16,7 @@ import {
     timeTravel
 } from '../index.js';
 import { enableTelemetry, telemetryHooks } from '../examples/opentelemetry-example.js';
+import { makeBookings } from '../examples/recovery-job.js';
 import { recordingHooks } from '../flight-recorder.js';
 import { importCopiedExample, jsTypeErrors, consumerTypeErrors, consumerFilesTypeErrors } from './helpers.js';
 import { jsDeclarations } from '../scripts/js-declarations.js';
@@ -472,5 +473,159 @@ describe('examples/opentelemetry-example.js and a failed undo', function () {
         assert.equal(spans[0].attributes['pure_effect.undo_failed'], true);
         assert.equal(spans[1].name, 'Parallel');
         assert.ok(spans.slice(1).every((s) => !('pure_effect.undo_failed' in s.attributes)));
+    });
+});
+
+describe('examples/recovery-job.js', function () {
+    beforeEach(() => configureEffect());
+    afterEach(() => configureEffect());
+
+    const failsWith = (/** @type {string} */ message, /** @type {string} */ code) =>
+        Object.assign(new Error(message), { code });
+
+    /**
+     * The example over in-memory services and a clock. A booking's ID says what goes wrong with it, and
+     * `refundsToFail` fails that many refunds.
+     */
+    const setup = () => {
+        /** @type {Set<string>} */
+        const held = new Set();
+        /** @type {Set<string>} */
+        const charged = new Set();
+        /** @type {Set<string>} */
+        const saved = new Set();
+        /** @type {Map<string, { status: string, at: number }>} */
+        const rows = new Map();
+        /** @type {string[]} */
+        const pages = [];
+        const world = { clock: 0, refundsToFail: 0, held, charged, saved, rows, pages };
+        const jobs = makeBookings({
+            leaseMs: 60_000,
+            pager: { alert: async (message) => pages.push(message) },
+            airline: { hold: async (id) => held.add(id), release: async (id) => held.delete(id) },
+            payments: {
+                charge: async (id) => {
+                    if (id === 'bk_declined') throw failsWith('Card declined.', 'card_declined');
+                    charged.add(id);
+                    if (id === 'bk_timeout') throw failsWith('Gateway timeout.', 'ETIMEDOUT');
+                },
+                refund: async (id) => {
+                    if (world.refundsToFail > 0) {
+                        world.refundsToFail -= 1;
+                        throw new Error('Gateway unavailable.');
+                    }
+                    charged.delete(id);
+                }
+            },
+            trips: {
+                start: async (id) => rows.set(id, { status: 'started', at: world.clock }),
+                finish: async (id, status) => rows.set(id, { status, at: world.clock }),
+                findStarted: async (before) =>
+                    [...rows].filter(([, row]) => row.status === 'started' && row.at <= before).map(([id]) => id),
+                save: async (id) => {
+                    saved.add(id);
+                    if (id === 'bk_savetimeout') throw failsWith('Database timeout.', 'ETIMEDOUT');
+                },
+                unsave: async (id) => saved.delete(id),
+                isSaved: async (id) => saved.has(id)
+            },
+            mailer: {
+                send: async (id) => {
+                    if (id === 'bk_unsent') throw new Error('Mail server down.');
+                    // A bug after the save: the next step reads messageId of nothing.
+                    return /** @type {any} */ (id === 'bk_bug' ? undefined : { messageId: `m_${id}` });
+                }
+            }
+        });
+        const book = (/** @type {string} */ id) => jobs.book({ id, flight: 'TK1', total: 500 });
+        /** What stands for a booking: whether its seat is held, its card charged, and its status. */
+        const state = (/** @type {string} */ id) => [held.has(id), charged.has(id), rows.get(id)?.status];
+        return { world, book, state, recoverBookings: jobs.recoverBookings };
+    };
+
+    it('should run as it is when copied into a project that installs the library', async function () {
+        const copied = await importCopiedExample('recovery-job.js');
+        assert.equal(typeof copied.makeBookings, 'function');
+    });
+
+    it('should type-check in a project with exactOptionalPropertyTypes', function () {
+        this.timeout(20000);
+        assert.deepEqual(jsTypeErrors('examples/recovery-job.js'), []);
+    });
+
+    it('should finish a run that ended with nothing left to undo, and leave the job nothing', async function () {
+        const { world, book, state, recoverBookings } = setup();
+        const booked = await book('bk_ok');
+        assert.deepEqual(booked, Success({ bookingId: 'bk_ok', messageId: 'm_bk_ok' }));
+        assert.deepEqual(state('bk_ok'), [true, true, 'booked']);
+        await book('bk_declined');
+        assert.deepEqual(state('bk_declined'), [false, false, 'undone']);
+        await recoverBookings(1_000_000);
+        assert.deepEqual(state('bk_ok'), [true, true, 'booked']);
+        assert.deepEqual(world.pages, []);
+    });
+
+    it('should keep a booking a bug rejected after the save, since undoing it would refund a saved one', async function () {
+        const { book, state, recoverBookings } = setup();
+        await assert.rejects(book('bk_bug'), TypeError);
+        assert.deepEqual(state('bk_bug'), [true, true, 'started'], 'a rejected run undoes nothing');
+        await recoverBookings(60_000);
+        assert.deepEqual(state('bk_bug'), [true, true, 'booked']);
+    });
+
+    it('should undo a booking a crash stopped before the save', async function () {
+        const { world, state, recoverBookings } = setup();
+        world.rows.set('bk_crash', { status: 'started', at: 0 });
+        world.held.add('bk_crash');
+        world.charged.add('bk_crash');
+        await recoverBookings(60_000);
+        assert.deepEqual(state('bk_crash'), [false, false, 'undone']);
+    });
+
+    it('should page a person for a failed undo, and try again on each pass until it works', async function () {
+        // A hook installed at startup hears the failed undo too: the per-call hook runs beside it, not in its place.
+        /** @type {[string, string][]} */
+        const records = [];
+        configureEffect({ onUndoFailed: (failure, context) => void records.push([context.bookingId, failure.name]) });
+        const { world, book, state, recoverBookings } = setup();
+        world.refundsToFail = 2;
+        const timedOut = await book('bk_timeout');
+        assert.equal(/** @type {any} */ (timedOut).error.code, 'ETIMEDOUT');
+        assert.deepEqual(state('bk_timeout'), [true, true, 'started'], 'the failed refund stops before the release');
+        assert.deepEqual(records, [['bk_timeout', 'cmdRefundCard']]);
+        assert.deepEqual(world.pages, ['Undo cmdRefundCard failed for booking bk_timeout.']);
+
+        await recoverBookings(60_000);
+        assert.deepEqual(state('bk_timeout'), [true, true, 'started']);
+        assert.equal(world.pages[1], 'Recovery could not undo booking bk_timeout; the next pass tries again.');
+
+        await recoverBookings(70_000);
+        assert.deepEqual(state('bk_timeout'), [false, false, 'undone']);
+        assert.equal(world.pages.length, 2);
+    });
+
+    it('should leave a booking alone until its lease is over', async function () {
+        const { world, state, recoverBookings } = setup();
+        world.rows.set('bk_running', { status: 'started', at: 100_000 });
+        world.held.add('bk_running');
+        await recoverBookings(159_999);
+        assert.deepEqual(state('bk_running'), [true, false, 'started']);
+        await recoverBookings(160_000);
+        assert.deepEqual(state('bk_running'), [false, false, 'undone']);
+    });
+
+    it('should keep a booking when a step after the save fails', async function () {
+        const { book, state } = setup();
+        const unsent = await book('bk_unsent');
+        assert.equal(/** @type {any} */ (unsent).error.message, 'Mail server down.');
+        assert.deepEqual(state('bk_unsent'), [true, true, 'booked']);
+    });
+
+    it('should undo a booking whose save went through and then timed out, the save included', async function () {
+        const { world, book, state } = setup();
+        const timedOut = await book('bk_savetimeout');
+        assert.equal(/** @type {any} */ (timedOut).error.code, 'ETIMEDOUT');
+        assert.deepEqual(state('bk_savetimeout'), [false, false, 'undone']);
+        assert.equal(world.saved.has('bk_savetimeout'), false);
     });
 });

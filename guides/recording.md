@@ -158,18 +158,32 @@ Exact rules: [the flight recorder](../REFERENCE.md#pure-effectflight-recorder).
 
 The flight recorder stores a trace once its run has ended. So a process that is killed, by a deploy, by running out of memory or by a crash, loses the traces of the runs it was in the middle of.
 
-`journal` writes each step down as it happens, and `unfinishedRuns` reads back the runs that never ended:
+`journal` writes each step down as it happens, and `unfinishedRuns` reads back the runs that never ended.
+
+**Write the journal.** Each run gets a file of its own, which is deleted when the run ends. So a file left behind by a process that is gone is a run that never ended:
 
 ```js
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
-import { enableRecording, unfinishedRuns } from 'pure-effect/flight-recorder';
+import { appendFileSync, mkdirSync, unlinkSync } from 'node:fs';
+import { enableRecording } from 'pure-effect/flight-recorder';
 
-// One file per run, named after its process and deleted when the run ends. So a file left behind by a process that is
-// gone is a run that never ended.
-const folder = 'journal';
-const reported = 'journal-reported';
-mkdirSync(folder, { recursive: true });
-mkdirSync(reported, { recursive: true });
+mkdirSync('journal', { recursive: true });
+
+enableRecording({
+    sink, // your function that stores a trace, as in Recording in Production
+    redact, // the journal holds only what it lets through
+    journal: (event) => {
+        const file = `journal/${process.pid}-${event.run}.ndjson`;
+        if (event.event === 'end') unlinkSync(file);
+        else appendFileSync(file, JSON.stringify(event) + '\n');
+    }
+});
+```
+
+**Read it at startup,** before this process runs any flow. Skip the files of processes that are still running, and move each file you have reported, so the next start doesn't report it again:
+
+```js
+import { mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs';
+import { unfinishedRuns } from 'pure-effect/flight-recorder';
 
 const isRunning = (pid) => {
     try {
@@ -180,28 +194,17 @@ const isRunning = (pid) => {
     }
 };
 
-// At startup, before this process runs any flow: what were the processes that died doing?
-for (const name of readdirSync(folder)) {
+mkdirSync('journal-reported', { recursive: true });
+for (const name of readdirSync('journal')) {
     const pid = Number(name.split('-')[0]);
     // This process has no runs yet, so a file with its own ID was left by an earlier one.
     if (pid !== process.pid && isRunning(pid)) continue;
-    const lines = readFileSync(`${folder}/${name}`, 'utf8').split('\n');
-    for (const { trace, startedAt, inFlight } of unfinishedRuns(lines)) {
-        const steps = inFlight.map((step) => `${step.command} ${JSON.stringify(step.meta ?? {})}`).join(', ');
-        console.error(`${trace.flowName}, started ${startedAt}, never ended. In flight: ${steps || 'nothing'}`);
+    for (const run of unfinishedRuns(readFileSync(`journal/${name}`, 'utf8').split('\n'))) {
+        const steps = run.inFlight.map((step) => `${step.command} ${JSON.stringify(step.meta ?? {})}`);
+        console.error(`${run.trace.flowName}, started ${run.startedAt}, never ended. In flight: ${steps.join(', ')}`);
     }
-    renameSync(`${folder}/${name}`, `${reported}/${name}`); // so the next start doesn't report it again
+    renameSync(`journal/${name}`, `journal-reported/${name}`);
 }
-
-enableRecording({
-    sink, // your function that stores a trace, as in Recording in Production
-    redact, // the journal holds only what it lets through
-    journal: (event) => {
-        const file = `${folder}/${process.pid}-${event.run}.ndjson`;
-        if (event.event === 'end') unlinkSync(file);
-        else appendFileSync(file, JSON.stringify(event) + '\n');
-    }
-});
 ```
 
 It prints a line such as `checkout, started 2026-12-22T09:00:00.000Z, never ended. In flight: cmdChargeCard {"orderId":"o1"}`. The order's ID is there because the Command was built with it in its `meta`, as in `Command(cmdChargeCard, next, { orderId: order.id })`.
@@ -276,34 +279,30 @@ Most of each response is never read. `redact`, the option that keeps secrets out
 The example uses `recordEffect` and `replayEffect` from `pure-effect` and `assertReproduced` from `pure-effect/testing`, and `catalog` stands for your API client:
 
 ```js
-import { Success, Command, effectPipe, recordEffect, replayEffect } from 'pure-effect';
-import { assertReproduced } from 'pure-effect/testing';
-
-// The catalog answers with the whole work: its title and authors, and a description, covers, subjects and links.
-const fetchWork = (key) => {
-    const cmdFetchWork = () => catalog.getWork(key);
-    return Command(cmdFetchWork);
-};
-
-// The flow reads only the key, the title and the authors.
+const fetchWork = (key) => Command(() => catalog.getWork(key), { name: 'cmdFetchWork' });
 const toListing = (work) => Success({ key: work.key, title: work.title, authors: work.authors.length });
 const listWork = (key) => effectPipe(fetchWork, toListing)(key);
 
-// Keeps the three fields the flow reads, and each author's key. A value of any other shape, such as null for a lookup
-// that found nothing, is kept whole: a redact that throws leaves the value out of the trace, so its replay stops there.
+// Keeps the three fields toListing reads. Any other shape, such as null for nothing found, is kept whole.
 const trimWork = (work) =>
-    work !== null && typeof work === 'object' && Array.isArray(work.authors)
+    Array.isArray(work?.authors)
         ? { key: work.key, title: work.title, authors: work.authors.map((author) => ({ key: author?.key })) }
         : work;
 const redact = (value, name, kind) => (kind === 'result' && name === 'cmdFetchWork' ? trimWork(value) : value);
+```
 
-// The records worth replaying most are the malformed ones, so the trim copes with them.
-assert.equal(trimWork(null), null);
-assert.deepEqual(trimWork({ key: 'w1', authors: [null] }).authors, [{ key: undefined }]);
+In a test, record a run with the trim, then replay it. If the trim dropped a field `toListing` reads, this fails:
 
-// In a test: record a run with the trim, then replay it. A field toListing reads that the trim dropped fails here.
+```js
+import { recordEffect, replayEffect } from 'pure-effect';
+import { assertReproduced } from 'pure-effect/testing';
+
 const { trace } = await recordEffect(listWork('/works/OL45804W'), { redact });
 assertReproduced(await replayEffect(listWork(trace.initialInput), trace));
+
+// The records worth replaying most are the malformed ones, so check that the trim copes with them.
+assert.equal(trimWork(null), null);
+assert.deepEqual(trimWork({ key: 'w1', authors: [null] }).authors, [{ key: undefined }]);
 ```
 
 Four things to get right:

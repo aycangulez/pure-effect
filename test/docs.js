@@ -237,6 +237,24 @@ describe('README examples', function () {
         airline: { hold: async () => ({ held: true }), release: async () => ({ released: true }) },
         bookings: { save: async () => ({ saved: true }) },
         events: { publish: async () => ({ published: true }) },
+        // The recovery job's steps, and a store holding one booking whose run was killed.
+        holdSeat: stubCommand,
+        saveBooking: stubCommand,
+        unsaveBooking: stubCommand,
+        refundCard: stubCommand,
+        releaseSeat: stubCommand,
+        sendItinerary: stubCommand,
+        leaseMs: 60_000,
+        trips: (() => {
+            const rows = new Map([['bk_1', 'started']]);
+            return {
+                start: async (/** @type {string} */ id) => rows.set(id, 'started'),
+                finish: async (/** @type {string} */ id, /** @type {string} */ status) => rows.set(id, status),
+                findStarted: async () => [...rows].filter(([, status]) => status === 'started').map(([id]) => id),
+                isSaved: async () => false,
+                statusOf: async (/** @type {string} */ id) => rows.get(id)
+            };
+        })(),
         // The onUndoFailed example's record and alert; no undo in a later example fails, so neither is called.
         recovery: { record: async () => {} },
         pager: { alert: async () => {} },
@@ -386,6 +404,7 @@ describe('README TypeScript examples', function () {
             declare function registerUserFlow(input: { email: string; password: string }): Effect<{ id: number }, string>;
             declare function saveUserWithRetry(input: { email: string; password: string }): Effect<{ id: number }, string>;`,
         'Replaying in TypeScript': `
+            type Signup = { email: string; password: string };
             declare function registerUserFlow(input: Signup): Effect<{ id: number; email: string }, string>;
             declare function readTrace(id: string): Promise<string>;`
     };
@@ -989,144 +1008,6 @@ describe('Documented sharp edges', function () {
         const recorded = await recordEffect(charge(byCode));
         assert.equal((await replayEffect(charge(byCode), recorded.trace)).changed, null);
         assert.equal(refunds, 0);
-    });
-
-    it("should leave a run a bug rejected, or one whose undo failed, to the guide's recovery job, which keeps a saved booking", async function () {
-        // Pinned deliberately: a run that rejects undoes nothing, as a crash does not, and a run whose undo failed
-        // left something in place. The failures guide teaches a recovery job for all three; this runs that job's code,
-        // taken from the guide, against a run its bug rejected after the save, one a crash stopped before it, and one
-        // whose refund failed. A job that undid every started booking would refund the saved one.
-        const guide = readFileSync('guides/failures.md', 'utf8');
-        const heading = '### A recovery job for runs that rejected';
-        const start = guide.indexOf(`\n${heading}\n`);
-        assert.ok(start !== -1, `guides/failures.md has no '${heading}' section`);
-        const section = guide.slice(start + heading.length + 2).split(/\n#+ /)[0];
-        const code = /```js\n([\s\S]*?)```/.exec(section)?.[1];
-        assert.ok(code, `the '${heading}' section has no js block`);
-        const AsyncFunction = /** @type {any} */ (Object.getPrototypeOf(async function () {}).constructor);
-        const build = new AsyncFunction(...Object.keys(lib), `${code}\nreturn makeBookings;`);
-        const makeBookings = await build(...Object.values(lib));
-
-        /** @type {Set<string>} */
-        const held = new Set();
-        /** @type {Set<string>} */
-        const charged = new Set();
-        /** @type {Set<string>} */
-        const saved = new Set();
-        /** @type {Map<string, string>} */
-        const status = new Map();
-        let failNextRefund = false;
-        // A record an application keeps from a hook wired at startup, which the guide's per-call hook must not replace.
-        // It pages nobody, so the per-call hook's page is the only one, as the guide says to page from one place.
-        /** @type {[string, string][]} */
-        const records = [];
-        configureEffect({
-            onUndoFailed: (failure, context) => {
-                records.push([context.bookingId, failure.name]);
-            }
-        });
-        /** @type {string[]} */
-        const pages = [];
-        const { book, recoverBookings } = makeBookings({
-            pager: { alert: async (/** @type {string} */ message) => pages.push(message) },
-            airline: {
-                hold: async (/** @type {string} */ id) => held.add(id),
-                release: async (/** @type {string} */ id) => held.delete(id)
-            },
-            payments: {
-                charge: async (/** @type {string} */ id) => {
-                    if (id === 'bk_declined')
-                        throw Object.assign(new Error('Card declined.'), { code: 'card_declined' });
-                    charged.add(id);
-                    if (id === 'bk_timeout') throw Object.assign(new Error('Gateway timeout.'), { code: 'ETIMEDOUT' });
-                },
-                refund: async (/** @type {string} */ id) => {
-                    if (failNextRefund) {
-                        failNextRefund = false;
-                        throw new Error('Gateway unavailable.');
-                    }
-                    charged.delete(id);
-                }
-            },
-            trips: {
-                start: async (/** @type {string} */ id) => status.set(id, 'started'),
-                save: async (/** @type {string} */ id) => {
-                    saved.add(id);
-                    if (id === 'bk_savetimeout')
-                        throw Object.assign(new Error('Database timeout.'), { code: 'ETIMEDOUT' });
-                },
-                unsave: async (/** @type {string} */ id) => saved.delete(id),
-                isSaved: async (/** @type {string} */ id) => saved.has(id),
-                finish: async (/** @type {string} */ id, /** @type {string} */ to) => status.set(id, to),
-                findStarted: async () => [...status].filter(([, to]) => to === 'started').map(([id]) => id)
-            },
-            mailer: {
-                send: async (/** @type {string} */ id) => {
-                    if (id === 'bk_unsent') throw new Error('Mail server down.');
-                }
-            }
-        });
-
-        await book({ id: 'bk_ok', flight: 'TK1', total: 500, passenger: 'Ada' });
-        await assert.rejects(book({ id: 'bk_bug', flight: 'TK1', total: 500 }), TypeError);
-        assert.deepEqual([held.has('bk_bug'), charged.has('bk_bug'), status.get('bk_bug')], [true, true, 'started']);
-
-        // A run whose undos all worked is finished as undone; one whose refund failed stays started, and is alerted.
-        await book({ id: 'bk_declined', flight: 'TK1', total: 500, passenger: 'Ada' });
-        assert.deepEqual(
-            [held.has('bk_declined'), charged.has('bk_declined'), status.get('bk_declined')],
-            [false, false, 'undone']
-        );
-        failNextRefund = true;
-        const timedOut = await book({ id: 'bk_timeout', flight: 'TK1', total: 500, passenger: 'Ada' });
-        assert.equal(/** @type {any} */ (timedOut).error.code, 'ETIMEDOUT');
-        // The undo steps are one pipeline, so the failed refund stops it before the release: the seat stays held too.
-        assert.deepEqual(
-            [held.has('bk_timeout'), charged.has('bk_timeout'), status.get('bk_timeout')],
-            [true, true, 'started']
-        );
-        assert.deepEqual(records, [['bk_timeout', 'cmdRefundCard']]);
-        // The guide's own per-call hook pages a person, so a copy of it reaches one without a startup hook.
-        assert.deepEqual(pages, ['Undo cmdRefundCard failed for booking bk_timeout.']);
-
-        // A step that fails after the save leaves the booking booked and charged, not undone.
-        const unsent = await book({ id: 'bk_unsent', flight: 'TK1', total: 500, passenger: 'Ada' });
-        assert.equal(/** @type {any} */ (unsent).error.message, 'Mail server down.');
-        assert.deepEqual(
-            [held.has('bk_unsent'), charged.has('bk_unsent'), status.get('bk_unsent')],
-            [true, true, 'booked']
-        );
-
-        // A save that goes through and then times out fails the unit, whose undo clears the save, so the booking is
-        // finished as undone, not booked, with nothing held or charged.
-        const saveTimedOut = await book({ id: 'bk_savetimeout', flight: 'TK1', total: 500, passenger: 'Ada' });
-        assert.equal(/** @type {any} */ (saveTimedOut).error.code, 'ETIMEDOUT');
-        assert.deepEqual(
-            [
-                held.has('bk_savetimeout'),
-                charged.has('bk_savetimeout'),
-                saved.has('bk_savetimeout'),
-                status.get('bk_savetimeout')
-            ],
-            [false, false, false, 'undone']
-        );
-
-        // A crash after the charge and before the save leaves the seat held, the card charged and the booking started.
-        status.set('bk_crash', 'started');
-        held.add('bk_crash');
-        charged.add('bk_crash');
-
-        await recoverBookings();
-        assert.deepEqual([held.has('bk_bug'), charged.has('bk_bug'), status.get('bk_bug')], [true, true, 'booked']);
-        assert.deepEqual(
-            [held.has('bk_crash'), charged.has('bk_crash'), status.get('bk_crash')],
-            [false, false, 'undone']
-        );
-        assert.deepEqual(
-            [held.has('bk_timeout'), charged.has('bk_timeout'), status.get('bk_timeout')],
-            [false, false, 'undone']
-        );
-        assert.deepEqual([held.has('bk_ok'), charged.has('bk_ok'), status.get('bk_ok')], [true, true, 'booked']);
     });
 });
 

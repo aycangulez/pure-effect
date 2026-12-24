@@ -270,7 +270,11 @@ const checkProfiles = (outcomes) => {
 
 const fetchProfiles = (userIds) =>
     Parallel(userIds.map(fetchProfile), checkProfiles, { limit: 4, settled: true, stopIf: stopsBatch });
+```
 
+A test checks each decision by calling it, and nothing runs:
+
+```js
 const profiles = fetchProfiles(['u1', 'u2']);
 assert.deepEqual(profiles.effects[0].next({ status: 401 }), Failure('auth_expired'));
 assert.equal(stopsBatch('auth_expired'), true);
@@ -381,16 +385,18 @@ const markOrderPaid = (event) => {
     return Command(cmdMarkOrderPaid, () => Success({ status: 'processed' }));
 };
 
-// Claiming the event decides: a duplicate ends the flow here, with a result rather than an error. The claim must check
-// and record the event ID in one call, such as an insert that fails on a duplicate key; with a separate check and
-// write, two deliveries arriving together would both see the event as new.
+// Claiming the event decides: a duplicate ends the flow here, with a result rather than an error.
 const claimEvent = (event) => {
     const cmdClaimEvent = () => eventLog.claim(event.eventId);
     return Command(cmdClaimEvent, (firstTime) => (firstTime ? markOrderPaid(event) : Success({ status: 'duplicate' })));
 };
 
-const handleEvent = (event) => effectPipe(requireOrderId, claimEvent)(event);
+const handleEvent = effectPipe(requireOrderId, claimEvent);
+```
 
+A test walks each way the flow can end, and nothing runs:
+
+```js
 // Validation runs as the flow is built, so a missing order ID needs no I/O at all.
 assert.deepEqual(handleEvent({ eventId: 'evt_2' }), Failure('Missing order ID.'));
 
@@ -405,6 +411,8 @@ const marking = claim.next(true);
 assert.equal(commandName(marking), 'cmdMarkOrderPaid');
 assert.deepEqual(marking.next({ paid: true }), Success({ status: 'processed' }));
 ```
+
+**The claim must check and record the event ID in one call,** such as an insert that fails on a duplicate key. With a separate check and write, two deliveries arriving together would both see the event as new.
 
 When the rest of the flow is longer, the step returns it as a pipeline of its own, as `processOrder` does above. In a generator flow, `return` ends the flow anywhere, but keep the decision in a step all the same: `return yield* step(claimEvent(event))`.
 
@@ -422,41 +430,37 @@ This matters because an undo also runs when the claim itself fails. A duplicate 
 In a generator flow, a loop is a `for` loop with `yield*`, just as in `async` code. This one pays a customer's unpaid invoices in order and stops at the first that fails:
 
 ```js
-const findUnpaidInvoices = (customerId) => {
-    const cmdFindUnpaid = () => billing.findUnpaid(customerId);
-    return Command(cmdFindUnpaid);
-};
-
-const chargeInvoice = (invoice) => {
-    const cmdChargeInvoice = () => payments.charge(invoice);
-    return Retry(Command(cmdChargeInvoice), { retries: 3 });
-};
-
-const sendReceipt = (receipt) => {
-    const cmdSendReceipt = () => mailer.sendReceipt(receipt);
-    return Command(cmdSendReceipt);
-};
+const findUnpaid = (customerId) => Command(() => billing.findUnpaid(customerId), { name: 'cmdFindUnpaid' });
+const chargeInvoice = (invoice) =>
+    Retry(
+        Command(() => payments.charge(invoice), { name: 'cmdChargeInvoice' }),
+        { retries: 3 }
+    );
+const sendReceipt = (receipt) => Command(() => mailer.sendReceipt(receipt), { name: 'cmdSendReceipt' });
 
 const payUnpaid = effectGen(function* (customerId) {
-    const invoices = yield* step(findUnpaidInvoices(customerId));
+    const invoices = yield* step(findUnpaid(customerId));
     for (const invoice of invoices) {
         const receipt = yield* step(chargeInvoice(invoice));
         yield* step(sendReceipt(receipt));
     }
     return invoices.length;
 });
+```
 
-// Hand each step its answer; nothing runs.
-const flow = payUnpaid('cus_1');
-assert.equal(commandName(flow), 'cmdFindUnpaid');
-const charging = flow.next([{ id: 1 }, { id: 2 }]);
-assert.equal(commandName(charging.effect), 'cmdChargeInvoice'); // the Retry holds the charge as its effect
-const sending = charging.next({ id: 'receipt_1' });
-assert.equal(commandName(sending), 'cmdSendReceipt');
-assert.equal(commandName(sending.next({ sent: true }).effect), 'cmdChargeInvoice'); // the second invoice
+A test hands each Command its answer, with no I/O. With two unpaid invoices, the flow charges and sends a receipt twice:
 
-// An empty list runs nothing.
-assert.deepEqual(payUnpaid('cus_1').next([]), Success(0));
+```js
+import { answers } from 'pure-effect/testing';
+
+const answer = answers({
+    cmdFindUnpaid: { result: [{ id: 1 }, { id: 2 }] },
+    cmdChargeInvoice: [{ result: { id: 'r_1' } }, { result: { id: 'r_2' } }],
+    cmdSendReceipt: [{ result: {} }, { result: {} }]
+});
+const { result } = await replayEffect(payUnpaid('cus_1'), answer);
+assert.deepEqual(result, Success(2));
+assert.deepEqual(answer.names().slice(1), ['cmdChargeInvoice', 'cmdSendReceipt', 'cmdChargeInvoice', 'cmdSendReceipt']);
 ```
 
 Each invoice is paid after the one before it has finished, and the first that fails stops the rest, as in the `async` version.
@@ -477,13 +481,13 @@ const payInvoice = (invoice) => effectPipe(chargeInvoice, sendReceipt)(invoice);
 
 // In a generator flow, yield the Parallel in place of the loop.
 const payEveryUnpaid = effectGen(function* (customerId) {
-    const invoices = yield* step(findUnpaidInvoices(customerId));
+    const invoices = yield* step(findUnpaid(customerId));
     return yield* step(Parallel(invoices.map(payInvoice), { limit: 3, settled: true }));
 });
 
 // A pipeline writes every loop this way; limit: 1 runs one invoice at a time, as the for loop does.
 const payAll = (invoices) => Parallel(invoices.map(payInvoice), { limit: 1 });
-const payUnpaidInOrder = (customerId) => effectPipe(findUnpaidInvoices, payAll)(customerId);
+const payUnpaidInOrder = (customerId) => effectPipe(findUnpaid, payAll)(customerId);
 
 // Both hold one branch per invoice once the list arrives.
 const unpaid = [{ id: 1 }, { id: 2 }];

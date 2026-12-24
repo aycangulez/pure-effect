@@ -167,34 +167,37 @@ Exact rules: [walking a flow in a test](../REFERENCE.md#walking-a-flow-in-a-test
 
 ## Replaying in TypeScript
 
-A replay test needs three things the types leave to you: a table of answers, the input of a trace read back from storage, and the error a replay stops with.
+A replay test needs a few things the types leave to you. In both examples, `Signup` is your flow's input type.
+
+**A table of answers.** Type it as lists of `ReplayOutcome`, and it needs no cast. Each Command takes its answers in turn:
 
 ```ts
 import assert from 'node:assert/strict';
 import { replayEffect } from 'pure-effect';
-import type { ReplayFault, ReplayOutcome, Resolver, TraceLog } from 'pure-effect';
+import type { ReplayOutcome } from 'pure-effect';
 
-type Signup = { email: string; password: string };
-
-// Answers by Command name, handed out in turn. Typed as ReplayOutcome lists, the table needs no cast.
 const answers: Record<string, ReplayOutcome[]> = {
     cmdFindUser: [{ result: null }],
     cmdSaveUser: [{ result: { id: 1, email: 'ada@example.com' } }]
 };
-const inTurn: Resolver = (asked) => answers[asked.name]?.shift();
-const answered = await replayEffect(registerUserFlow({ email: 'ada@example.com', password: 'password123' }), inTurn);
-assert.equal(answered.result.type, 'Success');
+const signup: Signup = { email: 'ada@example.com', password: 'password123' };
+const { result } = await replayEffect(registerUserFlow(signup), (asked) => answers[asked.name]?.shift());
+assert.equal(result.type, 'Success');
+```
 
-// A stored trace's input is whatever type you give it, and a trace can hold none.
+**A stored trace.** Its input has whatever type you give it, and a trace can hold none, so check first. A replay that stops ends in a `Failure` holding a `TimeParadox` or a `ReplayError`, so check the error's name before you cast it:
+
+```ts
+import { replayEffect } from 'pure-effect';
+import type { ReplayFault, TraceLog } from 'pure-effect';
+
 const stored: TraceLog<Signup> = JSON.parse(await readTrace('incident-8f3a'));
 if (stored.initialInput === undefined) throw new Error('the trace holds no input to rebuild the flow from');
-const { result } = await replayEffect(registerUserFlow(stored.initialInput), stored);
 
-// A replay that stops ends in a Failure holding a TimeParadox or a ReplayError, each an Error: check its name, then cast.
-const stopped = result.type === 'Failure' && result.error instanceof Error ? result.error : undefined;
-if (stopped && (stopped.name === 'TimeParadox' || stopped.name === 'ReplayError')) {
-    const fault = stopped as ReplayFault;
-    assert.fail(`the replay stopped at ${fault.path}: ${fault.message}`);
+const { result } = await replayEffect(registerUserFlow(stored.initialInput), stored);
+const error = result.type === 'Failure' && result.error instanceof Error ? result.error : undefined;
+if (error?.name === 'TimeParadox' || error?.name === 'ReplayError') {
+    throw new Error(`the replay stopped at ${(error as ReplayFault).path}: ${error.message}`);
 }
 ```
 

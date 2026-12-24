@@ -173,30 +173,25 @@ A fix that removes or moves a step in the middle of a flow changes the path of e
 Here the incident is a checkout that tried to charge a free cart. The fix skips the charge, so the save moves to where the charge was:
 
 ```js
-const fetchCart = (cartId) => {
-    const cmdFetchCart = () => carts.find(cartId);
-    return Command(cmdFetchCart);
-};
-
+const fetchCart = (cartId) => Command(() => carts.find(cartId), { name: 'cmdFetchCart' });
+const saveOrder = (cart) => Command(() => orderStore.save(cart), { name: 'cmdSaveOrder' });
 const chargeCart = (cart) => {
     const cmdChargeCard = () => gateway.charge(cart.total);
     return Command(cmdChargeCard, () => Success(cart));
 };
 
-const saveOrder = (cart) => {
-    const cmdSaveOrder = () => orderStore.save(cart);
-    return Command(cmdSaveOrder);
-};
-
 // Production ran this, and recorded the charge failing.
-const checkoutBefore = (cartId) => effectPipe(fetchCart, chargeCart, saveOrder)(cartId);
+const checkoutBefore = effectPipe(fetchCart, chargeCart, saveOrder);
 const { trace: incident } = await recordEffect(checkoutBefore('cart_free'));
 
 // The fix: no charge when there is nothing to charge.
 const chargeIfDue = (cart) => (cart.total === 0 ? Success(cart) : chargeCart(cart));
-const checkoutFixed = (cartId) => effectPipe(fetchCart, chargeIfDue, saveOrder)(cartId);
+const checkoutFixed = effectPipe(fetchCart, chargeIfDue, saveOrder);
+```
 
-// Against the old trace, the fixed flow stops where the save took the charge's place.
+Against the old trace, the fixed flow stops where the save took the charge's place:
+
+```js
 const { result: paradox } = await replayEffect(checkoutFixed(incident.initialInput), incident);
 assert.equal(paradox.error.name, 'TimeParadox');
 ```

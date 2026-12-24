@@ -92,44 +92,38 @@ Each gets the run's context, so put the request's ID in the context where you ca
 ```js
 import { observer } from 'pure-effect';
 
-const logLines = [];
-const log = (line) => logLines.push(line); // stands for your logger
+const lines = [];
+const log = (line) => lines.push(line); // stands for your logger
 
-const removeLogging = configureEffect(
-    observer({
-        onStepEnd: (step, { threw, error, durationMs }) => {
-            const { requestId } = step.context;
-            // The attempt at the nearest Retry: 0 for a first try, and for a step no Retry wraps.
-            const attempt = step.attempts.at(-1) ?? 0;
-            log({
-                requestId,
-                flow: step.flowName,
-                step: step.name,
-                attempt,
-                ms: durationMs,
-                ...(threw && { error: String(error) })
-            });
-        },
-        onRunEnd: (run, { threw, result, durationMs }) => {
-            const ended = threw ? 'rejected' : result.type;
-            log({ requestId: run.context.requestId, flow: run.flowName, ended, ms: durationMs });
-        },
-        // What a listener throws comes here and never reaches the run.
-        onError: (error) => console.error('Logging failed:', error)
-    })
-);
+const logging = observer({
+    onStepEnd: (step, { threw, error, durationMs }) =>
+        log({
+            requestId: step.context.requestId,
+            step: step.name,
+            attempt: step.attempts.at(-1) ?? 0, // of the nearest Retry; 0 is the first try
+            ms: durationMs,
+            ...(threw && { error: String(error) })
+        }),
+    onRunEnd: (run, { threw, result, durationMs }) =>
+        log({ requestId: run.context.requestId, ended: threw ? 'rejected' : result.type, ms: durationMs }),
+    // What a listener throws comes here and never reaches the run.
+    onError: (error) => console.error('Logging failed:', error)
+});
+```
 
-await runEffect(registerUserFlow(input), { requestId: 'req_1' }, { flowName: 'register' });
+Install it once, at startup. Each run then logs a line for each step and one for its end:
+
+```js
+const removeLogging = configureEffect(logging);
+await runEffect(registerUserFlow(input), { requestId: 'req_1' });
 assert.deepEqual(
-    logLines.map((line) => [line.requestId, line.step ?? line.ended]),
-    [
-        ['req_1', 'cmdFindUser'],
-        ['req_1', 'cmdSaveUser'],
-        ['req_1', 'Success']
-    ]
+    lines.map((line) => line.step ?? line.ended),
+    ['cmdFindUser', 'cmdSaveUser', 'Success']
 );
 removeLogging();
 ```
+
+`step.flowName` and `run.flowName` hold the run's name, when `runEffect` was given one.
 
 **Don't log from a plain `onStep` hook.** `onStep` can replace a step, so what it throws counts.
 
@@ -156,43 +150,37 @@ A rule written in a README holds only while every reviewer remembers it. A guard
 
 A refusal is a veto. The Command never runs, and the run ends in a `Failure` holding what the hook threw. No `Retry` tries it again, and the run's undos run. The trace has no entry for the refused Command, so a replay of that run stops there.
 
-The rules below keep real text messages out of development, keep billing code away from user records, and keep high-risk actions for admins. The services are stand-ins:
+The rules below keep real text messages out of development, keep billing code away from user records, and keep high-risk actions for admins:
 
 ```js
-// Your own words for what a Command does. The library reads none of them.
-const Domain = { BILLING: 'billing', USERS: 'users', NOTIFICATIONS: 'notifications' };
-const Action = { SEND_SMS: 'sendSms' };
-const Risk = { HIGH: 'high' };
-
 const refuse = (message, code) => {
     throw Object.assign(new Error(message), { code });
 };
 
-// Checks every Command before it runs. An undo goes through: it puts back what the run did, and refusing it would
-// leave that half done.
 const appGuardrails = (command, step) => {
-    if (step.undo) return;
-    const { context } = step;
+    if (step.undo) return; // refusing an undo would leave the work half done
+    const { env, domain, user } = step.context;
     const meta = command.meta ?? {};
     if (!meta.domain) refuse(`${commandName(command)} has no domain, so no rule can check it.`, 'UNTAGGED');
-    if (context.env === 'development' && meta.action === Action.SEND_SMS)
-        refuse('Real text messages are off in development.', 'DEV_SMS');
-    if (context.domain === Domain.BILLING && meta.domain === Domain.USERS)
-        refuse('Billing code may not change user records.', 'CROSS_DOMAIN');
-    if (meta.risk === Risk.HIGH && context.user?.role !== 'admin')
-        refuse('High-risk actions need an admin.', 'FORBIDDEN');
+    if (env === 'development' && meta.action === 'sendSms') refuse('No real texts in development.', 'DEV_SMS');
+    if (domain === 'billing' && meta.domain === 'users') refuse('Billing may not change users.', 'CROSS_DOMAIN');
+    if (meta.risk === 'high' && user?.role !== 'admin') refuse('High-risk actions need an admin.', 'FORBIDDEN');
 };
+```
 
+Each Command says what it does in its `meta`. Here `sms` and `users` stand for your services:
+
+```js
 const sms = { send: async () => ({ sent: true }) };
 const users = { suspend: async () => ({ suspended: true }) };
 
 const textInvoice = (invoice) => {
     const cmdTextInvoice = () => sms.send(invoice.phone, `Invoice ${invoice.id} is due.`);
-    return Command(cmdTextInvoice, { domain: Domain.NOTIFICATIONS, action: Action.SEND_SMS });
+    return Command(cmdTextInvoice, { domain: 'notifications', action: 'sendSms' });
 };
 const suspendUser = (invoice) => {
     const cmdSuspendUser = () => users.suspend(invoice.userId);
-    return Command(cmdSuspendUser, { domain: Domain.USERS, risk: Risk.HIGH });
+    return Command(cmdSuspendUser, { domain: 'users', risk: 'high' });
 };
 ```
 
@@ -201,8 +189,8 @@ Install the hook once, at startup, and every run is checked:
 ```js
 const removeGuardrails = configureEffect({ onBeforeCommand: appGuardrails });
 const invoice = { id: 'inv_1', userId: 'u_1', phone: '+15550100' };
-const billing = { env: 'production', domain: Domain.BILLING, user: { role: 'admin' } };
-const support = { env: 'production', domain: Domain.USERS, user: { role: 'support' } };
+const billing = { env: 'production', domain: 'billing', user: { role: 'admin' } };
+const support = { env: 'production', domain: 'users', user: { role: 'support' } };
 
 assert.equal((await runEffect(textInvoice(invoice), billing)).type, 'Success');
 assert.equal((await runEffect(textInvoice(invoice), { ...billing, env: 'development' })).error.code, 'DEV_SMS');
@@ -256,49 +244,28 @@ A `Parallel` cancels only its own branches. Nothing cancels a whole run for you.
 
 A veto is a stop: no `Retry` tries it again, no `onExhausted` runs, and the run ends in a `Failure` holding what the hook threw. The run's undos then run, so let undo steps through, or the veto refuses them too.
 
-The hook below is passed for one call, since the signal belongs to one request. The services are stand-ins, and the client disconnects while its seat is being held:
+```js
+const stopWhenCancelled = (signal) => (command, step) => {
+    if (!step.undo) signal.throwIfAborted(); // undo steps go through, so the run can put back what it did
+};
+```
+
+Pass the hook for one call, since the signal belongs to one request. Here the client disconnects while its seat is being held, so the fare is never charged and the seat is released:
 
 ```js
-// Stops the run at its next Command once the request is cancelled. Undo steps go through, so the run can put back what it did.
-const stopWhenCancelled = (signal) => (command, step) => {
-    if (!step.undo) signal.throwIfAborted();
-};
-
 const request = new AbortController();
-const calls = [];
-const seats = {
-    hold: async () => {
-        calls.push('hold');
-        request.abort(new Error('Client went away.'));
-        return { held: true };
-    },
-    release: async () => {
-        calls.push('release');
-        return { released: true };
-    }
-};
-const fares = {
-    charge: async () => {
-        calls.push('charge');
-        return { charged: true };
-    }
-};
-
-const holdSeat = (bookingId) =>
-    Undo(
-        Command(() => seats.hold(bookingId), { name: 'cmdHoldSeat' }),
-        () => Command(() => seats.release(bookingId), { name: 'cmdReleaseSeat' })
-    );
-const chargeFare = (bookingId) => Command(() => fares.charge(bookingId), { name: 'cmdChargeFare' });
-
-const bookTrip = effectGen(function* (bookingId) {
-    yield* step(holdSeat(bookingId));
-    return yield* step(chargeFare(bookingId));
-});
+const calls = []; // what a real run would have asked the airline and the bank
+const holdSeat = Command(() => request.abort(new Error('Client went away.')), { name: 'cmdHoldSeat' });
+const releaseSeat = Command(() => calls.push('released'), { name: 'cmdReleaseSeat' });
+const chargeFare = Command(() => calls.push('charged'), { name: 'cmdChargeFare' });
+const bookTrip = effectPipe(
+    () => Undo(holdSeat, () => releaseSeat),
+    () => chargeFare
+);
 
 const result = await runEffect(bookTrip('bk_1'), {}, { onBeforeCommand: stopWhenCancelled(request.signal) });
 assert.equal(result.error.message, 'Client went away.');
-assert.deepEqual(calls, ['hold', 'release']); // the fare was never charged, and the seat was released
+assert.deepEqual(calls, ['released']);
 ```
 
 Don't cancel by having a Command's function read the signal and throw. That counts as a call that broke, so a `Retry` around it tries again, then runs `onExhausted`, and the flow goes on after the request was cancelled.
